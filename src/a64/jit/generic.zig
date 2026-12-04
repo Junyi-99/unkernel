@@ -73,10 +73,12 @@ pub const Kind = enum(u8) {
     fminmax,
     /// Sd/Dd = ±Sa/Da ± Sn/Dn * Sm/Dm (FMADD, FMSUB, FNMADD, FNMSUB: op = (o1<<1)|o0; h: double)
     fmadd,
-    /// Sd/Dd = Wn/Xn (SCVTF, UCVTF (integer): op 1 unsigned; q: Xn)
+    /// Sd/Dd = Wn/Xn (SCVTF, UCVTF (integer): op 1 unsigned; q: Xn); with
+    /// `vr` the integer is Sn/Dn (the scalar AdvSIMD form, q = h)
     cvtf,
     /// Wd/Xd = Sn/Dn rounded towards zero (FCVTZS, FCVTZU (integer): op 1
-    /// unsigned; q: Xd)
+    /// unsigned; q: Xd); with `vr` the result goes to Sd/Dd (the scalar
+    /// AdvSIMD form, q = h)
     cvtz,
     /// FCVTAS/FCVTAU Wd, Sn (nearest with ties away).
     cvta,
@@ -98,6 +100,8 @@ pub const Fast = struct {
     q: bool = false,
     /// fcmp: compare with +0.0
     zero: bool = false,
+    /// cvtf, cvtz: the integer side is a V register (the scalar AdvSIMD form)
+    vr: bool = false,
     /// logic: 0 AND, 1 BIC, 2 ORR, 3 ORN, 4 EOR
     op: u8 = 0,
     mask: u64 = 0,
@@ -173,6 +177,18 @@ pub fn decode(raw: u32) ?Fast {
                 return .{ .kind = .to_x, .d = d, .n = n, .h = @intCast(bit >> 6), .shift = @intCast(bit & 63), .mask = mask };
             },
             else => return null,
+        }
+    }
+    // SCVTF/UCVTF (scalar, integer) and FCVTZS/FCVTZU (scalar, integer):
+    // 01 U 11110 0 sz 10000 11101 10 / 01 U 11110 1 sz 10000 11011 10, the
+    // integer as wide as the float, in Vn / Vd.
+    {
+        const u: u8 = @intCast(bits(raw, 29, 29));
+        const sz: u8 = @intCast(bits(raw, 22, 22));
+        switch (raw & 0xdfbf_fc00) {
+            0x5e21_d800 => return .{ .kind = .cvtf, .d = d, .n = n, .h = sz, .q = sz == 1, .op = u, .vr = true, .raw = raw },
+            0x5ea1_b800 => return .{ .kind = .cvtz, .d = d, .n = n, .h = sz, .q = sz == 1, .op = u, .vr = true, .raw = raw },
+            else => {},
         }
     }
     // FCMP, FCMPE (single, double; register or #0.0)
@@ -268,8 +284,8 @@ pub fn usage(f: Fast) Use {
         .fsqrt, .fmov1, .fcvt => cm.rd(vlo(f.n)).with(cm.wr(vlo(f.d))),
         .fimm => cm.wr(vlo(f.d)),
         .fcsel => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))).with(.{ .flags_read = true }),
-        .cvtf => cm.rd(xs(f.n)).with(cm.wr(vlo(f.d))),
-        .cvtz, .cvta => cm.rd(vlo(f.n)).with(cm.wr(xs(f.d))),
+        .cvtf => cm.rd(if (f.vr) vlo(f.n) else xs(f.n)).with(cm.wr(vlo(f.d))),
+        .cvtz, .cvta => cm.rd(vlo(f.n)).with(cm.wr(if (f.vr) vlo(f.d) else xs(f.d))),
     };
 }
 
@@ -797,7 +813,7 @@ fn fpSlow(e: *Emit, f: Fast, at: At) void {
         return;
     }
     const reads: [3]u8 = switch (f.kind) {
-        .cvtf => .{ xs(f.n), ops.zr, ops.zr },
+        .cvtf => .{ if (f.vr) vlo(f.n) else xs(f.n), ops.zr, ops.zr },
         .farith, .fminmax => .{ vlo(f.n), vlo(f.m), ops.zr },
         .fmadd => .{ vlo(f.n), vlo(f.m), vlo(f.a) },
         else => .{ vlo(f.n), ops.zr, ops.zr },
@@ -815,7 +831,7 @@ fn fpSlow(e: *Emit, f: Fast, at: At) void {
     e.k64(at.pc);
     e.callTable(@intFromPtr(&opexec.jitGeneric));
     e.op(W.drop);
-    if (f.kind != .cvtz and f.kind != .cvta) return cm.loadV(e, f.d);
+    if ((f.kind != .cvtz and f.kind != .cvta) or f.vr) return cm.loadV(e, f.d);
     if (xs(f.d) == ops.zr) return;
     e.get(jc.l_x);
     e.addr();
@@ -1130,8 +1146,8 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
             inRange(e, t0, dbl);
         },
         .cvtf => {
-            // The integer, sign- or zero-extended from W.
-            cm.get(e, xs(f.n));
+            // The integer, sign- or zero-extended from W (or from Sn).
+            cm.get(e, if (f.vr) vlo(f.n) else xs(f.n));
             if (!f.q) {
                 e.k64(32);
                 e.op(W.i64_shl);
@@ -1523,7 +1539,7 @@ fn fpToInt(e: *Emit, f: Fast, at: At) void {
     e.set(t1);
     e.close();
     e.get(t0);
-    cm.set(e, xs(f.d));
+    if (f.vr) cm.setScalar(e, vlo(f.d)) else cm.set(e, xs(f.d));
     orFpsr(e, t1);
     e.op(W.@"else");
     fpSlow(e, f, at);

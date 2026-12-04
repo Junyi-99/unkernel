@@ -677,6 +677,17 @@ fn genFp(r: std.Random, out: []u32, pc: u64) usize {
             return 2;
         },
         15 => out[0] = 0x1e22_0000 | (r.uintLessThan(u32, 2) << 31) | ftype | (r.uintLessThan(u32, 2) << 16) | ((if (r.boolean()) x9 else kt.anyReg(r)) << 5) | vd, // scvtf, ucvtf
+        // The scalar AdvSIMD forms (the integer in a V register).
+        16 => {
+            // half the time an integer from x9 (case 3's edge values) first
+            if (r.boolean()) {
+                out[0] = (if (ftype != 0) @as(u32, 0x9e67_0000) else 0x1e27_0000) | (x9 << 5) | vn; // fmov dN, x9 / sN, w9
+                out[1] = 0x5e21_d800 | (r.uintLessThan(u32, 2) << 29) | ftype | (vn << 5) | vd; // scvtf, ucvtf
+                return 2;
+            }
+            out[0] = 0x5e21_d800 | (r.uintLessThan(u32, 2) << 29) | ftype | (vn << 5) | vd;
+        },
+        17 => out[0] = 0x5ea1_b800 | (r.uintLessThan(u32, 2) << 29) | ftype | (vn << 5) | vd, // fcvtzs, fcvtzu (scalar AdvSIMD)
         18 => out[0] = 0x1e20_0400 | ftype | (vm << 16) | (r.uintLessThan(u32, 16) << 12) | (vn << 5) | r.uintLessThan(u32, 32), // fccmp/e
         19 => out[0] = 0x1e24_0000 | (r.uintLessThan(u32, 2) << 16) | (vn << 5) | kt.anyReg(r), // fcvtas/u Wd, Sn
         else => out[0] = 0x1e38_0000 | (r.uintLessThan(u32, 2) << 31) | ftype | (r.uintLessThan(u32, 2) << 16) | (vn << 5) | (if (r.uintLessThan(u32, 8) == 0) 31 else kt.dst(r)), // fcvtzs, fcvtzu

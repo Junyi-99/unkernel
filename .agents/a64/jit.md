@@ -274,7 +274,8 @@ memset are the main users.
 
 **Scalar FP fast paths** (`fpFast`, `fpToInt`): FADD, FSUB, FMUL, FDIV, FSQRT,
 FMAX, FMIN, FMAXNM, FMINNM, FMADD, FMSUB, FNMADD, FNMSUB (S, D), SCVTF, UCVTF
-(W/X to S/D), FCVTZS, FCVTZU (S/D to W/X), FCVTAS/FCVTAU (S to W), FCVT (S to D, D to S) inline,
+(W/X, or S/D as the scalar AdvSIMD form, to S/D), FCVTZS, FCVTZU (S/D to
+W/X, or to S/D), FCVTAS/FCVTAU (S to W), FCVT (S to D, D to S) inline,
 bit-exact with fparith.zig, with the interpreter call on the rest; FMOV,
 FABS, FNEG (register), FMOV (immediate) and FCSEL need no slow path. The
 arithmetic fast path needs FPCR.RMode = nearest. Contiguous scalar FCVT
