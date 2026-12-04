@@ -52,7 +52,9 @@ and rejected designs are in kwemu.md.
   first (`uptime`): with about six other busy cores the same bundle
   differed from itself by 14-68% per row (2026-11-21), while its counters
   stayed within 3%; on a quiet host rows spread 3-5% (`node cpu.js` first
-  runs more).
+  runs more). Much of the spread that remains comes from the guest's
+  address randomisation, and effects of 1-2% need paired cycles: kwemu.md,
+  Measuring, Comparing two builds.
 - **Counters**: a `-Dkwemu-stats` kernel (`kernel/build.sh stats`, CLI
   `--stats`, or `kw_debug_stats` per window: kwemu.md, Measuring). The
   A64 tier adds `tier.Ax` in JitStats.hb_gen (interpreted instructions by
@@ -227,8 +229,8 @@ SIMD host, "no SIMD" the same code as interpreter calls):
 A host without wasm SIMD is 2-13x slower than the integer paths would be;
 it could boot with `kw.isa=-sha512` or set `OPENSSL_armcap=0` (status.md).
 
-**Tenured ring** (`ten_default` 128K ops beside a 320K-op nursery,
-`KW_CPU_SIZE` 9 MiB). The 64K ring, which is FIFO, could not hold one
+**Tenured ring** (`ten_default` 128K ops, measured beside a 320K-op
+nursery, which is 285K now; `KW_CPU_SIZE` 9 MiB). The 64K ring, which is FIFO, could not hold one
 run's compiled set of a Bun-based program, so every run compiled again;
 non-PIE binaries reuse what the ring keeps (Where the time goes, Compiled
 code across processes). Taking the 128K ring out of a 384K-op arena (a
@@ -383,8 +385,9 @@ evicts 78-706 compiled blocks per step after the first.
   instruction share from the guest profile: 2.5-3.6x). Compiling is 4.6%
   of a claude run (`jit.compileMs` 142 of 3113 ms). V8's worker threads
   take 36% of the process's cycles on `claude --help` and 13.5% on npm
-  with the JIT on (unsymbolized; likely tier-up of the modules), invisible
-  in wall time on an idle 16-thread host. The wasm64 harness's hot loops
+  with the JIT on (unsymbolized; tier-up of the modules: TurboFan CPU on
+  background threads fell 28-30% with 27% fewer module bytes, kwemu.md,
+  Numbers), invisible in wall time on an idle 16-thread host. The wasm64 harness's hot loops
   (17.6-21.3 cycles, 69-73 host instructions, 0.007-0.10 mispredicts per
   guest instruction, whole process) do not compare with these.
 - **apk.** Outside compiled code nearly all is blocks counting down
@@ -408,7 +411,29 @@ evicts 78-706 compiled blocks per step after the first.
   chacha20-poly1305); exclusive pairs and CASP never ran in any workload.
 - One stats boot showed an ash loop at 82% compiled with 12% of its
   instructions in tails after data-TLB misses: the direct-mapped data TLB
-  aliases hot pages in some address layouts; other boots do not.
+  aliases hot pages in some address layouts; other boots do not. The
+  guest's address randomisation decides it per process, and a full
+  block-table set does the same to compiled blocks; frequencies and
+  costs per workload: kwemu.md, Numbers, Variance between runs.
+- **Perl kernels** (2026-12-03, `work.pl 8`, the Debian perl 5.40.1,
+  UP bundle, 1 CPU, 1024 MiB, later runs, medians of 9 over 3 boots):
+  39.85 s (37.57-41.65) in headless Chromium 158 on the page's main
+  thread and 37.57 s in Node 24, 3-6% faster; the first run of a boot
+  is 0-4% slower. Per kernel in Chromium (sieve, hash, sort, regex,
+  recursion, float): 7.09, 7.16, 7.98, 7.29, 3.75 and 6.03 s for 4446,
+  3243, 3457, 2334, 1930 and 2441 M instructions, that is 627, 453,
+  433, 320, 515 and 405 MIPS. Stats bundle, each kernel as its own
+  process, second run: compiled share 98.8, 99.6, 95.4, 97.7, 99.6 and
+  99.5%; transfers between modules per 1000 instructions 18, 26, 35,
+  41, 26 and 27; module KiB compiled 1206, 1367, 2039, 6096, 830 and
+  1047 in 37-222 ms. Time per instruction follows the transfer rate
+  (regex slowest, sieve fastest); the regex kernel also compiles the
+  same code again and again (466 compiles in a second run). Compiling
+  is under 3% of each kernel's time. Per guest instruction the kernels
+  run 19.1, 20.1, 23.1, 24.0, 19.4 and 24.0 host instructions and 6.9,
+  9.1, 9.9, 13.5, 7.9 and 10.0 cycles (Node 24, the kernel's thread).
+  What a transfer costs and where: kwemu.md, Numbers, Transfers between
+  modules and the entries after it.
 
 ## Next levers (ranked, 2026-11-20)
 
@@ -444,8 +469,31 @@ Apk and shell rows:
 2. **NZCV materialisation**: about 3%. Carrying lazy state across member
    transfers needs a runtime kind for the checked entry's stop path.
 
-The shared-core levers (bigger regions, self-loop exits, threshold) are in
-kwemu.md, Next steps.
+The shared-core levers come first for long-running compiled code (the
+Perl kernels, node and bun loops; kwemu.md, Next steps; 2026-12-04).
+The host is front-end bound on it: perl-k2 and perl-k4 run 20-23 host
+instructions and 9.4-13.2 cycles per guest instruction with 37-39% of
+pipeline slots lost to the front end, from 246-400 KiB of hot code, so
+a change pays only if it removes host instructions without adding hot
+code. Register traffic by path (bounded at 1.8-6.7% of host
+instructions), a hashed dispatch for indirect jumps inside a region,
+regions formed once, bigger regions, registers as wasm parameters,
+per-target links and module format v2 are all measured and rejected
+(kwemu.md, Rejected designs): each cut transfers or instructions and
+lost in cycles to the code it added. Open there: structured forward
+branches for hops inside a region and a shorter path through the
+chained exit (both in progress, unmeasured), the two variance
+mechanisms.
+
+In this front end, `scvtf` and `fcvtzs` with the integer in a V
+register run inline (2026-12-04): perl-k6 made 1.17M calls per run to
+the generic FP helpers (`simd_fp.mapUn`, `miscFp`, `fparith.toFixed`
+through `execGeneric` and `jitGeneric`, about 3.4% of its main thread),
+all for these two forms; inline, perl-k6 is 6.2% faster in cycles (9 of
+10 paired rounds) and no other row or the code size moves. Together
+with the 16384-entry data TLBs the 16 rows of `test/work-bench.sh` are
+3.8% faster in sum (kwemu.md, Numbers, The data TLB).
+`decode.exec` is another 2.1% there.
 
 ## Rejected designs (A64)
 
