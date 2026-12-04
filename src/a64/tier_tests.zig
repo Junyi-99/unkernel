@@ -193,6 +193,179 @@ test "a64 tier: stores into code of pages that share a mark set" {
     for (0..n) |k| try t.expectEqual(@as(u64, 40 + k), try go(&m, 0x100000 + k * 0x10000));
 }
 
+test "a64 tier: write-TLB entries cached before a page gains code, aliases and colliding host pages" {
+    // Every write entry of a page must carry code_flag once the page holds
+    // decoded code, also entries filled before (through two writable aliases
+    // and the executable mapping's own VA), so that stores, including those
+    // of compiled code's inline fast path, take the slow path. Pages whose
+    // host frames are dtlb_n frames apart share a bucket of the write-TLB
+    // reverse map (kwemu.zig, `WRmap`): entries of other pages in the chain
+    // stay unflagged, and flushRange and a refill of the same slot by
+    // another VA take entries out of the middle of a chain.
+    const nb: u64 = kwemu.dtlb_n;
+    var m = try Machine.initSize(t.allocator, (3 * nb + 64) * 4096);
+    defer m.deinit();
+    const fc = m.frame(); // the code page, with two writable aliases
+    const fs = m.frame(); // a page written and run at one VA
+    m.next = (fc - mach.pa_base) + nb * 4096;
+    const col1 = m.frame(); // same bucket as fc
+    m.next = (fc - mach.pa_base) + 2 * nb * 4096;
+    const col2 = m.frame(); // same bucket as fc
+    const fz = m.frame();
+    const xva = 0x100000;
+    const w1 = 0x200000;
+    const w2 = 0x300000;
+    const sva = 0x500000;
+    const zva = w1 + nb * 4096; // the write-TLB slot of w1
+    // Everything is mapped first: a map flushes this CPU's TLB.
+    m.map(xva, fc, R | X);
+    m.map(w1, fc, R | W);
+    m.map(w2, fc, R | W);
+    m.map(sva, fs, R | W | X);
+    m.map(0x401000, col1, R | W);
+    m.map(0x402000, col2, R | W);
+    m.map(zva, fz, R | W);
+    m.code(0x50000, &.{ A.strw(3, 2, 0), A.svc });
+    const store = struct {
+        fn f(mm: *Machine, va: u64, v: u64) !void {
+            mm.regs.x[2] = va;
+            mm.regs.x[3] = v;
+            mm.regs.pc = 0x50000;
+            try expectEv(mm, mach.EV_SYSCALL, mm.run(100));
+            mm.cpu.rmapCheck();
+        }
+    }.f;
+    const go = struct {
+        fn f(mm: *Machine, pc: u64) !u64 {
+            mm.regs.x[0] = 0;
+            mm.regs.pc = pc;
+            try expectEv(mm, mach.EV_SYSCALL, mm.run(100));
+            mm.cpu.rmapCheck();
+            return mm.regs.x[0];
+        }
+    }.f;
+    const add = struct {
+        fn f(imm: u32) u64 {
+            return A.addi(0, 0, imm);
+        }
+    }.f;
+    const put = struct {
+        fn f(mm: *Machine, va: u64, imm: u32) void {
+            const w = [_]u32{ A.addi(0, 0, imm), A.svc };
+            @memcpy(mm.at(va)[0..8], std.mem.sliceAsBytes(&w));
+        }
+    }.f;
+    // Fill the write entries before any code: the code page's aliases, the
+    // colliding pages, the run-in-place page (twice: the store block is
+    // compiled by then where the host compiles eagerly).
+    for (0..2) |_| {
+        for ([_]u64{ w1, w2, 0x401000, 0x402000, sva }) |va| try store(&m, va + 0x800, 0);
+    }
+    put(&m, xva, 1);
+    put(&m, sva, 1);
+    try t.expectEqual(@as(u64, 1), try go(&m, xva));
+    try t.expectEqual(@as(u64, 1), try go(&m, sva));
+    // Stores through every cached entry are seen at once.
+    try store(&m, w1, add(5));
+    try t.expectEqual(@as(u64, 5), try go(&m, xva));
+    try store(&m, w2, add(7));
+    try t.expectEqual(@as(u64, 7), try go(&m, xva));
+    try store(&m, sva, add(9));
+    try t.expectEqual(@as(u64, 9), try go(&m, sva));
+    // Stores to the other pages of the chain leave the code alone.
+    try store(&m, 0x401000, add(60));
+    try store(&m, 0x402000, add(61));
+    try t.expectEqual(@as(u64, 7), try go(&m, xva));
+    // flushRange takes w2's entry out of the chain; the refill finds the
+    // page marked.
+    m.cpu.flushRange(w2, w2 + 4096);
+    m.cpu.rmapCheck();
+    try store(&m, 0x401000 + 0x800, 0);
+    try store(&m, w2, add(11));
+    try t.expectEqual(@as(u64, 11), try go(&m, xva));
+    // Another VA takes w1's slot (its entry leaves the chain), then w1
+    // takes it back.
+    try store(&m, zva, 0);
+    try store(&m, w1, add(13));
+    try t.expectEqual(@as(u64, 13), try go(&m, xva));
+    try store(&m, zva + 4, 0);
+    try t.expectEqual(@as(u64, 13), try go(&m, xva));
+    // A store into a chunk with no code leaves the page's code marked.
+    try store(&m, w1 + 0x800, 0);
+    try store(&m, w2, add(15));
+    try t.expectEqual(@as(u64, 15), try go(&m, xva));
+}
+
+test "a64 tier: another CPU's write entry, cached before the page gains code there" {
+    // Code tracking is per kw_cpu: each CPU flags its own write entries when
+    // it decodes code of the page. CPU B fills its write entries of page P
+    // (through an alias and through P's own VA) before any code, A and then
+    // B decode P, and each one's stores through its cached entries are seen
+    // by its own next run. B sees A's store after B's own IC IVAU.
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const pa = m.frame();
+    m.map(0x100000, pa, R | W | X);
+    m.map(0x200000, pa, R | W);
+    m.code(0x50000, &.{ A.strw(3, 2, 0), A.svc });
+    m.code(0x60000, &.{ A.movz(9, 0x10, 1), A.icivau(9), A.isb, A.svc });
+    const other = try m.newCpu();
+    defer m.freeCpu(other);
+    other.flushAll();
+    var r2: c.Regs = .{};
+    const Run = struct {
+        fn store(mm: *Machine, cpu: *Cpu, r: *c.Regs, va: u64, v: u64) !void {
+            r.x[2] = va;
+            r.x[3] = v;
+            r.pc = 0x50000;
+            cpu.budget = 100;
+            if (cpu == mm.cpu) {
+                mm.regs = r.*;
+                try expectEv(mm, mach.EV_SYSCALL, mm.run(100));
+                r.* = mm.regs;
+            } else try expectEv(mm, mach.EV_SYSCALL, tier.run(cpu, r));
+            cpu.rmapCheck();
+        }
+        fn go(mm: *Machine, cpu: *Cpu, r: *c.Regs, pc: u64) !u64 {
+            r.x[0] = 0;
+            r.pc = pc;
+            cpu.budget = 100;
+            if (cpu == mm.cpu) {
+                mm.regs = r.*;
+                try expectEv(mm, mach.EV_SYSCALL, mm.run(100));
+                r.* = mm.regs;
+            } else try expectEv(mm, mach.EV_SYSCALL, tier.run(cpu, r));
+            cpu.rmapCheck();
+            return r.x[0];
+        }
+    };
+    var r1: c.Regs = .{};
+    const w = [_]u32{ A.addi(0, 0, 1), A.svc };
+    // Both CPUs fill write entries of P before it holds decoded code.
+    for ([_]u64{ 0x200800, 0x100800 }) |va| {
+        try Run.store(&m, other, &r2, va, 0);
+        try Run.store(&m, m.cpu, &r1, va, 0);
+    }
+    @memcpy(m.at(0x100000)[0..8], std.mem.sliceAsBytes(&w));
+    try t.expectEqual(@as(u64, 1), try Run.go(&m, m.cpu, &r1, 0x100000));
+    try t.expectEqual(@as(u64, 1), try Run.go(&m, other, &r2, 0x100000));
+    // B's stores through its alias entry and its same-VA entry.
+    try Run.store(&m, other, &r2, 0x200000, A.addi(0, 0, 3));
+    try t.expectEqual(@as(u64, 3), try Run.go(&m, other, &r2, 0x100000));
+    try Run.store(&m, other, &r2, 0x100000, A.addi(0, 0, 4));
+    try t.expectEqual(@as(u64, 4), try Run.go(&m, other, &r2, 0x100000));
+    // A's own stores through its cached entries.
+    try Run.store(&m, m.cpu, &r1, 0x200000, A.addi(0, 0, 5));
+    try t.expectEqual(@as(u64, 5), try Run.go(&m, m.cpu, &r1, 0x100000));
+    try Run.store(&m, m.cpu, &r1, 0x100000, A.addi(0, 0, 6));
+    try t.expectEqual(@as(u64, 6), try Run.go(&m, m.cpu, &r1, 0x100000));
+    // B sees A's store once B has run IC IVAU of the line.
+    r2.pc = 0x60000;
+    other.budget = 100;
+    try expectEv(&m, mach.EV_SYSCALL, tier.run(other, &r2));
+    try t.expectEqual(@as(u64, 6), try Run.go(&m, other, &r2, 0x100000));
+}
+
 test "a64 tier: kernel rewrite + flush, COW copy, set_pgd, and a rewrite made visible only by IC IVAU" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();

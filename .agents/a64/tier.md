@@ -196,10 +196,13 @@ countdowns and compiled code across resets:
   ring).
 
 **Marking decoded code.** Every decode marks its 64-byte chunks in the
-page's mark (`markCode`; kwemu.md, Coherence). The write TLB (1024
-entries) is scanned only when a page gets its first marked chunk (or gets
-bits again after stores cleared them all); later fills look the page up.
-Scanning on every mark was 12% of npm's busy host time. Marks are exact
+page's mark (`markCode`; kwemu.md, Coherence). The page's write-TLB
+entries are flagged only when it gets its first marked chunk (or gets
+bits again after stores cleared them all), found through a reverse map
+from host page to write-TLB entries; later fills look the page up.
+Scanning the write TLB on every mark was 12% of npm's busy host time,
+and a scan per first chunk grew with the TLB (16384 entries: npm 18%
+slower, 2026-12-04). Marks are exact
 per page, 4096 in sets of 8 ways; a page that finds its set full evicts
 another page's mark and retires that page's generations (its blocks
 revalidate and mark again before they run). The filter it replaced

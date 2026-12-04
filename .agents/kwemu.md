@@ -52,7 +52,8 @@ block is shaped is the ISA's (a64/tier.md).
   vpn` and `add = host - va`, and the tag is compared against the vpn of
   the access's last byte, so page-straddling accesses take the slow path
   for free (still about 15 wasm instructions per access). Read and write
-  TLBs are direct-mapped, 1024 entries each (32 KiB). Against 256 (riscv64
+  TLBs are direct-mapped, 16384 entries each (512 KiB); a log of the last
+  256 fills lets a full flush clear only those. Against 256 (riscv64
   guest, 2026-11-15): apk, sort, gzip and an ash loop 1.5-3% faster; 4096
   gained nothing (Rejected designs).
 - **Ops.** The op arena is an array of 16-byte slots (`kwemu.Slot`) the
@@ -81,8 +82,9 @@ block is shaped is the ISA's (a64/tier.md).
   stores are tracked exactly: pages holding code have a mark (host page
   and a 64-byte-chunk bitmap; 4096 marks in sets of 8 ways), and their
   write-TLB entries carry `code_flag`, which sends stores to the slow
-  path; the write TLB is scanned only when a page gets its first marked
-  chunk. A page that finds its set full takes the way of another page,
+  path; when a page gets its first marked chunk, a reverse map from host
+  page to write-TLB entries (`WRmap`) finds its entries without a scan of
+  the write TLB. A page that finds its set full takes the way of another page,
   whose generations are retired, so its blocks revalidate (and mark again)
   before they run. A store into a marked chunk retires the page's
   generations and ends the block, so self-modifying code takes effect at
@@ -105,9 +107,10 @@ block is shaped is the ISA's (a64/tier.md).
   An interpreted self-loop that an interrupt ends still counts its passes
   towards the compile threshold (`loopDone`): under a stream of IPIs a hot
   loop otherwise never got compiled.
-- **Cache.** 32K block slots, 448K op slots (7 MiB of the 9 MiB
-  `KW_CPU_SIZE`). The op arena has a nursery (320K slots) where blocks
-  are decoded and a tenured ring (128K, `ten_default`) where a block's ops
+- **Cache.** 32K block slots, 413K op slots (6.45 MiB of the 9 MiB
+  `KW_CPU_SIZE`; the data TLBs past 1024 entries each, their fill log
+  and the reverse map take 35K). The op arena has a nursery (285K slots)
+  where blocks are decoded and a tenured ring (128K, `ten_default`) where a block's ops
   are copied when it is compiled. When the nursery fills, only its ops
   are discarded: blocks keep their table entry with pc, host and compile
   countdown (`op_gone`), a re-decode of the same pc and host goes on
