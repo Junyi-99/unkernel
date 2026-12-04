@@ -770,7 +770,7 @@ fn gen(r: std.Random, out: []u32, i: usize) usize {
             1 => 0x0000_0000 | r.uintLessThan(u32, 65536), // udf
             else => r.int(u32),
         },
-        84...87 => w = switch (r.uintLessThan(u32, 8)) { // FP and AdvSIMD
+        84...87 => w = switch (r.uintLessThan(u32, 10)) { // FP and AdvSIMD
             0 => 0x1e60_2800 | (r.uintLessThan(u32, 32) << 16) | (r.uintLessThan(u32, 32) << 5) | r.uintLessThan(u32, 32), // fadd d
             1 => 0x9e67_0000 | (rn << 5) | r.uintLessThan(u32, 32), // fmov d, x
             2 => 0x6f00_e400 | r.uintLessThan(u32, 32), // movi v.2d, #0
@@ -778,6 +778,8 @@ fn gen(r: std.Random, out: []u32, i: usize) usize {
             4 => 0x4ea0_8400 | (r.uintLessThan(u32, 32) << 16) | (r.uintLessThan(u32, 32) << 5) | r.uintLessThan(u32, 32), // add v.4s
             5 => 0x1e62_0000 | (rn << 5) | r.uintLessThan(u32, 32), // scvtf d, w
             6 => 0x1e60_2000 | (r.uintLessThan(u32, 32) << 16) | (r.uintLessThan(u32, 32) << 5), // fcmp d
+            8 => 0x5e21_d800 | (r.uintLessThan(u32, 2) << 29) | (r.uintLessThan(u32, 2) << 22) | (r.uintLessThan(u32, 32) << 5) | r.uintLessThan(u32, 32), // scvtf/ucvtf s|d, s|d
+            9 => 0x5ea1_b800 | (r.uintLessThan(u32, 2) << 29) | (r.uintLessThan(u32, 2) << 22) | (r.uintLessThan(u32, 32) << 5) | r.uintLessThan(u32, 32), // fcvtzs/fcvtzu s|d, s|d
             else => 0x9e66_0000 | (r.uintLessThan(u32, 32) << 5) | rd, // fmov x, d
         },
         88...89 => w = switch (r.uintLessThan(u32, 6)) { // system registers
