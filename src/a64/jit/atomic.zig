@@ -111,6 +111,8 @@ pub fn decode(raw: u32) ?A {
     if (raw & 0xffff_f0df == 0xd503_309f) return .{ .kind = .barrier, .size = 0, .t = 31, .n = 31 }; // DSB, DMB (any option)
     if (raw & 0xffff_f0ff == 0xd503_30df) return .{ .kind = .isb, .size = 0, .t = 31, .n = 31 };
     if (raw & 0xffff_ffe0 == 0xd50b_7420) return .{ .kind = .dczva, .size = 3, .t = t, .n = 31 }; // DC ZVA, Xt
+    // LDAPR{B,H} (FEAT_LRCPC): as LDAR (lse.zig atomicOp).
+    if (raw & 0x3fff_fc00 == 0x38bf_c000) return .{ .kind = .ldar, .size = size, .t = t, .n = n };
     // Atomic memory operations: size 111 V 00 A R 1 Rs o3 opc 00 Rn Rt (V = 0)
     if (raw & 0x3f20_0c00 == 0x3820_0000) {
         const opc: u4 = @intCast((raw >> 12) & 7);

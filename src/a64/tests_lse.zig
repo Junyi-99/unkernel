@@ -332,7 +332,6 @@ test "a64 lse: ILLEGAL while disabled, reserved neighbours ILLEGAL, ID_AA64ISAR0
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (1 << 12), // o3 = 1, opc = 001 (ST64BV0, RCWCLR)
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (2 << 12),
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (3 << 12), // ST64B, LD64B
-        ldop(3, 1, 0, .add, 31, 3, 2) | (1 << 15) | (4 << 12), // LDAPR (FEAT_LRCPC)
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (5 << 12),
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (7 << 12),
         casw(3, 0, 0, 1, 3, 2) & ~@as(u32, 1 << 10), // CAS with Rt2 != 11111
@@ -503,4 +502,27 @@ test "a64 lse: shared-memory atomics on host threads: counters, a CAS lock, 128-
     try t.expectEqual(n, sh.locked);
     try t.expectEqual(@as(u64, per * nthreads / 2 - 1), sh.pair[0]);
     try t.expectEqual(@as(u64, 8), sh.pair[1]);
+}
+
+test "a64 lrcpc: LDAPR loads like LDAR (X, W, B), also while LSE is off" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 1);
+    m.regs.x[3] = 0x20000;
+    put64(&m, 0x20000, 0x1122_3344_5566_7788);
+    const lrcpc: u32 = (1 << 15) | (4 << 12); // o3 = 1, opc = 100
+    const ldapr_x = ldop(3, 1, 0, .add, 31, 3, 2) | lrcpc; // ldapr x2, [x3]
+    const ldapr_w = ldop(2, 1, 0, .add, 31, 3, 5) | lrcpc; // ldapr w5, [x3]
+    const ldapr_b = ldop(0, 1, 0, .add, 31, 3, 6) | lrcpc; // ldaprb w6, [x3]
+    for ([_]bool{ true, false }) |lse_on| {
+        if (!lse_on) _ = run.setIsa(m.cpu, c.implemented & ~c.featureBit(.lse));
+        m.regs.x[2] = 0;
+        m.regs.x[5] = ~@as(u64, 0);
+        m.regs.x[6] = ~@as(u64, 0);
+        m.code(if (lse_on) 0x10000 else 0x11000, &.{ ldapr_x, ldapr_w, ldapr_b, svc0 });
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+        try t.expectEqual(@as(u64, 0x1122_3344_5566_7788), m.regs.x[2]);
+        try t.expectEqual(@as(u64, 0x5566_7788), m.regs.x[5]);
+        try t.expectEqual(@as(u64, 0x88), m.regs.x[6]);
+    }
 }
