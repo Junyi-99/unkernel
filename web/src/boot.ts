@@ -2086,6 +2086,14 @@ export function start(): void {
 		});
 		for (const name of ["open", "xdg-open"])
 			vm.addCommand(name, openUrl, { timeout: 120000 }).catch((e: Error) => ui.hostLog(`[host] the guest's ${name}: ${e.message}`));
+		// The guest's `node` on this browser's engine (?nodecompat=1): loaded only when asked for.
+		if (cfg.nodecompat) {
+			const added = vm;
+			Promise.all([import("../../js/nodecompat/web/index.ts"), import("virtual:unkernel-node-lib")])
+				.then(([{ nodeCommand }, lib]) => added.addCommand("node", nodeCommand({ libUrl: lib.default })))
+				.then(() => ui.hostLog("[host] the guest's node runs on this browser's engine (experimental)"))
+				.catch((e: Error) => ui.hostLog(`[host] nodecompat: ${e.message}`));
+		}
 		checkReady();
 		const inst = local();
 		if (inst) {

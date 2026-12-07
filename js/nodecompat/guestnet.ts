@@ -20,12 +20,14 @@ export interface GuestNetDeps {
 	/** The guest has the process and socket service (protocol version 3). */
 	available: boolean;
 	hold(d: number): void;
-	plat: { require(name: string): any; nodeLib?: NodeLib };
+	plat: { require(name: string): any; nodeLib?: NodeLib; tls?: (deps: { fs: any; spawn(file: string, args: string[], options: object): any; env(): Record<string, string | undefined> }) => any };
 	process: any;
 	cwd(): string;
 	readFile(path: string): string | undefined;
 	unlink(path: string): void;
 	writeFile(path: string, data: Uint8Array): void;
+	/** The guest's node:fs, for a platform's own node:tls. */
+	fs: unknown;
 }
 
 /** The names builtin() answers for. */
@@ -61,7 +63,9 @@ export function createGuestNet(d: GuestNetDeps) {
 		util: plat.require("util"), net, unlink: d.unlink, writeFile: d.writeFile,
 	}));
 
-	const tls = () => lazy("tls", () => createTls({ net: net(), host: plat.require("tls"), env: () => d.process.env }));
+	const tls = () => lazy("tls", () => plat.tls
+		? plat.tls({ fs: d.fs, spawn: (file, args, options) => cp().module.spawn(file, args, options), env: () => d.process.env })
+		: createTls({ net: net(), host: plat.require("tls"), env: () => d.process.env }));
 	// Node's own http where the platform can run it; the one written here elsewhere, or with
 	// NODECOMPAT_HTTP=own in the environment (to compare the two).
 	const http = (): { http: any; https: () => any; internal?: (id: string) => any } => lazy("http", () => {

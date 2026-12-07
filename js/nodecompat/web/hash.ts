@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// The digests node:crypto computes synchronously, which WebCrypto cannot:
+// MD5, SHA-1 and SHA-2. The round constants are computed from what defines
+// them (roots of the first primes, sines), not listed.
+
+const PRIMES: bigint[] = [];
+for (let n = 2n; PRIMES.length < 80; n++) if (PRIMES.every((p) => n % p)) PRIMES.push(n);
+
+function root(n: bigint, degree: bigint): bigint {
+	let x = 1n << (BigInt(n.toString(2).length) / degree + 1n);
+	for (;;) {
+		const next = ((degree - 1n) * x + n / x ** (degree - 1n)) / degree;
+		if (next >= x) return x;
+		x = next;
+	}
+}
+/** The first 64 bits of the fraction of a root, as [high, low]. */
+const fraction = (p: bigint, degree: bigint): [number, number] => {
+	const f = root(p << (64n * degree), degree) & 0xffffffffffffffffn;
+	return [Number(f >> 32n) | 0, Number(f & 0xffffffffn) | 0];
+};
+const K512 = PRIMES.map((p) => fraction(p, 3n));
+const H512 = PRIMES.slice(0, 8).map((p) => fraction(p, 2n));
+const H384 = PRIMES.slice(8, 16).map((p) => fraction(p, 2n));
+const K256 = Int32Array.from(K512.slice(0, 64), (k) => k[0]);
+const MD5K = Int32Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 2 ** 32) | 0);
+
+/** The message with its padding: a 1 bit, zeros, and its length in bits. */
+function pad(data: Uint8Array, block: number, lengthBytes: number, little: boolean): DataView {
+	const total = Math.ceil((data.length + 1 + lengthBytes) / block) * block;
+	const out = new Uint8Array(total);
+	out.set(data);
+	out[data.length] = 0x80;
+	const view = new DataView(out.buffer);
+	const bits = BigInt(data.length) * 8n;
+	if (little) view.setBigUint64(total - 8, bits, true);
+	else view.setBigUint64(total - 8, bits, false);
+	return view;
+}
+
+const rol = (x: number, n: number) => (x << n) | (x >>> (32 - n));
+const ror = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+function words(state: Int32Array | number[], bytes: number, little = false): Uint8Array {
+	const out = new Uint8Array(bytes);
+	const view = new DataView(out.buffer);
+	for (let i = 0; i < bytes / 4; i++) view.setInt32(i * 4, state[i]!, little);
+	return out;
+}
+
+function md5(data: Uint8Array): Uint8Array {
+	const m = pad(data, 64, 8, true);
+	const h = [0x67452301, 0xefcdab89 | 0, 0x98badcfe | 0, 0x10325476];
+	const S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+	for (let at = 0; at < m.byteLength; at += 64) {
+		let [a, b, c, d] = h as [number, number, number, number];
+		for (let i = 0; i < 64; i++) {
+			const r = i >> 4;
+			const f = r === 0 ? (b & c) | (~b & d) : r === 1 ? (d & b) | (~d & c) : r === 2 ? b ^ c ^ d : c ^ (b | ~d);
+			const g = r === 0 ? i : r === 1 ? (5 * i + 1) % 16 : r === 2 ? (3 * i + 5) % 16 : (7 * i) % 16;
+			const t = d;
+			d = c;
+			c = b;
+			b = (b + rol((a + f + MD5K[i]! + m.getInt32(at + g * 4, true)) | 0, S[r * 4 + (i % 4)]!)) | 0;
+			a = t;
+		}
+		h[0] = (h[0]! + a) | 0;
+		h[1] = (h[1]! + b) | 0;
+		h[2] = (h[2]! + c) | 0;
+		h[3] = (h[3]! + d) | 0;
+	}
+	return words(h, 16, true);
+}
+
+function sha1(data: Uint8Array): Uint8Array {
+	const m = pad(data, 64, 8, false);
+	const h = [0x67452301, 0xefcdab89 | 0, 0x98badcfe | 0, 0x10325476, 0xc3d2e1f0 | 0];
+	const w = new Int32Array(80);
+	for (let at = 0; at < m.byteLength; at += 64) {
+		for (let i = 0; i < 80; i++) w[i] = i < 16 ? m.getInt32(at + i * 4) : rol(w[i - 3]! ^ w[i - 8]! ^ w[i - 14]! ^ w[i - 16]!, 1);
+		let [a, b, c, d, e] = h as [number, number, number, number, number];
+		for (let i = 0; i < 80; i++) {
+			const f = i < 20 ? (b & c) | (~b & d) : i < 40 ? b ^ c ^ d : i < 60 ? (b & c) | (b & d) | (c & d) : b ^ c ^ d;
+			const k = i < 20 ? 0x5a827999 : i < 40 ? 0x6ed9eba1 : i < 60 ? 0x8f1bbcdc : 0xca62c1d6;
+			const t = (rol(a, 5) + f + e + k + w[i]!) | 0;
+			e = d;
+			d = c;
+			c = rol(b, 30);
+			b = a;
+			a = t;
+		}
+		[a, b, c, d, e].forEach((v, i) => (h[i] = (h[i]! + v) | 0));
+	}
+	return words(h, 20);
+}
+
+function sha256(data: Uint8Array, init: number[], bytes: number): Uint8Array {
+	const m = pad(data, 64, 8, false);
+	const h = Int32Array.from(init);
+	const w = new Int32Array(64);
+	for (let at = 0; at < m.byteLength; at += 64) {
+		for (let i = 0; i < 16; i++) w[i] = m.getInt32(at + i * 4);
+		for (let i = 16; i < 64; i++) {
+			const x = w[i - 15]!, y = w[i - 2]!;
+			w[i] = (w[i - 16]! + (ror(x, 7) ^ ror(x, 18) ^ (x >>> 3)) + w[i - 7]! + (ror(y, 17) ^ ror(y, 19) ^ (y >>> 10))) | 0;
+		}
+		let a = h[0]!, b = h[1]!, c = h[2]!, d = h[3]!, e = h[4]!, f = h[5]!, g = h[6]!, k = h[7]!;
+		for (let i = 0; i < 64; i++) {
+			const t1 = (k + (ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)) + ((e & f) ^ (~e & g)) + K256[i]! + w[i]!) | 0;
+			const t2 = ((ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+			k = g;
+			g = f;
+			f = e;
+			e = (d + t1) | 0;
+			d = c;
+			c = b;
+			b = a;
+			a = (t1 + t2) | 0;
+		}
+		h[0] = h[0]! + a;
+		h[1] = h[1]! + b;
+		h[2] = h[2]! + c;
+		h[3] = h[3]! + d;
+		h[4] = h[4]! + e;
+		h[5] = h[5]! + f;
+		h[6] = h[6]! + g;
+		h[7] = h[7]! + k;
+	}
+	return words(h, bytes);
+}
+
+/** SHA-512 on pairs of 32-bit halves: [high, low] at even and odd indexes. */
+function sha512(data: Uint8Array, init: [number, number][], bytes: number): Uint8Array {
+	const m = pad(data, 128, 16, false);
+	const h = Int32Array.from(init.flat());
+	const w = new Int32Array(160);
+	const v = new Int32Array(16);
+	let hi = 0, lo = 0;
+	/** hi:lo += x:y */
+	const add = (x: number, y: number) => {
+		const sum = (lo >>> 0) + (y >>> 0);
+		lo = sum | 0;
+		hi = (hi + x + (sum > 0xffffffff ? 1 : 0)) | 0;
+	};
+	// The rotations and shifts of a 64-bit x:y by n < 32, and by n + 32 with the halves exchanged.
+	const rh = (x: number, y: number, n: number) => (x >>> n) | (y << (32 - n));
+	for (let at = 0; at < m.byteLength; at += 128) {
+		for (let i = 0; i < 32; i++) w[i] = m.getInt32(at + i * 4);
+		for (let i = 32; i < 160; i += 2) {
+			const xh = w[i - 30]!, xl = w[i - 29]!, yh = w[i - 4]!, yl = w[i - 3]!;
+			hi = w[i - 32]!;
+			lo = w[i - 31]!;
+			add(rh(xh, xl, 1) ^ rh(xh, xl, 8) ^ (xh >>> 7), rh(xl, xh, 1) ^ rh(xl, xh, 8) ^ rh(xl, xh, 7));
+			add(w[i - 14]!, w[i - 13]!);
+			add(rh(yh, yl, 19) ^ rh(yl, yh, 29) ^ (yh >>> 6), rh(yl, yh, 19) ^ rh(yh, yl, 29) ^ rh(yl, yh, 6));
+			w[i] = hi;
+			w[i + 1] = lo;
+		}
+		v.set(h);
+		for (let i = 0; i < 80; i++) {
+			const ah = v[0]!, al = v[1]!, bh = v[2]!, bl = v[3]!, ch = v[4]!, cl = v[5]!;
+			const eh = v[8]!, el = v[9]!, fh = v[10]!, fl = v[11]!, gh = v[12]!, gl = v[13]!;
+			hi = v[14]!;
+			lo = v[15]!;
+			add(rh(eh, el, 14) ^ rh(eh, el, 18) ^ rh(el, eh, 9), rh(el, eh, 14) ^ rh(el, eh, 18) ^ rh(eh, el, 9));
+			add((eh & fh) ^ (~eh & gh), (el & fl) ^ (~el & gl));
+			add(K512[i]![0], K512[i]![1]);
+			add(w[2 * i]!, w[2 * i + 1]!);
+			const t1h = hi, t1l = lo;
+			hi = rh(ah, al, 28) ^ rh(al, ah, 2) ^ rh(al, ah, 7);
+			lo = rh(al, ah, 28) ^ rh(ah, al, 2) ^ rh(ah, al, 7);
+			add((ah & bh) ^ (ah & ch) ^ (bh & ch), (al & bl) ^ (al & cl) ^ (bl & cl));
+			const t2h = hi, t2l = lo;
+			v.copyWithin(2, 0, 14);
+			hi = v[8]!;
+			lo = v[9]!;
+			add(t1h, t1l);
+			v[8] = hi;
+			v[9] = lo;
+			hi = t1h;
+			lo = t1l;
+			add(t2h, t2l);
+			v[0] = hi;
+			v[1] = lo;
+		}
+		for (let i = 0; i < 16; i += 2) {
+			hi = h[i]!;
+			lo = h[i + 1]!;
+			add(v[i]!, v[i + 1]!);
+			h[i] = hi;
+			h[i + 1] = lo;
+		}
+	}
+	return words(h, bytes);
+}
+
+export interface Digest {
+	/** Bytes of a block, which HMAC pads its key to. */
+	block: number;
+	run(data: Uint8Array): Uint8Array;
+}
+
+export const DIGESTS: Record<string, Digest> = {
+	md5: { block: 64, run: md5 },
+	sha1: { block: 64, run: sha1 },
+	sha224: { block: 64, run: (d) => sha256(d, H384.map((h) => h[1]), 28) },
+	sha256: { block: 64, run: (d) => sha256(d, H512.map((h) => h[0]), 32) },
+	sha384: { block: 128, run: (d) => sha512(d, H384, 48) },
+	sha512: { block: 128, run: (d) => sha512(d, H512, 64) },
+};
+
+export function concat(chunks: Uint8Array[]): Uint8Array {
+	if (chunks.length === 1) return chunks[0]!;
+	const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+	let at = 0;
+	for (const c of chunks) {
+		out.set(c, at);
+		at += c.length;
+	}
+	return out;
+}
+
+export function hmac(d: Digest, key: Uint8Array, data: Uint8Array): Uint8Array {
+	const k = new Uint8Array(d.block);
+	k.set(key.length > d.block ? d.run(key) : key);
+	const inner = d.run(concat([k.map((b) => b ^ 0x36), data]));
+	return d.run(concat([k.map((b) => b ^ 0x5c), inner]));
+}

@@ -171,6 +171,9 @@
 //   ?root=initramfs                   safe mode for this boot (kw.root=initramfs): the plain
 //                                      image root instead of the overlay root; /data stays
 //                                      mounted (Settings' Safe mode button; .agents/data-disk.md)
+//   ?nodecompat=1                      experimental: the guest's `node` runs on the browser's
+//                                      JavaScript engine (js/nodecompat/web); without
+//                                      ciphers, TLS servers or worker_threads
 //   ?worker=1                          run the kernel in a Web Worker (the SDK's
 //                                      createKernel({ worker: true })), so it never blocks the
 //                                      page. The data disk and the Wisp network are built in the
@@ -369,6 +372,8 @@ export interface Config {
 	tsHost: string;
 	/** kwemu's JIT tier (?jit=0 turns it off). */
 	jit: boolean;
+	/** The guest's `node` on the browser's engine (?nodecompat=1; needs a cross-origin isolated page). */
+	nodecompat: boolean;
 	/** A display, /dev/fb0 (on unless ?display=0). */
 	display: boolean;
 	/** A sound card, played with Web Audio (on unless ?sound=0). */
@@ -761,6 +766,7 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		tsServerKey,
 		tsHost,
 		jit: params.get("jit") !== "0",
+		nodecompat: url.get("nodecompat") === "1" && typeof crossOriginIsolated === "boolean" && crossOriginIsolated,
 		display: params.get("display") !== "0",
 		sound: params.get("sound") !== "0",
 		mic: params.get("mic") !== "0" && params.get("sound") !== "0",
