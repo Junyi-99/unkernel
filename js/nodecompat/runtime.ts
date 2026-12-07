@@ -7,7 +7,7 @@
 // by the guest's kernel. See host.ts for the other end.
 //
 // The runtime does not depend on a platform: its entry (worker-node.ts for
-// Node, later one for browsers) gives it a message port and the modules of
+// Node, web/worker-web.ts for browsers) gives it a message port and the modules of
 // the platform it builds on (path, events, stream, buffer, ...).
 
 import { createFs, type Answer } from "./guestfs.ts";
@@ -60,6 +60,10 @@ export interface Platform {
 	requireEsm?: (file: string) => any;
 	/** Run a classic script so that import() inside it works (vm.Script with the default loader). */
 	runScript?: (code: string, filename: string) => unknown;
+	/** node:worker_threads of a platform that cannot start workers: the main thread's side of it. */
+	noWorkers?: () => unknown;
+	/** node:tls, where the platform has none that works on the guest's sockets (web/tls.ts). */
+	tls?: (deps: { fs: any; spawn(file: string, args: string[], options: object): any; env(): Record<string, string | undefined> }) => any;
 	/** worker_threads: where the platform's worker runs this runtime (the program's Workers start it; workers.ts). */
 	workerEntry?: string | URL;
 }
@@ -341,7 +345,7 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 
 	// -- processes and the network (guestnet.ts) -----------------------------------
 	const guest = createGuestNet({
-		port, bridge, available: !!init.svc, hold, plat, process: proc, cwd: () => cwd,
+		port, bridge, available: !!init.svc, hold, plat, process: proc, cwd: () => cwd, fs,
 		readFile: (f) => { try { return fs.readFileSync(f, "utf8") as string; } catch { return undefined; } },
 		unlink: (f) => { try { fs.unlinkSync(f); } catch { /* gone already */ } },
 		writeFile: (f, data) => { fs.writeFileSync(f, data); },
@@ -417,6 +421,7 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 			if (name === "tty") return ttyModule();
 			if (name === "module") return ModuleApi;
 			if (name === "worker_threads" && plat.workerEntry) return workerThreads ??= createWorkerThreads({ plat, init, proc, cwd: () => cwd, path: path.posix, port, Readable, Writable, Buffer: Buf });
+			if (name === "worker_threads" && plat.noWorkers) return workerThreads ??= plat.noWorkers();
 			if (PASSTHROUGH.has(name)) return plat.require(name);
 			if ((GUEST_MODULES as readonly string[]).includes(name)) return guest.builtin(name) ?? refuse(name);
 			if (REFUSED.has(name)) return refusedModule(name);

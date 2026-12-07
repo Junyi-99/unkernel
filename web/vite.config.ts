@@ -58,6 +58,7 @@ import { defineConfig, type Plugin } from "vite";
 import { nitro } from "nitro/vite";
 import { pageSource, servedName } from "./scripts/kernel.ts";
 import { kernelPlugin } from "./scripts/kernel-plugin.ts";
+import { nodeLibPlugin } from "./scripts/node-lib-plugin.ts";
 import { IMMUTABLE } from "./server/range.ts";
 
 const require = createRequire(import.meta.url);
@@ -196,6 +197,8 @@ export default defineConfig({
 		// src/sdk.ts's kernelUrl and kernelSmpUrl, glUrl and vkShaderUrl, and
 		// src/config.ts's distros; the dev server's /distros/, /_gl/ and /_vk/.
 		kernelPlugin(),
+		// virtual:unkernel-node-lib, for ?nodecompat=1.
+		nodeLibPlugin(),
 		{
 			// Files in public/ are answered by Nitro's dev handler, with neither
 			// server.headers above nor the route rules below. Set the isolation

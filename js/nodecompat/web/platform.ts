@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// runtime.ts's Platform without Node: the modules from Node's own lib/
+// sources (lib.ts), the event loop from loop.ts, and a stand-in for the
+// host's process. For a browser's worker (worker-web.ts); nothing here is
+// Node's or the DOM's.
+//
+// Not here yet: ciphers and keys, Brotli, Zstandard, TLS servers and
+// worker_threads.
+
+import { createEsmEngine } from "./esm.ts";
+import { createHashes } from "./crypto.ts";
+import { createLib } from "./lib.ts";
+import { createLoop } from "./loop.ts";
+import { createGuestTls } from "./tls.ts";
+import type { Platform, Port } from "../runtime.ts";
+
+export interface WebPlatformOptions {
+	/** lib/'s sources by module id, and the version they are. */
+	sources: Record<string, string>;
+	version: string;
+	versions: Record<string, string>;
+	/** The channel to the host. */
+	port: Port;
+	/** The guest's TLS client (kwtls.zig), base64, if it was built. */
+	kwtls?: string;
+}
+
+/** Modules of lib/ that work on the bindings written here. */
+const FROM_LIB = new Set([
+	"assert", "assert/strict", "async_hooks", "buffer", "console", "diagnostics_channel", "events", "path", "path/posix", "path/win32",
+	"punycode", "querystring", "readline", "readline/promises", "stream", "stream/promises", "stream/web", "stream/consumers",
+	"string_decoder", "url", "util", "util/types", "sys", "zlib",
+]);
+
+export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; port: Port } {
+	const g = globalThis as any;
+	const handlers = new Map<string, ((...a: any[]) => void)[]>();
+	const emit = (name: string, ...a: unknown[]): boolean => {
+		const list = handlers.get(name);
+		for (const f of list ?? []) f(...a);
+		return !!list?.length;
+	};
+	const loop = createLoop((e) => {
+		if (!emit("uncaughtException", e)) throw e;
+	});
+	const started = performance.now();
+	// To block for ever is how a worker stops where it stands: the host ends it on the "exit" it was sent.
+	const stop = (): never => {
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+		throw new Error("unreachable");
+	};
+	const hrtime: any = (prev?: [number, number]): [number, number] => {
+		const ns = hrtime.bigint() - (prev ? BigInt(prev[0]) * 1000000000n + BigInt(prev[1]) : 0n);
+		return [Number(ns / 1000000000n), Number(ns % 1000000000n)];
+	};
+	hrtime.bigint = () => BigInt(Math.round(performance.now() * 1e6));
+
+	const real: any = {
+		// lib/ asks this process: the program's directory and environment, once the runtime has set its own.
+		get env() {
+			return g.process !== real && g.process?.env ? g.process.env : {};
+		},
+		cwd: () => (g.process !== real ? g.process?.cwd?.() : undefined) ?? "/",
+		argv: [], execArgv: [], platform: "linux", arch: "arm64", features: {}, release: { name: "node" },
+		version: o.version, versions: o.versions, exitCode: undefined,
+		nextTick: loop.nextTick,
+		hrtime,
+		uptime: () => (performance.now() - started) / 1000,
+		memoryUsage: Object.assign(() => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }), { rss: () => 0 }),
+		cpuUsage: () => ({ user: 0, system: 0 }),
+		resourceUsage: () => ({}),
+		emitWarning: (w: unknown) => emit("warning", typeof w === "string" ? new Error(w) : w),
+		on(name: string, f: (...a: any[]) => void) {
+			handlers.set(name, [...(handlers.get(name) ?? []), f]);
+			return real;
+		},
+		listenerCount: (name: string) => handlers.get(name)?.length ?? 0,
+		listeners: (name: string) => handlers.get(name) ?? [],
+		emit,
+		exit(code?: number) {
+			emit("exit", code ?? real.exitCode ?? 0);
+			stop();
+		},
+	};
+
+	// The program's own module, while its top-level await is not over.
+	let unsettled = false;
+	// Nothing left to wait for: as Node, "beforeExit", and "exit" if that asked for nothing more.
+	let before = false;
+	loop.onIdle(() => {
+		if (!before) {
+			before = true;
+			emit("beforeExit", real.exitCode ?? 0);
+			loop.portRef(false);
+		} else {
+			if (unsettled) emit("warning", new Error("Detected unsettled top-level await"));
+			emit("exit", real.exitCode ?? (unsettled ? 13 : 0));
+		}
+	});
+	const port: Port = {
+		post: o.port.post,
+		onMessage: (cb) => o.port.onMessage((m) => {
+			before = false;
+			cb(m);
+		}),
+		ref: (on) => {
+			if (on) before = false;
+			loop.portRef(on);
+		},
+	};
+
+	// Node's performance has this and a browser's does not; the undici that packages bundle calls it after each request.
+	g.performance.markResourceTiming ??= () => {};
+	g.setTimeout = loop.setTimeout;
+	g.setInterval = loop.setInterval;
+	g.setImmediate = loop.setImmediate;
+	g.clearTimeout = g.clearInterval = g.clearImmediate = loop.clear;
+	// What the browser reports of a throw or a rejection nobody caught.
+	g.addEventListener?.("error", (e: any) => {
+		if (emit("uncaughtException", e.error ?? e.message)) e.preventDefault();
+	});
+	g.addEventListener?.("unhandledrejection", (e: any) => {
+		if (emit("unhandledRejection", e.reason, e.promise)) e.preventDefault();
+	});
+
+	const lib = createLib({ source: (id) => o.sources[id], process: real });
+	g.Buffer = lib.require("buffer").Buffer;
+
+	const timers = {
+		setTimeout: loop.setTimeout, setInterval: loop.setInterval, setImmediate: loop.setImmediate,
+		clearTimeout: loop.clear, clearInterval: loop.clear, clearImmediate: loop.clear,
+	};
+	const later = (make: (done: (v?: unknown) => void) => unknown) => (value: unknown, signal?: AbortSignal) =>
+		new Promise((resolve, reject) => {
+			if (signal?.aborted) return reject(abortError(signal));
+			const t = make(() => resolve(value));
+			signal?.addEventListener("abort", () => {
+				loop.clear(t);
+				reject(abortError(signal));
+			}, { once: true });
+		});
+	const abortError = (s: AbortSignal) => Object.assign(new Error("The operation was aborted", { cause: s.reason }), { name: "AbortError", code: "ABORT_ERR" });
+	const timersPromises = {
+		setTimeout: (ms?: number, value?: unknown, opts?: any) => later((d) => loop.setTimeout(d, ms))(value, opts?.signal),
+		setImmediate: (value?: unknown, opts?: any) => later((d) => loop.setImmediate(d))(value, opts?.signal),
+		async *setInterval(ms?: number, value?: unknown, opts?: any) {
+			for (;;) yield await later((d) => loop.setTimeout(d, ms))(value, opts?.signal);
+		},
+		scheduler: { wait: (ms: number, opts?: any) => later((d) => loop.setTimeout(d, ms))(undefined, opts?.signal), yield: () => later((d) => loop.setImmediate(d))(undefined) },
+	};
+
+	const own: Record<string, () => unknown> = {
+		timers: () => ({ ...timers, promises: timersPromises }),
+		"timers/promises": () => timersPromises,
+		perf_hooks: () => ({ performance: globalThis.performance, PerformanceObserver: (globalThis as any).PerformanceObserver }),
+		os: () => ({
+			constants: lib.internalBinding("constants").os,
+			cpus: () => Array.from({ length: g.navigator?.hardwareConcurrency ?? 1 }, () => ({ model: "unkernel", speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } })),
+			availableParallelism: () => g.navigator?.hardwareConcurrency ?? 1,
+			release: () => "7.3.0", version: () => "unkernel", uptime: () => real.uptime(), loadavg: () => [0, 0, 0],
+			totalmem: () => 1 << 30, freemem: () => 1 << 29, networkInterfaces: () => ({}), getPriority: () => 0, setPriority: () => {},
+		}),
+		tty: () => ({ ReadStream: class ReadStream {}, WriteStream: class WriteStream {} }),
+		vm: () => ({
+			runInThisContext: (code: string) => (0, eval)(code),
+			compileFunction: (code: string, params: string[] = []) => new Function(...params, code),
+			Script: class {
+				code: string;
+				constructor(code: string) {
+					this.code = code;
+				}
+				runInThisContext() {
+					return (0, eval)(this.code);
+				}
+			},
+		}),
+		// What runtime.ts fills in itself, or completes its own modules from.
+		module: () => ({}),
+		// What the runtime's net, dns and http (http.ts) take from the platform's.
+		net: () => {
+			const { isIP, isIPv4, isIPv6 } = lib.require("internal/net");
+			return { isIP, isIPv4, isIPv6 };
+		},
+		http: () => ({
+			METHODS: "ACL BIND CHECKOUT CONNECT COPY DELETE GET HEAD LINK LOCK M-SEARCH MERGE MKACTIVITY MKCALENDAR MKCOL MOVE NOTIFY OPTIONS PATCH POST PROPFIND PROPPATCH PURGE PUT QUERY REBIND REPORT SEARCH SOURCE SUBSCRIBE TRACE UNBIND UNLINK UNLOCK UNSUBSCRIBE".split(" "),
+			// The table as lib has it.
+			STATUS_CODES: new Function(`return ${/const STATUS_CODES = (\{[\s\S]*?\n\});/.exec(o.sources._http_server!)![1]}`)(),
+		}),
+		// Only for the runtime's net to tell a TLSSocket: the program's tls is Platform.tls.
+		tls: () => ({ TLSSocket: class TLSSocket {} }),
+		crypto: () => {
+			const { Buffer } = lib.require("buffer");
+			const fill = <T extends ArrayBufferView>(view: T): T => {
+				const bytes = new Uint8Array(view.buffer as ArrayBuffer, view.byteOffset, view.byteLength);
+				for (let i = 0; i < bytes.length; i += 65536) crypto.getRandomValues(bytes.subarray(i, i + 65536));
+				return view;
+			};
+			return {
+				...createHashes(Buffer, lib.require("stream").Transform, loop.nextTick),
+				webcrypto: g.crypto, subtle: g.crypto?.subtle, getRandomValues: (v: Uint8Array) => fill(v),
+				randomUUID: () => g.crypto.randomUUID(),
+				randomFillSync: (v: any, offset = 0, size = v.length - offset) => (fill(v.subarray(offset, offset + size)), v),
+				randomBytes: (n: number, cb?: Function) => {
+					const b = fill(Buffer.allocUnsafe(n));
+					if (!cb) return b;
+					loop.nextTick(cb, null, b);
+				},
+				randomInt: (min: number, max?: number, cb?: Function) => {
+					if (typeof max === "function") [cb, max] = [max, undefined];
+					if (max === undefined) [min, max] = [0, min];
+					const range = max - min;
+					const limit = 2 ** 48 - (2 ** 48 % range);
+					let x: number;
+					do {
+						const w = fill(new Uint32Array(2)) as Uint32Array;
+						x = w[0]! * 65536 + (w[1]! & 0xffff);
+					} while (x >= limit);
+					if (!cb) return min + (x % range);
+					loop.nextTick(cb, null, min + (x % range));
+				},
+			};
+		},
+		// What a browser tells of its heap, if it does; npm sizes a cache by the limit.
+		v8: () => {
+			const memory = () => g.performance?.memory ?? { jsHeapSizeLimit: 2 ** 31, totalJSHeapSize: 0, usedJSHeapSize: 0 };
+			return {
+				getHeapStatistics: () => {
+					const m = memory();
+					return { heap_size_limit: m.jsHeapSizeLimit, total_heap_size: m.totalJSHeapSize, used_heap_size: m.usedJSHeapSize, total_available_size: m.jsHeapSizeLimit - m.usedJSHeapSize, malloced_memory: 0, external_memory: 0 };
+				},
+				getHeapSpaceStatistics: () => [],
+				setFlagsFromString: () => {},
+				cachedDataVersionTag: () => 0,
+			};
+		},
+		// Packages read HTTP/2's constants without using it (npm's agent): no HTTP/2 itself.
+		http2: () => {
+			const status = Object.entries(require("http").STATUS_CODES as Record<string, string>).map(([code, text]) => [`HTTP_STATUS_${text.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`, Number(code)]);
+			const PSEUDO = ["status", "method", "path", "authority", "scheme", "protocol"];
+			const constants = new Proxy(Object.fromEntries(status) as Record<string, unknown>, {
+				get: (t, k) => {
+					if (typeof k !== "string" || k in t) return t[k as string];
+					const m = /^HTTP2_(HEADER|METHOD)_(\w+)$/.exec(k);
+					if (!m) return undefined;
+					if (m[1] === "METHOD") return m[2]!.replaceAll("_", "-");
+					const name = m[2]!.toLowerCase().replaceAll("_", "-");
+					return PSEUDO.includes(name) ? `:${name}` : name;
+				},
+			});
+			const none = () => {};
+			return { constants, connect: none, createServer: none, createSecureServer: none, getDefaultSettings: none };
+		},
+	};
+	const cache = new Map<string, unknown>();
+	const require = (name: string): any => {
+		if (FROM_LIB.has(name)) return lib.require(name);
+		let m = cache.get(name);
+		if (m === undefined) {
+			const make = own[name];
+			// Others (the network modules the runtime has its own of) are empty: nothing to complete with.
+			m = make ? make() : {};
+			cache.set(name, m);
+		}
+		return m;
+	};
+
+	// ES modules (esm.ts here), and import() in the CommonJS and eval sources.
+	let parse: Function | undefined;
+	const esm = createEsmEngine({
+		parse: (source, options) => (parse ??= lib.require("internal/deps/acorn/acorn/dist/acorn").parse)!(source, options),
+		platformBuiltin: require,
+	});
+	const importFrom = (file: string) => (specifier: unknown, options?: unknown) => esm.dynamicImport(specifier, `file://${encodeURI(file)}`, options);
+	const compile = (code: string, params: string[], filename: string): Function =>
+		new Function("__kw_import", `return function(${params.join(",")}){${esm.rewriteImports(code)}\n}\n//# sourceURL=file://${encodeURI(filename)}`)(importFrom(filename));
+
+	const tls: Platform["tls"] = ({ fs, spawn, env }) => createGuestTls({
+		fs, spawn, env,
+		helper: () => (o.kwtls ? lib.require("buffer").Buffer.from(o.kwtls, "base64") : undefined),
+		Duplex: lib.require("stream").Duplex,
+		isIP: require("net").isIP,
+	});
+	// No threads of the program's yet: starting one fails, the rest of the module is the main thread's.
+	const noWorkers = () => {
+		const environment = new Map<unknown, unknown>();
+		return {
+			isMainThread: true, isInternalThread: false, threadId: 0, parentPort: null, workerData: null, resourceLimits: {}, SHARE_ENV: Symbol.for("nodejs.worker_threads.SHARE_ENV"),
+			Worker: class Worker {
+				constructor() {
+					throw Object.assign(new Error("nodecompat: worker_threads' Worker is not available in the browser yet"), { code: "ERR_UNSUPPORTED_OPERATION" });
+				}
+			},
+			MessageChannel: g.MessageChannel, MessagePort: g.MessagePort, BroadcastChannel: g.BroadcastChannel,
+			markAsUntransferable: () => {}, isMarkedAsUntransferable: () => false, markAsUncloneable: () => {},
+			getEnvironmentData: (key: unknown) => environment.get(key), setEnvironmentData: (key: unknown, value: unknown) => void environment.set(key, value),
+			receiveMessageOnPort: () => undefined,
+		};
+	};
+	const platform: Platform = {
+		noWorkers,
+		tls,
+		require, process: real, version: o.version, versions: o.versions, compile,
+		runScript: (code) => {
+			g.__kw_import = importFrom(`${g.process.cwd()}/[eval]`);
+			return (0, eval)(esm.rewriteImports(code));
+		},
+		registerHooks: esm.registerHooks,
+		importEsm: (url) => {
+			unsettled = true;
+			return esm.importEsm(url).finally(() => (unsettled = false));
+		},
+		requireEsm: (file) => esm.requireEsm(`file://${encodeURI(file)}`),
+	};
+	return { platform, port };
+}
