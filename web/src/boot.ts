@@ -805,7 +805,9 @@ export function start(): void {
 				// distro image (its first blocks come over HTTP) and the distro's init.
 				const user = cfg.distro ? capitalize(cfg.guest) : "the base shell";
 				write(okLine(`Started Linux${cmdlineNote()}`, ui.stageTime("boot")) + "\r\n" +
-					okLine(`Started ${user}`, ui.stageTime("userspace")) + "\r\n\r\n" + intro() + "\r\n" + replay);
+					okLine(`Started ${user}`, ui.stageTime("userspace")) + "\r\n" +
+					(cfg.nodecompat ? okLine("Enabled nodecompat: node runs on this browser's engine (experimental)") + "\r\n" : "") +
+					"\r\n" + intro() + "\r\n" + replay);
 			}
 			replay = "";
 		}
@@ -2092,7 +2094,11 @@ export function start(): void {
 			Promise.all([import("../../js/nodecompat/web/index.ts"), import("virtual:unkernel-node-lib")])
 				.then(([{ nodeCommand }, lib]) => added.addCommand("node", nodeCommand({ libUrl: lib.default })))
 				.then(() => ui.hostLog("[host] the guest's node runs on this browser's engine (experimental)"))
-				.catch((e: Error) => ui.hostLog(`[host] nodecompat: ${e.message}`));
+				.catch((e: Error) => {
+					ui.hostLog(`[host] nodecompat: ${e.message}`);
+					// The boot lines said it is on: say here that it is not.
+					show(`\r\n[FAILED] nodecompat: ${e.message}\r\n`);
+				});
 		}
 		checkReady();
 		const inst = local();
