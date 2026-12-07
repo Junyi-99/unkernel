@@ -128,7 +128,7 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 	};
 
 	// -- stdio -------------------------------------------------------------
-	let stdinWaiting = false;
+	let stdinWaiting = false, stdinRef = true;
 	const stdinStream: any = new Readable({
 		highWaterMark: 16384,
 		read() {
@@ -140,7 +140,7 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 			}
 			if (stdinWaiting) return;
 			stdinWaiting = true;
-			hold(1);
+			if (stdinRef) hold(1);
 			port.post({ t: "stdin" });
 		},
 	});
@@ -174,6 +174,14 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 		return w;
 	};
 	stdinStream.fd = 0;
+	// As Node's: whether waiting for input keeps the process running (terminal UIs turn it off and on).
+	const refStdin = (on: boolean) => {
+		if (stdinRef !== on && stdinWaiting) hold(on ? 1 : -1);
+		stdinRef = on;
+		return stdinStream;
+	};
+	stdinStream.ref = () => refStdin(true);
+	stdinStream.unref = () => refStdin(false);
 	stdinStream.isTTY = init.isTTY.stdin;
 	// The terminal is the guest process's: its mode is set there (TTY, op 31; a guest without it answers ENOSYS).
 	const ttyMode = (mode: 0 | 1 | 2): void => {
@@ -317,7 +325,7 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 			else w?.resolve({ errno: m.errno, data: m.data });
 		} else if (m.t === "stdin") {
 			stdinWaiting = false;
-			hold(-1);
+			if (stdinRef) hold(-1);
 			if (m.data) stdinStream.push(Buf.from(m.data.buffer, m.data.byteOffset, m.data.length));
 			else stdinStream.push(null);
 		}

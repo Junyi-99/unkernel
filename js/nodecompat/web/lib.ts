@@ -155,8 +155,16 @@ const PLATFORM_MODULES: Record<string, () => unknown> = {
 	"internal/webstreams/readablestream": () => ({
 		...platformClasses("ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableByteStreamController", "ReadableStreamDefaultController"),
 		...readRequests(),
+		// For stream/web's ReadableStreamTee (a Response's clone in a package's own undici). The platform's tee
+		// copies a byte stream's chunks itself; those of another stream are shared by both branches.
+		readableStreamTee: (stream: ReadableStream) => stream.tee(),
+		readableStreamCancel: (stream: ReadableStream, reason: unknown) => stream.cancel(reason),
+		isReadableStream: (value: unknown) => value instanceof globalThis.ReadableStream,
 	}),
-	"internal/webstreams/writablestream": () => platformClasses("WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController"),
+	"internal/webstreams/writablestream": () => ({
+		...platformClasses("WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController"),
+		isWritableStream: (value: unknown) => value instanceof globalThis.WritableStream,
+	}),
 	"internal/webstreams/transformstream": () => platformClasses("TransformStream", "TransformStreamDefaultController"),
 	"internal/webstreams/queuingstrategies": () => platformClasses("ByteLengthQueuingStrategy", "CountQueuingStrategy"),
 };
