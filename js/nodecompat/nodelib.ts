@@ -47,5 +47,5 @@ export function createNodeHttp(lib: NodeLib, guest: { net: () => unknown; tls: (
 		if (LIB_HTTP.includes(id)) return load(id);
 		return lib.require(id);
 	};
-	return { http: () => load("http"), https: () => load("https") };
+	return { http: () => load("http"), https: () => load("https"), load };
 }

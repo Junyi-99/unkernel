@@ -29,7 +29,7 @@ export interface GuestNetDeps {
 }
 
 /** The names builtin() answers for. */
-export const GUEST_MODULES = ["child_process", "net", "dns", "dns/promises", "http", "https", "tls"] as const;
+export const GUEST_MODULES = ["child_process", "net", "dns", "dns/promises", "http", "https", "tls", "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server"] as const;
 
 export function createGuestNet(d: GuestNetDeps) {
 	let svc: Svc | undefined;
@@ -51,7 +51,8 @@ export function createGuestNet(d: GuestNetDeps) {
 	const plat = d.plat;
 	const net = () => lazy("net", () => createNet({
 		svc: need(), hold: d.hold, Buffer: plat.require("buffer").Buffer, EventEmitter: plat.require("events").EventEmitter,
-		Duplex: plat.require("stream").Duplex, host: plat.require("net"),
+		Duplex: plat.require("stream").Duplex, host: plat.require("net"), addAbortSignal: plat.require("stream").addAbortSignal,
+		isTlsSocket: (o) => o instanceof plat.require("tls").TLSSocket, warn: (m, t) => d.process.emitWarning(m, t),
 	}));
 	const dns = () => lazy("dns", () => createDns({ svc: need(), hold: d.hold, host: plat.require("net"), readFile: d.readFile }));
 	const cp = () => lazy("child_process", () => createChildProcess({
@@ -60,13 +61,13 @@ export function createGuestNet(d: GuestNetDeps) {
 		util: plat.require("util"), net, unlink: d.unlink, writeFile: d.writeFile,
 	}));
 
-	const tls = () => lazy("tls", () => createTls({ net: net(), host: plat.require("tls") }));
+	const tls = () => lazy("tls", () => createTls({ net: net(), host: plat.require("tls"), env: () => d.process.env }));
 	// Node's own http where the platform can run it; the one written here elsewhere, or with
 	// NODECOMPAT_HTTP=own in the environment (to compare the two).
-	const http = (): { http: any; https: () => any } => lazy("http", () => {
+	const http = (): { http: any; https: () => any; internal?: (id: string) => any } => lazy("http", () => {
 		if (plat.nodeLib && d.process.env.NODECOMPAT_HTTP !== "own") {
 			const lib = createNodeHttp(plat.nodeLib, { net, tls, process: d.process });
-			return { get http() { return lib.http(); }, https: lib.https };
+			return { get http() { return lib.http(); }, https: lib.https, internal: lib.load };
 		}
 		return createHttp({
 			Buffer: plat.require("buffer").Buffer, EventEmitter: plat.require("events").EventEmitter, Readable: plat.require("stream").Readable,
@@ -87,6 +88,7 @@ export function createGuestNet(d: GuestNetDeps) {
 				case "https": return http().https();
 				case "tls": return tls();
 			}
+			if (name.startsWith("_http_")) return http().internal?.(name);
 			return undefined;
 		},
 		kill: (pid: number, sig?: number | string) => cp().kill(pid, sig),

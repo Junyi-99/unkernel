@@ -163,6 +163,9 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 			w.getWindowSize = () => [w.columns, w.rows];
 			w.hasColors = (n = 16) => n <= 256;
 			w.getColorDepth = () => 8;
+			// tty.WriteStream's cursor movement, which readline does by writing to the stream (npm's progress).
+			const readline = plat.require("readline") as any;
+			for (const name of ["cursorTo", "moveCursor", "clearLine", "clearScreenDown"]) w[name] = (...a: unknown[]) => readline[name](w, ...a);
 		}
 		return w;
 	};
@@ -287,6 +290,8 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 		};
 		proc.on("newListener", arm);
 	}
+	// Node's internal modules (lib/_http_*) warn on the platform's process: the program's listeners hear it too.
+	real.on("warning", (w) => proc.emit("warning", w));
 	real.on("exit", (code) => finish(proc.exitCode ?? code));
 	real.on("beforeExit", () => proc.emit("beforeExit", proc.exitCode ?? 0));
 
