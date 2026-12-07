@@ -59,6 +59,7 @@ import { nitro } from "nitro/vite";
 import { pageSource, servedName } from "./scripts/kernel.ts";
 import { kernelPlugin } from "./scripts/kernel-plugin.ts";
 import { nodeLibPlugin } from "./scripts/node-lib-plugin.ts";
+import { wispPlugin } from "./scripts/wisp-plugin.ts";
 import { IMMUTABLE } from "./server/range.ts";
 
 const require = createRequire(import.meta.url);
@@ -199,6 +200,8 @@ export default defineConfig({
 		kernelPlugin(),
 		// virtual:unkernel-node-lib, for ?nodecompat=1.
 		nodeLibPlugin(),
+		// A Wisp server at /wisp/, with KW_WISP=/wisp/.
+		wispPlugin(),
 		{
 			// Files in public/ are answered by Nitro's dev handler, with neither
 			// server.headers above nor the route rules below. Set the isolation
