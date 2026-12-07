@@ -563,15 +563,19 @@ export function createFs(deps: FsDeps) {
 		let pos = opts.start ?? -1;
 		(Writable as any).call(this, {
 			decodeStrings: true,
+			// Opened as Node's is, written to or not: an empty stream still makes the file.
+			construct(cb: (e?: Error | null) => void) {
+				if (fd !== undefined) return cb();
+				runAsync(openG(p, opts.flags ?? "w", opts.mode)).then((opened) => {
+					fd = ws.fd = opened;
+					cb();
+					ws.emit("open", fd);
+					ws.emit("ready");
+				}, cb);
+			},
 			write(chunk: Uint8Array, _enc: string, cb: (e?: Error | null) => void) {
 				(async () => {
-					if (fd === undefined) {
-						fd = await runAsync(openG(p, opts.flags ?? "w", opts.mode));
-						ws.fd = fd;
-						ws.emit("open", fd);
-						ws.emit("ready");
-					}
-					const n = await runAsync(writeFdG(fd, chunk, pos));
+					const n = await runAsync(writeFdG(fd!, chunk, pos));
 					if (pos >= 0) pos += n;
 					ws.bytesWritten += n;
 				})().then(() => cb(), cb);
