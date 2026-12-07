@@ -9,6 +9,7 @@
 // worker_threads.
 
 import { createEsmEngine } from "./esm.ts";
+import { BlockList } from "./blocklist.ts";
 import { createHashes } from "./crypto.ts";
 import { createLib } from "./lib.ts";
 import { createLoop } from "./loop.ts";
@@ -30,7 +31,7 @@ export interface WebPlatformOptions {
 const FROM_LIB = new Set([
 	"assert", "assert/strict", "async_hooks", "buffer", "console", "diagnostics_channel", "events", "path", "path/posix", "path/win32",
 	"punycode", "querystring", "readline", "readline/promises", "stream", "stream/promises", "stream/web", "stream/consumers",
-	"string_decoder", "url", "util", "util/types", "sys", "zlib",
+	"string_decoder", "url", "util", "util/types", "sys",
 ]);
 
 export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; port: Port } {
@@ -110,6 +111,11 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 		},
 	};
 
+	// Node has none of these, and a library that sees them takes the program for a page's: axios then goes by
+	// XMLHttpRequest, on the browser's network and its CORS rules instead of the guest's.
+	for (const name of ["XMLHttpRequest", "importScripts", "WorkerGlobalScope"]) delete g[name];
+	// By this lib knows an EventTarget (events.setMaxListeners of an AbortSignal); the subclasses inherit it.
+	g.EventTarget[Symbol.for("nodejs.event_target")] = true;
 	// Node's performance has this and a browser's does not; the undici that packages bundle calls it after each request.
 	g.performance.markResourceTiming ??= () => {};
 	g.setTimeout = loop.setTimeout;
@@ -180,7 +186,7 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 		// What the runtime's net, dns and http (http.ts) take from the platform's.
 		net: () => {
 			const { isIP, isIPv4, isIPv6 } = lib.require("internal/net");
-			return { isIP, isIPv4, isIPv6 };
+			return { isIP, isIPv4, isIPv6, BlockList };
 		},
 		http: () => ({
 			METHODS: "ACL BIND CHECKOUT CONNECT COPY DELETE GET HEAD LINK LOCK M-SEARCH MERGE MKACTIVITY MKCALENDAR MKCOL MOVE NOTIFY OPTIONS PATCH POST PROPFIND PROPPATCH PURGE PUT QUERY REBIND REPORT SEARCH SOURCE SUBSCRIBE TRACE UNBIND UNLINK UNLOCK UNSUBSCRIBE".split(" "),
@@ -199,6 +205,10 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 			return {
 				...createHashes(Buffer, lib.require("stream").Transform, loop.nextTick),
 				webcrypto: g.crypto, subtle: g.crypto?.subtle, getRandomValues: (v: Uint8Array) => fill(v),
+				// No keys: importable, for the programs that only name it.
+				createPrivateKey: () => {
+					throw Object.assign(new Error("nodecompat: crypto.createPrivateKey is not available in the browser"), { code: "ERR_UNSUPPORTED_OPERATION" });
+				},
 				randomUUID: () => g.crypto.randomUUID(),
 				randomFillSync: (v: any, offset = 0, size = v.length - offset) => (fill(v.subarray(offset, offset + size)), v),
 				randomBytes: (n: number, cb?: Function) => {
@@ -221,6 +231,15 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 				},
 			};
 		},
+		// No Brotli: its stream is named but not there, so that axios, which looks, does not ask a server for
+		// what cannot be decoded. Zstd's stays (failing when used): undici binds it as it loads.
+		zlib: () => {
+			const zlib = lib.require("zlib");
+			const out = Object.create(Object.getPrototypeOf(zlib), Object.getOwnPropertyDescriptors(zlib));
+			for (const name of Object.keys(out))
+				if (name === "createBrotliCompress" || name === "createBrotliDecompress") Object.defineProperty(out, name, { value: undefined, enumerable: true, configurable: true, writable: true });
+			return out;
+		},
 		// What a browser tells of its heap, if it does; npm sizes a cache by the limit.
 		v8: () => {
 			const memory = () => g.performance?.memory ?? { jsHeapSizeLimit: 2 ** 31, totalJSHeapSize: 0, usedJSHeapSize: 0 };
@@ -230,6 +249,9 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 					return { heap_size_limit: m.jsHeapSizeLimit, total_heap_size: m.totalJSHeapSize, used_heap_size: m.usedJSHeapSize, total_available_size: m.jsHeapSizeLimit - m.usedJSHeapSize, malloced_memory: 0, external_memory: 0 };
 				},
 				getHeapSpaceStatistics: () => [],
+				getHeapSnapshot: () => {
+					throw Object.assign(new Error("nodecompat: v8.getHeapSnapshot is not available in the browser"), { code: "ERR_UNSUPPORTED_OPERATION" });
+				},
 				setFlagsFromString: () => {},
 				cachedDataVersionTag: () => 0,
 			};
