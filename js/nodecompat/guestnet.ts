@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// The modules of Node that reach processes and the network, against the
+// guest (svc.ts has the wire, childproc.ts, net.ts, dns.ts, http.ts the
+// modules): runtime.ts asks builtin(name) for them.
+
+import { createChildProcess } from "./childproc.ts";
+import { createDns } from "./dns.ts";
+import { createFetch } from "./fetch.ts";
+import { createHttp } from "./http.ts";
+import { createNet } from "./net.ts";
+import { createNodeHttp, type NodeLib } from "./nodelib.ts";
+import { createTls } from "./tls.ts";
+import { createSvc, type Svc } from "./svc.ts";
+import type { Bridge } from "./guestfs.ts";
+
+export interface GuestNetDeps {
+	port: { post(msg: unknown, transfer?: Transferable[]): void; onMessage(cb: (msg: any) => void): void };
+	bridge: Bridge;
+	/** The guest has the process and socket service (protocol version 3). */
+	available: boolean;
+	hold(d: number): void;
+	plat: { require(name: string): any; nodeLib?: NodeLib };
+	process: any;
+	cwd(): string;
+	readFile(path: string): string | undefined;
+	unlink(path: string): void;
+	writeFile(path: string, data: Uint8Array): void;
+}
+
+/** The names builtin() answers for. */
+export const GUEST_MODULES = ["child_process", "net", "dns", "dns/promises", "http", "https", "tls"] as const;
+
+export function createGuestNet(d: GuestNetDeps) {
+	let svc: Svc | undefined;
+	const cache = new Map<string, any>();
+	const need = (): Svc => {
+		if (!d.available) throw Object.assign(new Error("this needs a newer guest: its kwcmd has no process and socket service (protocol version 3): update the base image"), { code: "ERR_UNSUPPORTED_BUILTIN" });
+		if (!svc) {
+			svc = createSvc({ post: (data) => d.port.post({ t: "svc", data }, [data.buffer]), bridge: d.bridge });
+			d.port.onMessage((m) => {
+				if (m.t === "svcev") svc!.onEvent(m.data);
+			});
+		}
+		return svc;
+	};
+	const lazy = <T>(name: string, make: () => T): T => {
+		if (!cache.has(name)) cache.set(name, make());
+		return cache.get(name);
+	};
+	const plat = d.plat;
+	const net = () => lazy("net", () => createNet({
+		svc: need(), hold: d.hold, Buffer: plat.require("buffer").Buffer, EventEmitter: plat.require("events").EventEmitter,
+		Duplex: plat.require("stream").Duplex, host: plat.require("net"),
+	}));
+	const dns = () => lazy("dns", () => createDns({ svc: need(), hold: d.hold, host: plat.require("net"), readFile: d.readFile }));
+	const cp = () => lazy("child_process", () => createChildProcess({
+		svc: need(), hold: d.hold, Buffer: plat.require("buffer").Buffer, EventEmitter: plat.require("events").EventEmitter,
+		Readable: plat.require("stream").Readable, Writable: plat.require("stream").Writable, process: d.process, cwd: d.cwd,
+		util: plat.require("util"), net, unlink: d.unlink, writeFile: d.writeFile,
+	}));
+
+	const tls = () => lazy("tls", () => createTls({ net: net(), host: plat.require("tls") }));
+	// Node's own http where the platform can run it; the one written here elsewhere, or with
+	// NODECOMPAT_HTTP=own in the environment (to compare the two).
+	const http = (): { http: any; https: () => any } => lazy("http", () => {
+		if (plat.nodeLib && d.process.env.NODECOMPAT_HTTP !== "own") {
+			const lib = createNodeHttp(plat.nodeLib, { net, tls, process: d.process });
+			return { get http() { return lib.http(); }, https: lib.https };
+		}
+		return createHttp({
+			Buffer: plat.require("buffer").Buffer, EventEmitter: plat.require("events").EventEmitter, Readable: plat.require("stream").Readable,
+			Writable: plat.require("stream").Writable, net: net(), tls, hostHttp: plat.require("http"), URL,
+		});
+	});
+
+	return {
+		/** The guest-network fetch to install as the global one. */
+		fetch: (hostFetch: typeof fetch) => createFetch({ http: http().http, https: http().https, zlib: plat.require("zlib"), Readable: plat.require("stream").Readable, hostFetch }),
+		builtin(name: string): any {
+			switch (name) {
+				case "child_process": return cp().module;
+				case "net": return net();
+				case "dns": return dns();
+				case "dns/promises": return dns().promises;
+				case "http": return http().http;
+				case "https": return http().https();
+				case "tls": return tls();
+			}
+			return undefined;
+		},
+		kill: (pid: number, sig?: number | string) => cp().kill(pid, sig),
+		/** In a forked child: the IPC channel to the parent. */
+		ipcChild(path: string): void {
+			cp().ipcChild(path);
+		},
+	};
+}

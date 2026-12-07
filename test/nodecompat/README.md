@@ -1,0 +1,118 @@
+# nodecompat tests
+
+`js/nodecompat/` runs a guest's `node` on the host's JS engine. These
+scripts run unchanged under real Node and under it, so the first is the
+reference:
+
+- `smoke.js`: fs, module resolution and process behavior; prints one line
+  per check. Run it with real Node and as the guest's `node`, and diff the
+  outputs (the expected differences: the guest's umask in `stat`, and
+  `net`, which nodecompat refuses until it is implemented against the guest).
+- `bench.js`, `empty.js`: CPU work, small-file fs work and start-up, for
+  before (the guest's own Alpine `node`, an aarch64 binary on kwemu) and
+  after (nodecompat). `rtt.js` measures one file system round trip.
+
+```sh
+# a guest whose kwcmd has the file system service (guest/src/kwcmd.c, protocol 2);
+# a standalone build of it named `node` (gcc -static kwcmd.c -o node) works
+node js/cli.ts --node-compat --mount test/nodecompat:/t:ro --mount BUILD:/build \
+  --input '{3}/build/node /t/smoke.js x y\n{20}poweroff\n'
+```
+
+## ES modules and worker_threads
+
+Each of these also runs unchanged under real Node (copy `test/nodecompat` to
+a directory with no `"type": "module"` above it, since the repository's own
+package.json has one) and as the guest's `node`; diff the two outputs.
+
+- `esm-main.mjs` copies `esm/fixture` to a temporary directory
+  (`_node_modules` there becomes `node_modules`, which .gitignore would
+  drop) and runs its `main.mjs`: named, default, live bindings and
+  namespace imports, CommonJS named exports (lexer) and `module.exports`,
+  `exports`/`imports` maps with the `import` condition, JSON imports with
+  attributes, typeless `.js` sniffed as ESM, `import.meta`, top-level await,
+  `import()`, `require(esm)`, builtins (`fs`, `fs/promises`, `os`,
+  `process`, `tty`, `module`, native ones), the error codes of failures.
+  The one expected difference: `node:cluster` is refused by the guest.
+- `esm-cjs-main.js`: a CommonJS program using `import()` and `require(esm)`;
+  `esm-exit.mjs throw|exit|code|reject|missing|beforeExit`: exit codes and
+  events of an ES module main.
+- `worker-main.js`: worker_threads (the program is the worker too):
+  workerData/argv/env/eval, messages, transfer, MessagePort passing,
+  BroadcastChannel, SharedArrayBuffer and Atomics, `error` and `exit`
+  events and codes, stdout/stderr/stdin streams, nested workers, the guest's
+  file system from a worker while the parent blocks in `Atomics.wait`,
+  terminate, the main thread outliving its workers. `worker-esm.mjs`: the
+  same from ES modules (an ESM worker, a CommonJS one given by URL).
+
+How it is wired: `resolve.ts` is the resolver both loaders share (require and
+import differ in algorithm and conditions); `esm.ts` has the hooks that
+`module.registerHooks` installs on Node (resolution, format, source from the
+guest's files, wrappers for CommonJS files and for the runtime's own
+builtins); `workers.ts` is the `worker_threads` module (a subclass of the
+platform's Worker that boots the runtime) and `workers-host.ts` gives every
+nested worker its own channel to the host's file system handler (a
+MessageChannel end handed over by the creating worker plus a blocking buffer
+of its own), so a nested worker's calls do not pass through its creator.
+
+`tty-raw.js` needs a terminal: raw mode (set in the guest by kwcmd, TTY op
+31), the keys as typed, window size changes; `q` ends it.
+
+## Processes and the network (child_process, net, http, https, tls, dns, fetch)
+
+These run against the guest, not the host: a child is a process of the guest
+(started by its kwcmd), a socket belongs to the guest's network namespace. A
+program that listens on :3000 is reachable by the guest's `curl`/`wget`, by
+`vm.connect(3000)` and by `--forward`; names resolve with the guest's
+resolver; `spawn("sh")` is the guest's sh. kwcmd protocol version 3
+(`guest/src/kwcmd.c` has the frames; `svc.ts` is the one JS file that knows
+them). An older guest (version 2) has the other modules but `child_process`,
+`net` and the rest fail with `ERR_UNSUPPORTED_BUILTIN`.
+
+- `cp-basic.js`: spawn and its pipes, exit codes and signals, ENOENT (Node's
+  error fields), `shell`, `exec`/`execFile` and their promisified forms,
+  timeouts, `spawnSync`/`execSync`/`execFileSync` (input, timeout, signal),
+  `process.kill`, `fork` with an IPC channel (`cp-child.js`), `unref`.
+  `cp-stream.js`: 8 MB through `cat` with backpressure, pipe chains,
+  inherit, EPIPE, 50 children, maxBuffer, big sync input and output.
+  `cp-lat.js`: spawn latency (prints times, not diffed).
+- `net-basic.js`: echo server and client, `localhost`, ECONNREFUSED,
+  ENOTFOUND, EADDRINUSE, 5 MB both ways, UNIX sockets, half-open,
+  timeouts, 20 connections.
+- `http-basic.js`: server and client of `http` in one program: keep-alive
+  and socket reuse, `maxSockets` queueing, chunked, POST bodies up to 1 MB,
+  HEAD/204/404, errors (hang up, refused, timeout, abort), pipelined
+  requests, HTTP/1.0, a bad request. `http-express.js` runs express (not in
+  the repo: `npm i express` somewhere and `NODE_PATH=...`) with `fetch` as the
+  client. `http-serve.js` is a server for the guest's own tools:
+  `node http-serve.js 3 & wget -qO- http://127.0.0.1:3000/hi`.
+  `http-lat.js`: the latency of one round trip (not diffed).
+- `net-tls.js`: https and tls with a certificate (`CERT_DIR` holds
+  `key.pem` and `cert.pem`; skipped without), and with `EXTERNAL=1` fetch,
+  `https.get` and `dns.lookup` against example.com.
+
+Differences from Node that the diffs show or hide:
+
+- A server that listens without a host gets `0.0.0.0` (`family: "IPv4"`),
+  because the guest kernel has no IPv6; Node gives `::`.
+- `child_process`: stdio is fds 0 to 2 (pipe, ignore, inherit) plus the IPC
+  slot of `fork`; other fds, handle passing and `serialization: "advanced"`
+  are not supported. IPC is JSON lines over a UNIX socket in the guest
+  (`/tmp/.unkernel-ipc-*`). A request (arguments and environment of a
+  spawn) must fit 64 KiB. `uid`/`gid` work for a guest process that may.
+  `process.execPath` is `/usr/local/bin/node`, which `spawn` maps to the
+  guest's `node` found on PATH.
+- `spawnSync`/`execSync` stop the guest's kwcmd from serving anything else
+  until the child ends, as they stop the program.
+- Name lookup (`getaddrinfo`) blocks kwcmd while it runs, so a slow resolver
+  delays other connections of the same program. `dns` has lookup and
+  resolve4/resolve6 (answered by lookup, no TTL); other record types fail
+  with ENOTIMP. `dgram`, `http2`, `cluster` stay refused.
+- `http` is a port of the HTTP/1.1 parts (`http.ts`), not Node's llhttp:
+  no `insecureHTTPParser`, header-timeout limits or HTTP/2; trailers sent
+  by a client are not supported. `tls` and `https` use the platform's TLS
+  engine on a guest socket, and its certificate store (not the guest's
+  `/etc/ssl`).
+- `fetch` is rebuilt on `http`/`https` (`fetch.ts`): the platform's would use
+  the host's network. The request body is read whole before it is sent, and
+  there is no cache, credentials mode or HTTP/2.
