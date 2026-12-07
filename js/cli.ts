@@ -23,6 +23,7 @@ import type { MountsOption } from "./core/mounts.ts";
 import type { ProfileOptions } from "./core/profile.ts";
 import type { JitStats, KwemuStats } from "./core/jit.ts";
 import type { FetchDistroProgress } from "./node/distro-fetch.ts";
+import { nodeCommand } from "./nodecompat/node.ts";
 
 // Node's compile cache (V8's code cache and, from a checkout, the sources
 // with their types stripped), on before the SDK's modules load: they come in
@@ -54,7 +55,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
-       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
+       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi] [--node-compat[=DIR]]
        [--restore FILE]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
@@ -220,6 +221,10 @@ The guest has a vsock device (kwvsock: AF_VSOCK, guest CID 3, host CID 2)
 with nothing listening on the host, so guest connections to CID 2 are
 refused; the SDK's vm.vsock listens and connects. --no-vsock leaves it out:
 the guest has no vsock transport (connect() fails with ENODEV).
+
+--node-compat makes the guest's node run on this host's JS engine (js/nodecompat/): the
+program's JavaScript runs natively, its file system calls go to the guest. It needs a guest
+whose kwcmd has the file system service (protocol version 2); with =DIR, the node in DIR\n(guest/src/kwcmd.c built static for aarch64) is used until the base image has it.
 
 --mount HOSTDIR:GUESTPATH mounts a host directory in the guest (repeatable):
 the SDK serves it over 9p on vsock and the guest's kw9p mounts it once kwtty
@@ -587,6 +592,18 @@ for (const [i, a] of args.entries()) {
 	}
 	mounts[m[2]!] = { fs: nodeFs(dir), readOnly: m[3] === "ro" };
 }
+// --node-compat[=DIR]: the guest's node runs on this host's engine (js/nodecompat/). DIR holds a `node` built from
+// guest/src/kwcmd.c with the file system service, for a base image that does not have it yet: it is mounted at
+// /opt/kwnode and linked as the guest's node once the guest is up.
+const nodeCompatArg = args.find((a) => a === "--node-compat" || a.startsWith("--node-compat="));
+const nodeCompatDir = nodeCompatArg?.startsWith("--node-compat=") ? path.resolve(nodeCompatArg.slice("--node-compat=".length)) : undefined;
+if (nodeCompatDir) {
+	if (!existsSync(path.join(nodeCompatDir, "node"))) {
+		process.stderr.write(`[host] --node-compat=${rel(nodeCompatDir)}: no file "node" in it\n`);
+		process.exit(1);
+	}
+	mounts["/opt/kwnode"] = { fs: nodeFs(nodeCompatDir), readOnly: true };
+}
 if (Object.keys(mounts).length && flag("no-vsock")) {
 	process.stderr.write("[host] --mount needs vsock (the 9p server and kwtty run over it); drop --no-vsock\n");
 	process.exit(1);
@@ -689,6 +706,7 @@ try {
 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
 		mounts,
+		commands: nodeCompatArg ? { node: nodeCommand() } : undefined,
 		restore,
 		distro,
 		profile,
@@ -703,6 +721,10 @@ try {
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
+	if (nodeCompatDir) {
+		const r = await vm.exec("sudo", ["ln", "-sf", "/opt/kwnode/node", "/run/kw/bin/node"]);
+		if (r.exitCode) log(`[host] --node-compat: could not link the guest's node (exit ${r.exitCode})`);
+	}
 	vmReady(vm);
 } catch (e) {
 	process.stderr.write(`[host] boot failed: ${(e as Error).stack ?? e}\n`);

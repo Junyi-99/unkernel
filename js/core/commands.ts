@@ -26,7 +26,9 @@
 // directory), DATA (2: stdin) or EOF (7: stdin ended), one per STDIN. Host
 // -> guest: STDIN (9: read stdin once), DATA (2: stdout), STDERR (8),
 // EXIT (4: u8 how (0 exit, 1 signal), u8 status, a signal's name without
-// "SIG"), ERROR (5: a message; the guest exits 127). kwcmd
+// "SIG"), ERROR (5: a message; the guest exits 127), and, opaque here,
+// FSREQ/FSRESP (16, 17: file system calls) and SVCREQ/SVCEVT (18, 19:
+// processes and sockets; kwcmd.c has the layouts). kwcmd
 // catches no signal: when the guest process is killed the connection ends,
 // and the handler's `signal` aborts. A change goes in kwcmd.c too.
 
@@ -38,7 +40,7 @@ import { errorText } from "./output.ts";
 /** The host port kwcmd connects to (guest/src/kwcmd.c KWCMD_PORT). */
 export const CMD_PORT = 1020;
 /** The protocol version this host speaks. */
-export const CMD_VERSION = 1;
+export const CMD_VERSION = 3;
 
 const CMD_START = 1;
 const CMD_DATA = 2;
@@ -49,6 +51,10 @@ const CMD_STDERR = 8;
 const CMD_STDIN = 9;
 const CMD_ARG = 10;
 const CMD_ENV = 11;
+const CMD_FSREQ = 16;
+const CMD_FSRESP = 17;
+const CMD_SVCREQ = 18;
+const CMD_SVCEVT = 19;
 const START_SIZE = 20;
 /** The most the host puts in one DATA or STDERR frame. */
 const MAX_WRITE = 16384;
@@ -90,6 +96,25 @@ export interface HostCommandContext {
 	readonly stderr: WritableStream<Uint8Array | string>;
 	/** Aborts when the guest process is gone before the handler returned (killed, Ctrl-C, a closed pipe, the kernel exited). */
 	readonly signal: AbortSignal;
+	/**
+	 * Run a file system call in the guest process (kwcmd.c fs_request(),
+	 * ops listed in js/nodecompat/protocol.ts) and give its answer: the
+	 * errno (0, or a Linux errno) and the result bytes. The request is at
+	 * most 65529 bytes. Undefined when the guest's kwcmd is older than
+	 * protocol version 2. Rejects when the guest process is gone.
+	 */
+	readonly fsCall?: (op: number, args: Uint8Array) => Promise<{ errno: number; data: Uint8Array }>;
+	/**
+	 * The guest process's process and socket service (kwcmd.c, protocol
+	 * version 3; js/nodecompat/svc.ts): `send` is one SVCREQ frame's
+	 * payload (at most 65535 bytes), `onEvent` gets each SVCEVT frame's
+	 * payload (one listener; set it before sending). Undefined when the
+	 * guest's kwcmd is older than version 3.
+	 */
+	readonly svc?: {
+		send(payload: Uint8Array): Promise<void>;
+		onEvent(cb: (payload: Uint8Array) => void): void;
+	};
 }
 
 /** What a host command returns (see HostCommand). */
@@ -220,21 +245,73 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 		gone = true;
 		ac.abort(new Error(`${name}: the guest process is gone`));
 	});
-	let ended = false;
+	// One reader for everything the guest sends after START: stdin's DATA and
+	// EOF (each answers a STDIN) and the answers to fsCall().
+	const inq: Uint8Array[] = [];
+	let ended = false;	// stdin's end of file
+	let closed = false;	// the connection ended
+	let wake: (() => void) | undefined;
+	const fsPending = new Map<number, { resolve: (r: { errno: number; data: Uint8Array }) => void; reject: (e: Error) => void; chunks: Uint8Array[] }>();
+	let fsNext = 1;
+	let svcListener: ((payload: Uint8Array) => void) | undefined;
+	void (async () => {
+		for (let f = await next(); f; f = await next()) {
+			if (f.type === CMD_EOF) ended = true;
+			else if (f.type === CMD_DATA && f.payload.length) inq.push(f.payload);
+			else if (f.type === CMD_FSRESP && f.payload.length >= 5) {
+				const d = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.length);
+				const w = fsPending.get(d.getUint32(0, true));
+				if (!w) continue;
+				w.chunks.push(f.payload.subarray(5));
+				if (!f.payload[4]) continue;
+				fsPending.delete(d.getUint32(0, true));
+				let all = w.chunks.length === 1 ? w.chunks[0]! : new Uint8Array(w.chunks.reduce((n, c) => n + c.length, 0));
+				if (w.chunks.length > 1) for (let i = 0, o = 0; i < w.chunks.length; o += w.chunks[i++]!.length) all.set(w.chunks[i]!, o);
+				if (all.length < 4) w.reject(new Error("short FSRESP"));
+				else w.resolve({ errno: new DataView(all.buffer, all.byteOffset, 4).getInt32(0, true), data: all.subarray(4) });
+			}
+			else if (f.type === CMD_SVCEVT) svcListener?.(f.payload);
+			if (ended || inq.length) wake?.();
+		}
+		ended = closed = true;
+		wake?.();
+		for (const w of fsPending.values()) w.reject(new Error(`${name}: the guest process is gone`));
+		fsPending.clear();
+	})();
 	const stdin = new ReadableStream<Uint8Array>({
 		pull: async (c) => {
-			if (!ended) send(encodeTtyFrame(CMD_STDIN)).catch(() => {});
-			while (!ended) {
-				const f = await next();
-				if (!f || f.type === CMD_EOF) ended = true;
-				else if (f.type === CMD_DATA && f.payload.length) {
-					c.enqueue(f.payload);
-					return;
-				}
+			if (!inq.length && !ended) {
+				send(encodeTtyFrame(CMD_STDIN)).catch(() => {});
+				while (!inq.length && !ended) await new Promise<void>((r) => (wake = r));
 			}
-			c.close();
+			if (inq.length) c.enqueue(inq.shift()!);
+			else c.close();
 		},
 	}, { highWaterMark: 0 });
+	const fsCall = version >= 2 ? (op: number, args: Uint8Array) => new Promise<{ errno: number; data: Uint8Array }>((resolve, reject) => {
+		if (gone || closed) return reject(new Error(`${name}: the guest process is gone`));
+		if (args.length > 0xffff - 6) return reject(new RangeError("fsCall: request too large"));
+		const id = fsNext++;
+		const req = new Uint8Array(6 + args.length);
+		const rv = new DataView(req.buffer);
+		rv.setUint32(0, id, true);
+		rv.setUint16(4, op, true);
+		req.set(args, 6);
+		fsPending.set(id, { resolve, reject, chunks: [] });
+		send(encodeTtyFrame(CMD_FSREQ, req)).catch((e) => {
+			fsPending.delete(id);
+			reject(e);
+		});
+	}) : undefined;
+	const svc = version >= 3 ? {
+		send: (payload: Uint8Array) => {
+			if (gone || closed) return Promise.reject(new Error(`${name}: the guest process is gone`));
+			return send(encodeTtyFrame(CMD_SVCREQ, payload));
+		},
+		onEvent: (cb: (payload: Uint8Array) => void) => {
+			svcListener = cb;
+		},
+	} : undefined;
 	const output = (type: number) => new WritableStream<Uint8Array | string>({
 		write: (chunk) => {
 			const bytes = typeof chunk === "string" ? enc.encode(chunk) : chunk;
@@ -250,7 +327,7 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 		pid: dv.getUint32(8, true), uid: dv.getUint32(12, true), gid: dv.getUint32(16, true),
 		isTTY: { stdin: !!(ttys & 1), stdout: !!(ttys & 2), stderr: !!(ttys & 4) },
 		rows: dv.getUint16(4, true), cols: dv.getUint16(6, true),
-		stdin, stdout, stderr, signal: ac.signal,
+		stdin, stdout, stderr, signal: ac.signal, fsCall, svc,
 	};
 
 	const direct = (type: number, data: Uint8Array | string) => {

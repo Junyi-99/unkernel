@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// The worker for Node (and Node-like hosts): runs runtime.ts with Node's own
+// modules for what does not touch the guest (path, events, stream, util,
+// buffer, crypto, zlib, ...).
+
+import { LIB_HTTP, type NodeLib } from "./nodelib.ts";
+import { run, type InitMessage, type Port } from "./runtime.ts";
+import type { WorkerBoot } from "./workers.ts";
+
+// No static import of a node: builtin here (also not of node:module, node:process, node:vm or node:worker_threads):
+// the ESM engine caches builtins by URL, and one loaded here would be the platform's own for the guest's `import` too.
+// The runtime replaces the global `process` by the guest's: keep the real one.
+const real = process;
+const { createRequire, registerHooks } = process.getBuiltinModule("node:module");
+const vm = process.getBuiltinModule("node:vm");
+const { parentPort, workerData } = process.getBuiltinModule("node:worker_threads");
+const entryUrl = new URL(import.meta.url);
+const port = parentPort!;
+// Using the constant makes Node warn (on the host's stderr, not the guest's) that it is experimental.
+const emitWarning = process.emitWarning;
+process.emitWarning = function (this: unknown, w: any, ...rest: any[]) {
+	if (typeof w === "string" && (w.includes("USE_MAIN_CONTEXT_DEFAULT_LOADER") || w.includes("internal testing only"))) return;
+	return (emitWarning as any).call(this, w, ...rest);
+} as typeof process.emitWarning;
+const defaultLoader = vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER;
+const require = createRequire(import.meta.url);
+
+const asPort = (p: { postMessage(m: unknown, t?: any): void; on(e: "message", cb: (m: any) => void): unknown; ref(): void; unref(): void }): Port => ({
+	post: (m, t) => p.postMessage(m, t as any),
+	onMessage: (cb) => p.on("message", cb),
+	ref: (on) => (on ? p.ref() : p.unref()),
+});
+
+// Node's own lib/ for nodelib.ts: its sources and internal modules, which node.ts makes reachable with
+// --expose-internals. Loaded here, before the runtime registers its ESM hooks, which would take these
+// requires for the guest's.
+function loadNodeLib(): NodeLib | undefined {
+	try {
+		const { internalBinding, primordials } = require("internal/test/binding");
+		const natives = internalBinding("builtins").natives as Record<string, string>;
+		const internals = new Map<string, unknown>();
+		for (const id of LIB_HTTP) {
+			for (const [, name] of natives[id]!.matchAll(/require\('(internal\/[^']+)'\)/g)) {
+				if (!name!.startsWith("internal/deps/") && !internals.has(name!)) internals.set(name!, require(name!));
+			}
+		}
+		return {
+			source: (id) => natives[id]!,
+			require: (id) => {
+				if (!id.startsWith("internal/")) return real.getBuiltinModule(`node:${id}` as "node:fs");
+				if (!internals.has(id)) throw new Error(`nodecompat: ${id} is not available`);
+				return internals.get(id);
+			},
+			internalBinding,
+			primordials,
+			compile: (code, params, filename) => vm.compileFunction(code, params, { filename }),
+		};
+	} catch {
+		return undefined; // without --expose-internals: the runtime uses its own modules
+	}
+}
+const nodeLib = loadNodeLib();
+
+// A worker the program started (workers.ts) is booted by its workerData, and talks to the host over a channel of its own.
+const boot = (workerData as any)?.__nodecompat as WorkerBoot | undefined;
+if (boot) start(asPort(boot.hostPort as any), boot.init);
+else port.once("message", (init: InitMessage) => start(asPort(port), init));
+
+function start(p: Port, init: InitMessage): void {
+	run(
+		p,
+		init,
+		{
+			nodeLib,
+			// getBuiltinModule does not go through the ESM hooks (which would answer with the guest's own fs, os, ...).
+			require: (n) => real.getBuiltinModule(`node:${n}` as "node:fs"),
+			compile: (code, params, filename) => vm.compileFunction(code, params, { filename, importModuleDynamically: defaultLoader }),
+			runScript: (code, filename) => new vm.Script(code, { filename, importModuleDynamically: defaultLoader }).runInThisContext(),
+			registerHooks: (h) => void registerHooks(h as any),
+			importEsm: (url) => import(url),
+			requireEsm: (file) => require(file),
+			process: real,
+			version: real.version,
+			versions: real.versions as Record<string, string>,
+			workerEntry: entryUrl,
+		},
+	);
+}
