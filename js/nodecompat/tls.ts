@@ -7,6 +7,8 @@
 
 export interface TlsDeps {
 	net: any;
+	/** The program's environment (NODE_TLS_REJECT_UNAUTHORIZED). */
+	env(): Record<string, string | undefined>;
 	host: typeof import("node:tls");
 }
 
@@ -32,8 +34,15 @@ export function createTls(d: TlsDeps) {
 		const o: any = { ...options, socket: raw, host: hostname };
 		delete o.path;
 		if (o.servername === undefined && !net.isIP(hostname)) o.servername = hostname;
+		if (o.rejectUnauthorized === undefined && d.env().NODE_TLS_REJECT_UNAUTHORIZED === "0") o.rejectUnauthorized = false;
 		const t = host.connect(o, cb);
-		if (!options.socket) closeWith(t, raw);
+		if (!options.socket) {
+			closeWith(t, raw);
+			// The TLSSocket got a stream already: pass on the connection's own events.
+			raw.once("connect", () => t.emit("connect"));
+			raw.on("lookup", (...a: any[]) => t.emit("lookup", ...a));
+			if (options.timeout) t.setTimeout(options.timeout);
+		}
 		// ref/unref are the guest socket's (the platform's TLSSocket has no handle of ours).
 		(t as any).ref = () => (raw.ref(), t);
 		(t as any).unref = () => (raw.unref(), t);
@@ -60,7 +69,9 @@ export function createTls(d: TlsDeps) {
 		}
 		net.Server.call(this, { allowHalfOpen: true });
 		this._kwOpts = options ?? {};
-		this._kwContext = host.createSecureContext(this._kwOpts);
+		this._sharedCreds = host.createSecureContext(this._kwOpts);
+		this.ALPNCallback = this._kwOpts.ALPNCallback;
+		if (this._kwOpts.ALPNProtocols) (host as any).convertALPNProtocols(this._kwOpts.ALPNProtocols, this);
 		if (listener) this.on("secureConnection", listener);
 		const emit = this.emit;
 		const orig = (...a: any[]) => emit.apply(this, a);
@@ -68,15 +79,22 @@ export function createTls(d: TlsDeps) {
 			if (ev === "connection" && !a[0]._tlsWrapped) {
 				const raw = a[0];
 				const o = this._kwOpts;
-				const t = new host.TLSSocket(raw, { isServer: true, secureContext: this._kwContext, requestCert: o.requestCert, rejectUnauthorized: o.rejectUnauthorized, ...pickOpts(o) });
+				const t = new host.TLSSocket(raw, { isServer: true, secureContext: this._sharedCreds, requestCert: o.requestCert, rejectUnauthorized: o.rejectUnauthorized, ...pickOpts(o) });
 				(t as any)._tlsWrapped = true;
 				(t as any)._server = raw._server;
 				(t as any).server = this;
 				raw.on("error", () => {});
 				closeWith(t, raw);
+				if (this.listenerCount("keylog")) t.on("keylog", (line: Buffer) => orig("keylog", line, t));
 				let secured = false;
+				const handshake = setTimeout(() => {
+					t.emit("error", Object.assign(new Error("TLS handshake timeout"), { code: "ERR_TLS_HANDSHAKE_TIMEOUT" }));
+				}, o.handshakeTimeout ?? 120000);
+				handshake.unref?.();
+				t.once("close", () => clearTimeout(handshake));
 				t.on("secure", () => {
 					secured = true;
+					clearTimeout(handshake);
 					orig("secureConnection", t);
 				});
 				// A failed handshake ends the connection, as Node's tls.Server does.
@@ -95,11 +113,17 @@ export function createTls(d: TlsDeps) {
 	Object.setPrototypeOf(Server.prototype, net.Server.prototype);
 	Object.setPrototypeOf(Server, net.Server);
 	Server.prototype.setSecureContext = function (this: any, options: any): void {
-		this._kwContext = host.createSecureContext(options);
+		this._sharedCreds = host.createSecureContext(options);
+	};
+	Server.prototype.setTicketKeys = function (this: any, keys: Buffer): void {
+		this._sharedCreds.context.setTicketKeys(keys);
+	};
+	Server.prototype.getTicketKeys = function (this: any): Buffer {
+		return this._sharedCreds.context.getTicketKeys();
 	};
 	const pickOpts = (o: any) => {
 		const r: any = {};
-		for (const k of ["ca", "cert", "key", "ALPNProtocols", "minVersion", "maxVersion", "ciphers"]) if (o[k] !== undefined) r[k] = o[k];
+		for (const k of ["ca", "cert", "key", "ALPNProtocols", "ALPNCallback", "SNICallback", "enableTrace", "minVersion", "maxVersion", "ciphers"]) if (o[k] !== undefined) r[k] = o[k];
 		return r;
 	};
 
@@ -108,6 +132,6 @@ export function createTls(d: TlsDeps) {
 		TLSSocket: host.TLSSocket, createSecureContext: host.createSecureContext, checkServerIdentity: host.checkServerIdentity,
 		rootCertificates: host.rootCertificates, getCiphers: host.getCiphers, DEFAULT_ECDH_CURVE: host.DEFAULT_ECDH_CURVE,
 		DEFAULT_MAX_VERSION: host.DEFAULT_MAX_VERSION, DEFAULT_MIN_VERSION: host.DEFAULT_MIN_VERSION, DEFAULT_CIPHERS: host.DEFAULT_CIPHERS,
-		CLIENT_RENEG_LIMIT: host.CLIENT_RENEG_LIMIT, CLIENT_RENEG_WINDOW: host.CLIENT_RENEG_WINDOW, getCACertificates: (host as any).getCACertificates,
+		convertALPNProtocols: (host as any).convertALPNProtocols, CLIENT_RENEG_LIMIT: host.CLIENT_RENEG_LIMIT, CLIENT_RENEG_WINDOW: host.CLIENT_RENEG_WINDOW, getCACertificates: (host as any).getCACertificates,
 	};
 }

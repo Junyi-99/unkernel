@@ -14,6 +14,10 @@ export interface NetDeps {
 	Buffer: typeof Buffer;
 	EventEmitter: typeof import("node:events").EventEmitter;
 	Duplex: typeof import("node:stream").Duplex;
+	addAbortSignal(signal: AbortSignal, stream: any): void;
+	isTlsSocket(o: unknown): boolean;
+	/** The program's process.emitWarning. */
+	warn(message: string, type: string): void;
 	/** The platform's net, for the parts that touch nothing (isIP, BlockList, SocketAddress). */
 	host: typeof import("node:net");
 	AsyncResource?: unknown;
@@ -58,7 +62,8 @@ export function createNet(d: NetDeps) {
 		connecting = false;
 		override allowHalfOpen: boolean;
 		bytesRead = 0;
-		bytesWritten = 0;
+		#dispatched = 0;
+		#signal: AbortSignal | undefined;
 		timeout: number | undefined = undefined;
 		autoSelectFamilyAttempted = false;
 		server: any;
@@ -69,8 +74,11 @@ export function createNet(d: NetDeps) {
 		_peerClosed = false;
 
 		constructor(options: any = {}) {
-			super({ allowHalfOpen: !!options.allowHalfOpen, emitClose: false, readableHighWaterMark: 64 * 1024, writableHighWaterMark: 64 * 1024, autoDestroy: true });
+			const hwm = options.highWaterMark ?? 64 * 1024;
+			super({ allowHalfOpen: !!options.allowHalfOpen, emitClose: false, readableHighWaterMark: options.readableHighWaterMark ?? hwm, writableHighWaterMark: options.writableHighWaterMark ?? hwm, autoDestroy: true });
 			this.allowHalfOpen = !!options.allowHalfOpen;
+			this.on("end", onReadableStreamEnd);
+			if (options.signal) this.#abortOn(options.signal);
 			if (options.timeout) this.setTimeout(options.timeout);
 			if (options.fd !== undefined) throw argErr("ERR_NOT_SUPPORTED", "net.Socket: wrapping a file descriptor is not supported");
 		}
@@ -112,7 +120,22 @@ export function createNet(d: NetDeps) {
 			}
 		}
 
+		// A libuv stream keeps the loop alive while it reads or writes: after the peer's end, and with
+		// everything written out, an open socket does not.
+		#abortOn(signal: AbortSignal): void {
+			if (this.#signal === signal) return;
+			this.#signal = signal;
+			// An aborted one fails the socket after the caller could listen, as in Node.
+			if (signal.aborted) process.nextTick(() => d.addAbortSignal(signal, this));
+			else d.addAbortSignal(signal, this);
+		}
+		#release(): void {
+			if (this.#connected && this.#pump?.ended && !this.writableLength && !this.#pipe?.inflight) this.#unhold();
+		}
+
 		connect(...args: any[]): this {
+			// net.connect() hands over [options, callback], as Node's does.
+			if (args.length === 1 && Array.isArray(args[0])) args = args[0].filter((a: unknown) => a);
 			let [options, cb] = normalizeArgs(args);
 			if (cb) this.once("connect", cb);
 			if (this.destroyed) throw Object.assign(new Error("Socket is destroyed"), { code: "ERR_SOCKET_CLOSED" });
@@ -129,14 +152,28 @@ export function createNet(d: NetDeps) {
 				if (options.family === 6 && isIPv4(host)) host = `::ffff:${host}`;
 			}
 			if (options.timeout) this.setTimeout(options.timeout);
+			if (options.signal) this.#abortOn(options.signal);
 			this.#id = svc.alloc(this);
 			this.#setup();
 			this.#hold();
 			const id = this.#id;
-			process.nextTick(() => {
-				if (!this.destroyed && this.#id === id) svc.connect(id, kind, host, port);
-			});
-			this._connectArgs = { kind, host, port, path: options.path || undefined };
+			const live = () => !this.destroyed && this.#id === id;
+			const args2 = { kind, host, port, path: options.path || undefined };
+			if (kind === 0 && typeof options.lookup === "function" && !isIP(host)) {
+				// The caller's own resolver, as Node calls it.
+				options.lookup(host, { family: options.family || 0, hints: options.hints || 0, all: false }, (err: Error | null, address: string, family: number) => {
+					this.emit("lookup", err, address, family, host);
+					if (!live()) return;
+					if (err) return void process.nextTick(() => this.destroy(err));
+					args2.host = address;
+					svc.connect(id, kind, address, port);
+				});
+			} else {
+				process.nextTick(() => {
+					if (live()) svc.connect(id, kind, host, port);
+				});
+			}
+			this._connectArgs = args2;
 			return this;
 		}
 		_connectArgs: { kind: number; host: string; port: number; path?: string } | undefined;
@@ -166,10 +203,14 @@ export function createNet(d: NetDeps) {
 					break;
 				}
 				case EV.DATA:
+					// An idle socket of an http agent must not be sent anything: its guard (lib/_http_agent.js) is
+					// installed as the handle's reader, which here is this.
+					if ((this._kwHandle as any)?.onread?.name === "freeSocketOnReadGuard") return void this.destroy();
 					this.#pump?.data(p.subarray(1));
 					break;
 				case EV.EOF:
 					this.#pump?.end();
+					this.#release();
 					break;
 				case EV.STREAMERR: {
 					const err = errnoError(i32(p, 1), p[0] === 0 ? "read" : "write");
@@ -178,14 +219,16 @@ export function createNet(d: NetDeps) {
 					break;
 				}
 				case EV.WACK:
-					this.bytesWritten += u32(p);
 					this.#pipe?.acked(u32(p));
+					this.#release();
 					break;
 			}
 		}
 
 		override _read(): void {
-			this.#pump?.want();
+			// Not before the connection is there: the guest would drop the request for data, and the one at
+			// CONNECTED would think it made. (A "data" listener added before connect() reads early.)
+			if (this.#connected) this.#pump?.want();
 		}
 		override _write(chunk: Uint8Array, _enc: string, cb: (e?: Error | null) => void): void {
 			if (!this.#connected) {
@@ -193,6 +236,10 @@ export function createNet(d: NetDeps) {
 				return;
 			}
 			this.#touch();
+			// Nothing to send (an odd number of hex digits can make an empty chunk).
+			if (!chunk.length) return void process.nextTick(cb);
+			this.#dispatched += chunk.length;
+			this.#hold();
 			this.#pipe!.write(chunk, () => cb());
 		}
 		override _writev(chunks: Array<{ chunk: Uint8Array }>, cb: (e?: Error | null) => void): void {
@@ -217,7 +264,8 @@ export function createNet(d: NetDeps) {
 			this.#writeWait = undefined;
 			const srv = this._server;
 			cb(err);
-			process.nextTick(() => {
+			// Not before what is queued now has run (a request's "end"): libuv closes handles in a later phase.
+			setImmediate(() => {
 				this.emit("close", this.#hadError);
 				srv?._connectionClosed(this);
 			});
@@ -227,10 +275,18 @@ export function createNet(d: NetDeps) {
 			if (!this.timeout) return;
 			if (this.#timer) clearTimeout(this.#timer);
 			this.#timer = setTimeout(() => this.emit("timeout"), this.timeout);
-			if (!this.#refd) this.#timer.unref?.();
+			// As Node's socket timers: they keep nothing alive.
+			this.#timer.unref?.();
 		}
 		setTimeout(ms: number, cb?: () => void): this {
-			if (cb) this.once("timeout", cb);
+			if (ms > 2147483647) {
+				d.warn(`${ms} does not fit into a 32-bit signed integer.\nTimer duration was truncated to 2147483647.`, "TimeoutOverflowWarning");
+				ms = 2147483647;
+			}
+			if (cb) {
+				if (ms === 0) this.removeListener("timeout", cb);
+				else this.once("timeout", cb);
+			}
 			this.timeout = ms || undefined;
 			if (this.#timer) clearTimeout(this.#timer);
 			this.#timer = undefined;
@@ -269,16 +325,42 @@ export function createNet(d: NetDeps) {
 		get localFamily(): string | undefined { const f = this.#addr.local?.family; return f ? (f === 6 ? "IPv6" : "IPv4") : undefined; }
 		get readyState(): string { return this.connecting ? "opening" : this.readable && this.writable ? "open" : this.readable ? "readOnly" : this.writable ? "writeOnly" : "closed"; }
 		get bufferSize(): number { return this.writableLength; }
-		get bytesWrittenTotal(): number { return this.bytesWritten; }
+		/** Handed to the socket, sent or not (as Node counts). */
+		get bytesWritten(): number { return this.#connected ? this.#dispatched + ((this as any).writableBuffer?.reduce((n: number, c: any) => n + Buf.byteLength(c.chunk, c.encoding === "buffer" ? undefined : c.encoding), 0) ?? 0) : this.writableLength; }
 		get pending(): boolean { return !this.#connected; }
 		resetAndDestroy(): this { this.destroy(); return this; }
+		/** End, and close once what is written is out (lib/net.js): http does this to a connection it will not reuse. */
+		destroySoon(): void {
+			if (this.writable) this.end();
+			if (this.writableFinished) this.destroy();
+			else this.once("finish", this.destroy);
+		}
+		_unrefTimer(): void { this.#touch(); }
+		_onTimeout(): void { this.emit("timeout"); }
 		/** @internal What Node's own http touches of a socket's libuv handle. Reading is the stream's here, so starting and
-		 * stopping it only keeps the flag; hasPendingRead() lets the agent drop an idle socket that was sent data. */
+		 * stopping it only keeps the flag. hasPendingRead() sees only what has reached this side. */
+		set _handle(h: unknown) {
+			this._kwHandle = h;
+		}
 		get _handle(): unknown {
-			if (!this.#id) return null;
+			if (!this.#id) return this._kwHandle ?? null;
 			return this._kwHandle ??= { reading: false, readStart: () => 0, readStop: () => 0, getAsyncId: () => undefined, hasPendingRead: () => this.readableLength > 0 };
 		}
 		get [Symbol.toStringTag](): string { return "Socket"; }
+	}
+
+	// As lib/net.js: after the peer's end, a socket without allowHalfOpen takes no write once it has ended
+	// itself (the stream ends it, after the program's own "end" listeners).
+	function onReadableStreamEnd(this: any): void {
+		if (!this.allowHalfOpen) this.write = writeAfterFIN;
+	}
+	function writeAfterFIN(this: any, chunk: any, encoding?: any, cb?: any): boolean {
+		if (!this.writableEnded) return (Duplex.prototype.write as any).call(this, chunk, encoding, cb);
+		if (typeof encoding === "function") cb = encoding;
+		const err = Object.assign(new Error("This socket has been ended by the other party"), { code: "EPIPE" });
+		if (typeof cb === "function") process.nextTick(cb, err);
+		this.destroy(err);
+		return false;
 	}
 
 	function normalizeArgs(args: any[]): [any, (() => void) | undefined] {
@@ -299,6 +381,7 @@ export function createNet(d: NetDeps) {
 	class ServerImpl extends EventEmitter implements ChanHandler {
 		declare _kw_id: number;
 		declare _kw_held: boolean;
+		declare _kw_wait: boolean;
 		declare _kw_refd: boolean;
 		declare _kw_addr: Addr | undefined;
 		declare _kw_conns: Set<Socket>;
@@ -309,6 +392,9 @@ export function createNet(d: NetDeps) {
 		declare pauseOnConnect: boolean;
 		declare _connectionKey: string;
 		declare _listenArgs: any;
+		declare noDelay: boolean;
+		declare keepAlive: boolean;
+		declare highWaterMark: number;
 
 		_init(options?: any, listener?: (s: Socket) => void): void {
 			if (typeof options === "function") {
@@ -321,6 +407,9 @@ export function createNet(d: NetDeps) {
 			this._connectionKey = "";
 			this.allowHalfOpen = !!options?.allowHalfOpen;
 			this.pauseOnConnect = !!options?.pauseOnConnect;
+			this.noDelay = !!options?.noDelay;
+			this.keepAlive = !!options?.keepAlive;
+			this.highWaterMark = options?.highWaterMark ?? 64 * 1024;
 			if (listener) this.on("connection", listener);
 		}
 
@@ -352,8 +441,15 @@ export function createNet(d: NetDeps) {
 			this._listenArgs = { kind, host, port };
 			this._kw_id = svc.alloc(this);
 			this._kw_hold();
+			// "listening" (or the error) comes even to a server unref'd at once, as in Node.
+			this._kw_pending(true);
 			svc.listen(this._kw_id, kind, host, port, options.backlog ?? 511);
 			return this;
+		}
+		_kw_pending(on: boolean): void {
+			if (on === !!this._kw_wait) return;
+			this._kw_wait = on;
+			d.hold(on ? 1 : -1);
 		}
 		_kw_hold(): void {
 			if (!this._kw_held) {
@@ -369,6 +465,7 @@ export function createNet(d: NetDeps) {
 		}
 
 		event(kind: number, p: Uint8Array): void {
+			if (kind === EV.LISTENING || kind === EV.LISTENERR) this._kw_pending(false);
 			if (kind === EV.LISTENING) {
 				[this._kw_addr] = readAddr(p, 0);
 				this.listening = true;
@@ -387,7 +484,7 @@ export function createNet(d: NetDeps) {
 				const chan = u32(p, 0);
 				const [local, o] = readAddr(p, 4);
 				const [remote] = readAddr(p, o);
-				const s = new Socket({ allowHalfOpen: this.allowHalfOpen });
+				const s = new Socket({ allowHalfOpen: this.allowHalfOpen, highWaterMark: this.highWaterMark });
 				svc.adopt(chan, s);
 				s._attach(chan, local, remote);
 				if (this.maxConnections !== undefined && this._kw_conns.size >= this.maxConnections) {
@@ -421,6 +518,7 @@ export function createNet(d: NetDeps) {
 				else this.once("close", () => cb());
 			}
 			if (this._kw_id) {
+				this._kw_pending(false);
 				svc.free(this._kw_id);
 				this._kw_id = 0;
 				this.listening = false;
@@ -462,9 +560,9 @@ export function createNet(d: NetDeps) {
 	}
 
 	function connect(...args: any[]): Socket {
-		const [options] = normalizeArgs([...args]);
+		const [options, cb] = normalizeArgs([...args]);
 		const s = new Socket(options);
-		return s.connect(...args);
+		return s.connect([options, cb ?? null]);
 	}
 	// A constructor as Node's, which can also be called on an object that inherits from it (lib/_http_server.js).
 	const Server: any = function (this: any, options?: any, listener?: (s: Socket) => void): any {
@@ -476,6 +574,13 @@ export function createNet(d: NetDeps) {
 	Server.prototype.constructor = Server;
 	Object.setPrototypeOf(Server, EventEmitter);
 	const createServer = (options?: any, listener?: any) => new Server(options, listener);
+
+	// A tls.TLSSocket is a net.Socket to programs; it is the platform's, over one of these (tls.ts).
+	Object.defineProperty(Socket, Symbol.hasInstance, {
+		value(this: any, o: any) {
+			return Function.prototype[Symbol.hasInstance].call(this, o) || (this === Socket && !!o && d.isTlsSocket(o));
+		},
+	});
 
 	let autoSelect = true;
 	const mod = {
