@@ -262,6 +262,7 @@ test "a64 lse: alignment faults, write faults (also a failing CAS), no effect" {
         .{ .inst = casw(1, 0, 0, 1, 3, 2), .addr = 0x20003 },
         .{ .inst = caspw(false, 0, 0, 0, 3, 4), .addr = 0x20004 }, // a W pair needs 8
         .{ .inst = caspw(true, 0, 0, 0, 3, 4), .addr = 0x20008 }, // an X pair needs 16
+        .{ .inst = ldop(1, 1, 0, .add, 31, 3, 2) | (1 << 15) | (4 << 12), .addr = 0x20001 }, // LDAPRH (FEAT_LRCPC)
     };
     for (mis) |cs| {
         for (0..6) |r| m.regs.x[r] = 0xa0 + r;
@@ -332,6 +333,9 @@ test "a64 lse: ILLEGAL while disabled, reserved neighbours ILLEGAL, ID_AA64ISAR0
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (1 << 12), // o3 = 1, opc = 001 (ST64BV0, RCWCLR)
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (2 << 12),
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (3 << 12), // ST64B, LD64B
+        ldop(3, 1, 0, .add, 1, 3, 2) | (1 << 15) | (4 << 12), // LDAPR with Rs != 11111
+        ldop(3, 1, 1, .add, 31, 3, 2) | (1 << 15) | (4 << 12), // LDAPR with R = 1
+        ldop(3, 0, 0, .add, 31, 3, 2) | (1 << 15) | (4 << 12), // LDAPR with A = 0
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (5 << 12),
         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (7 << 12),
         casw(3, 0, 0, 1, 3, 2) & ~@as(u32, 1 << 10), // CAS with Rt2 != 11111
@@ -525,4 +529,12 @@ test "a64 lrcpc: LDAPR loads like LDAR (X, W, B), also while LSE is off" {
         try t.expectEqual(@as(u64, 0x5566_7788), m.regs.x[5]);
         try t.expectEqual(@as(u64, 0x88), m.regs.x[6]);
     }
+    // a load: a read-only page is enough (LSE forms need write permission)
+    const ro = m.frame();
+    m.map(0x30000, ro, 2); // R
+    m.bytes(ro)[8] = 0x5a;
+    m.regs.x[3] = 0x30008;
+    m.code(0x12000, &.{ ldapr_x, svc0 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u64, 0x5a), m.regs.x[2]);
 }

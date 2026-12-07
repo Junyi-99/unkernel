@@ -523,6 +523,9 @@ fn stxrW(size: u32, rel: bool, s: u32, n: u32, t: u32) u32 {
 fn ldarW(size: u32, n: u32, t: u32) u32 {
     return (size << 30) | 0x08df_fc00 | (n << 5) | t;
 }
+fn ldaprW(size: u32, n: u32, t: u32) u32 {
+    return (size << 30) | 0x38bf_c000 | (n << 5) | t;
+}
 fn stlrW(size: u32, n: u32, t: u32) u32 {
     return (size << 30) | 0x089f_fc00 | (n << 5) | t;
 }
@@ -606,7 +609,11 @@ fn genAtomic(r: std.Random, out: []u32, pc: u64) usize {
             i += 1;
         },
         4 => {
-            out[i] = if (r.uintLessThan(u32, 3) == 0) 0xd50b_7420 | (if (r.uintLessThan(u32, 8) == 0) r.uintLessThan(u32, 32) else n) else ldarW(size, n, dataReg(r)); // dc zva, xN (any register now and then)
+            out[i] = switch (r.uintLessThan(u32, 3)) {
+                0 => 0xd50b_7420 | (if (r.uintLessThan(u32, 8) == 0) r.uintLessThan(u32, 32) else n), // dc zva, xN (any register now and then)
+                1 => ldaprW(size, n, dataReg(r)),
+                else => ldarW(size, n, dataReg(r)),
+            };
             i += 1;
         },
         5 => {
@@ -657,7 +664,12 @@ test "a64 jit atomic: decode against the reference" {
     try std.testing.expect(decode(0x4820_7c00) == null); // casp
     try std.testing.expect(decode(0xf8e0_0000).?.kind == .ldop); // ldaddal
     try std.testing.expect(decode(0xf8e0_8000).?.op == .swp); // swpal
-    try std.testing.expect(decode(0xf8e0_9000) == null); // o3 = 1, opc != 0 (LDAPR, ...)
+    try std.testing.expect(decode(0xf8e0_9000) == null); // o3 = 1, opc = 001 (RCWCLR, ...)
+    try std.testing.expect(decode(0xf8bf_c000).?.kind == .ldar); // ldapr x0, [x0]
+    try std.testing.expect(decode(0x38bf_c3e1).?.size == 0); // ldaprb w1, [sp]
+    try std.testing.expect(decode(0xf8a0_c000) == null); // LDAPR with Rs != 31
+    try std.testing.expect(decode(0xf8ff_c000) == null); // R = 1
+    try std.testing.expect(decode(0xf83f_c000) == null); // A = 0
     try std.testing.expect(decode(0xfce0_0000) == null); // V = 1
     try std.testing.expect(decode(0xc8e0_fc00).?.kind == .cas); // casal
     try std.testing.expect(decode(0xc8e0_fc00 & ~@as(u32, 0x7c00)) == null); // Rt2 != 31
