@@ -11,8 +11,13 @@
 // One difference shows: an imported function called by name gets that
 // object as `this`, not undefined. Exports are getters, registered before
 // the first `yield`, so hoisted functions work across cycles.
+//
+// Given the guest's files (useFiles), it fetches a module's relative imports
+// together and keeps the rewritten modules for the next start (cache.ts).
 
-import type { Hooks } from "../esm.ts";
+import { filePath, type Hooks } from "../esm.ts";
+import type { ModuleFiles } from "../modfiles.ts";
+import { createCache, type Import, type Rewritten } from "./cache.ts";
 
 export interface EsmDeps {
 	/** acorn's parse. */
@@ -22,7 +27,6 @@ export interface EsmDeps {
 }
 
 type Getter = () => unknown;
-interface Import { specifier: string; type?: string; names: [local: string, imported: string][] }
 interface Record_ {
 	url: string;
 	local: Map<string, Getter>;
@@ -86,9 +90,102 @@ function splice(source: string, edits: Edit[]): string {
 
 const nameOf = (n: any): string => (n.type === "Identifier" ? n.name : n.value);
 
+/** A module's source as the body of its factory function, and what it imports and re-exports. */
+function rewrite(url: string, text: string, parse: EsmDeps["parse"]): Rewritten {
+	const imports: Import[] = [];
+	const indirect: Rewritten["indirect"] = [];
+	const stars: string[] = [];
+	let async = false;
+	if (text.startsWith("#!")) text = "//" + text.slice(2);
+	let tree: any;
+	try {
+		tree = parse(text, { ecmaVersion: "latest", sourceType: "module" });
+	} catch (e: any) {
+		throw new SyntaxError(`${String(e.message).replace(/ \(\d+:\d+\)$/, "")}\n    at ${url}:${e.loc?.line}:${(e.loc?.column ?? 0) + 1}`);
+	}
+	const edits: Edit[] = [];
+	const exported: [string, string][] = [];
+	let setName = "";
+	for (const n of tree.body) {
+		if (n.type === "ImportDeclaration") {
+			const names: [string, string][] = n.specifiers.map((s: any) =>
+				[s.local.name, s.type === "ImportDefaultSpecifier" ? "default" : s.type === "ImportNamespaceSpecifier" ? "*" : nameOf(s.imported)]);
+			const type = n.attributes?.find((a: any) => nameOf(a.key) === "type")?.value.value;
+			imports.push({ specifier: n.source.value, type, names });
+			edits.push([n.start, n.end, ";"]);
+		} else if (n.type === "ExportAllDeclaration") {
+			if (n.exported) indirect.push([nameOf(n.exported), [n.source.value, "*"]]);
+			else stars.push(n.source.value);
+			edits.push([n.start, n.end, ";"]);
+		} else if (n.type === "ExportNamedDeclaration") {
+			const d = n.declaration;
+			if (d) {
+				const names = d.type === "VariableDeclaration" ? d.declarations.reduce((out: string[], x: any) => bound(x.id, out), []) : [d.id.name];
+				for (const name of names) exported.push([name, name]);
+				edits.push([n.start, d.start, ""]);
+			} else if (n.source) {
+				for (const s of n.specifiers) indirect.push([nameOf(s.exported), [n.source.value, nameOf(s.local)]]);
+				edits.push([n.start, n.end, ";"]);
+			} else {
+				for (const s of n.specifiers) exported.push([nameOf(s.exported), nameOf(s.local)]);
+				edits.push([n.start, n.end, ";"]);
+			}
+		} else if (n.type === "ExportDefaultDeclaration") {
+			const d = n.declaration;
+			if ((d.type === "FunctionDeclaration" || d.type === "ClassDeclaration") && d.id) {
+				exported.push(["default", d.id.name]);
+				edits.push([n.start, d.start, ""]);
+			} else if (d.type === "FunctionDeclaration") {
+				// Kept a declaration, so that it is hoisted: it gets a name, then "default" as its own.
+				exported.push(["default", "__kw_default"]);
+				const paren = text.indexOf("(", d.start);
+				edits.push([n.start, d.start, ""], [paren, paren, " __kw_default"]);
+				setName = 'Object.defineProperty(__kw_default,"name",{value:"default",configurable:true});';
+			} else {
+				exported.push(["default", "__kw_default"]);
+				edits.push([n.start, d.start, ";const{default:__kw_default}={default:("], [d.end, n.end, ")};"]);
+			}
+		}
+	}
+	walk(tree, (n, inFunction) => {
+		if (n.type === "ImportExpression") edits.push([n.start, n.start + "import".length, "__kw_import"]);
+		else if (n.type === "MetaProperty" && n.meta.name === "import") edits.push([n.start, n.end, "__kw_meta"]);
+		else if (!inFunction && (n.type === "AwaitExpression" || (n.type === "ForOfStatement" && n.await) || (n.type === "VariableDeclaration" && n.kind === "await using"))) async = true;
+	});
+
+	const getters = exported.map(([name, local]) => `[${JSON.stringify(name)},()=>${local}]`).join(",");
+	const head = `${async ? "async " : ""}function*(){"use strict";${setName}yield __kw_export([${getters}]);`;
+	// The parentheses make V8 compile the module's body at once instead of skimming it and parsing it again.
+	return { imports, indirect, stars, async, body: `with(__kw_scope){return (${head}${splice(text, edits)}\n})}\n//# sourceURL=${url}` };
+}
+
+/** A script's source with its import() led to __kw_import. */
+function importsRewritten(text: string, parse: EsmDeps["parse"]): string {
+	let tree: any;
+	try {
+		tree = parse(text.startsWith("#!") ? "//" + text.slice(2) : text, { ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true });
+	} catch {
+		return text;
+	}
+	const edits: Edit[] = [];
+	walk(tree, (n) => {
+		if (n.type === "ImportExpression") edits.push([n.start, n.start + "import".length, "__kw_import"]);
+	});
+	return edits.length ? splice(text, edits) : text;
+}
+
+/** Names the rewriting a cache is of: it changes with the code that does it. */
+function rewritingVersion(): string {
+	let h = 0x811c9dc5;
+	const code = [rewrite, importsRewritten, walk, bound, splice].join("");
+	for (let i = 0; i < code.length; i++) h = Math.imul(h ^ code.charCodeAt(i), 0x01000193);
+	return (h >>> 0).toString(16);
+}
+
 export function createEsmEngine(deps: EsmDeps) {
 	let hooks: Hooks | undefined;
 	const records = new Map<string, Record_>();
+	let cache: ReturnType<typeof createCache> | undefined;
 
 	const resolve = (specifier: string, parentURL: string | undefined): string => {
 		if (specifier.startsWith("data:")) return specifier;
@@ -121,6 +218,33 @@ export function createEsmEngine(deps: EsmDeps) {
 		return r as { format: string; source: string };
 	}
 
+	/** The record of one module, not yet those it imports. */
+	function create(url: string, type: string | undefined): Record_ {
+		const file = cache && !type && url.startsWith("file:");
+		if (file) {
+			const made = cache!.get(url);
+			if (made) return instantiate(url, made);
+			cache!.prefetch([url]);
+		}
+		const loaded = source(url, type);
+		if (loaded.format === "builtin") {
+			const m = deps.platformBuiltin(url.slice(5));
+			return synthetic(url, [...Object.keys(m).map((k): [string, Getter] => [k, () => m[k]]), ["default", () => m]]);
+		}
+		const text = String((loaded as { source: string }).source);
+		if (loaded.format === "json") {
+			const value = JSON.parse(text.replace(/^\uFEFF/, ""));
+			const r = synthetic(url, [["default", () => value]]);
+			r.json = true;
+			return r;
+		}
+		// A module that is not a file's own text is kept by what it was made from.
+		const own = file && cache!.cacheable(url);
+		const made = cache && !own ? cache.memo(`${url}\n${text}`, () => rewrite(url, text, deps.parse)) : rewrite(url, text, deps.parse);
+		if (own) cache!.put(url, made);
+		return instantiate(url, made);
+	}
+
 	/** The record of a module, made with those it imports. */
 	function discover(url: string, type?: string): Record_ {
 		let r = records.get(url);
@@ -128,22 +252,7 @@ export function createEsmEngine(deps: EsmDeps) {
 			if (r.json && type !== "json") throw err("ERR_IMPORT_ATTRIBUTE_MISSING", `Module "${url}" needs an import attribute of "type: json"`);
 			return r;
 		}
-		const loaded = source(url, type);
-		if (loaded.format === "builtin") {
-			const m = deps.platformBuiltin(url.slice(5));
-			r = synthetic(url, [...Object.keys(m).map((k): [string, Getter] => [k, () => m[k]]), ["default", () => m]]);
-			records.set(url, r);
-			return r;
-		}
-		const text = String((loaded as { source: string }).source);
-		if (loaded.format === "json") {
-			const value = JSON.parse(text.replace(/^﻿/, ""));
-			r = synthetic(url, [["default", () => value]]);
-			r.json = true;
-			records.set(url, r);
-			return r;
-		}
-		r = compile(url, text);
+		r = create(url, type);
 		records.set(url, r);
 		try {
 			const wanted: [string, string?][] = [
@@ -151,6 +260,11 @@ export function createEsmEngine(deps: EsmDeps) {
 				...[...r.indirect.values()].map(([s]): [string] => [s]),
 				...r.stars.map((s): [string] => [s]),
 			];
+			// Relative imports name their files: look at them together before resolving each.
+			if (cache && url.startsWith("file:")) {
+				const next = wanted.filter(([s, t]) => !t && /^\.{0,2}\//.test(s) && !r!.deps.has(s)).map(([s]) => new URL(s, url).href);
+				cache.prefetch(next.filter((u) => !records.has(u)));
+			}
 			for (const [specifier, t] of wanted) {
 				if (!r.deps.has(specifier)) r.deps.set(specifier, discover(resolve(specifier, url), t));
 			}
@@ -161,73 +275,18 @@ export function createEsmEngine(deps: EsmDeps) {
 		return r;
 	}
 
-	function compile(url: string, text: string): Record_ {
+	/** A rewritten module made ready to link: its function created, its exports registered. */
+	function instantiate(url: string, made: Rewritten): Record_ {
 		const r = blank(url);
-		if (text.startsWith("#!")) text = "//" + text.slice(2);
-		let tree: any;
-		try {
-			tree = deps.parse(text, { ecmaVersion: "latest", sourceType: "module" });
-		} catch (e: any) {
-			throw new SyntaxError(`${String(e.message).replace(/ \(\d+:\d+\)$/, "")}\n    at ${url}:${e.loc?.line}:${(e.loc?.column ?? 0) + 1}`);
-		}
-		const edits: Edit[] = [];
-		const exported: [string, string][] = [];
-		let setName = "";
-		for (const n of tree.body) {
-			if (n.type === "ImportDeclaration") {
-				const names: [string, string][] = n.specifiers.map((s: any) =>
-					[s.local.name, s.type === "ImportDefaultSpecifier" ? "default" : s.type === "ImportNamespaceSpecifier" ? "*" : nameOf(s.imported)]);
-				const type = n.attributes?.find((a: any) => nameOf(a.key) === "type")?.value.value;
-				r.imports.push({ specifier: n.source.value, type, names });
-				edits.push([n.start, n.end, ";"]);
-			} else if (n.type === "ExportAllDeclaration") {
-				if (n.exported) r.indirect.set(nameOf(n.exported), [n.source.value, "*"]);
-				else r.stars.push(n.source.value);
-				edits.push([n.start, n.end, ";"]);
-			} else if (n.type === "ExportNamedDeclaration") {
-				const d = n.declaration;
-				if (d) {
-					const names = d.type === "VariableDeclaration" ? d.declarations.reduce((out: string[], x: any) => bound(x.id, out), []) : [d.id.name];
-					for (const name of names) exported.push([name, name]);
-					edits.push([n.start, d.start, ""]);
-				} else if (n.source) {
-					for (const s of n.specifiers) r.indirect.set(nameOf(s.exported), [n.source.value, nameOf(s.local)]);
-					edits.push([n.start, n.end, ";"]);
-				} else {
-					for (const s of n.specifiers) exported.push([nameOf(s.exported), nameOf(s.local)]);
-					edits.push([n.start, n.end, ";"]);
-				}
-			} else if (n.type === "ExportDefaultDeclaration") {
-				const d = n.declaration;
-				if ((d.type === "FunctionDeclaration" || d.type === "ClassDeclaration") && d.id) {
-					exported.push(["default", d.id.name]);
-					edits.push([n.start, d.start, ""]);
-				} else if (d.type === "FunctionDeclaration") {
-					// Kept a declaration, so that it is hoisted: it gets a name, then "default" as its own.
-					exported.push(["default", "__kw_default"]);
-					const paren = text.indexOf("(", d.start);
-					edits.push([n.start, d.start, ""], [paren, paren, " __kw_default"]);
-					setName = 'Object.defineProperty(__kw_default,"name",{value:"default",configurable:true});';
-				} else {
-					exported.push(["default", "__kw_default"]);
-					edits.push([n.start, d.start, ";const{default:__kw_default}={default:("], [d.end, n.end, ")};"]);
-				}
-			}
-		}
-		walk(tree, (n, inFunction) => {
-			if (n.type === "ImportExpression") edits.push([n.start, n.start + "import".length, "__kw_import"]);
-			else if (n.type === "MetaProperty" && n.meta.name === "import") edits.push([n.start, n.end, "__kw_meta"]);
-			else if (!inFunction && (n.type === "AwaitExpression" || (n.type === "ForOfStatement" && n.await) || (n.type === "VariableDeclaration" && n.kind === "await using"))) r.async = true;
-		});
-
-		const getters = exported.map(([name, local]) => `[${JSON.stringify(name)},()=>${local}]`).join(",");
-		const head = `with(__kw_scope){return ${r.async ? "async " : ""}function*(){"use strict";${setName}yield __kw_export([${getters}]);`;
-		const body = `${head}${splice(text, edits)}\n}}\n//# sourceURL=${url}`;
-		const factory = new Function("__kw_scope", "__kw_export", "__kw_meta", "__kw_import", body);
+		r.imports = made.imports;
+		r.indirect = new Map(made.indirect);
+		r.stars = made.stars;
+		r.async = made.async;
+		const factory = new Function("__kw_scope", "__kw_export", "__kw_meta", "__kw_import", made.body);
 		const meta: Record<string, unknown> = Object.create(null);
 		meta.url = url;
 		if (url.startsWith("file:")) {
-			meta.filename = decodeURIComponent(new URL(url).pathname);
+			meta.filename = filePath(url);
 			meta.dirname = (meta.filename as string).replace(/\/[^/]*$/, "") || "/";
 		}
 		meta.resolve = (s: string) => resolve(s, url);
@@ -343,6 +402,7 @@ export function createEsmEngine(deps: EsmDeps) {
 
 	function load(url: string, type?: string): { record: Record_; list: Record_[] } {
 		const record = discover(url, type);
+		cache?.settle();
 		link(record);
 		if (record.failed) throw record.failed.error;
 		return { record, list: order(record) };
@@ -359,6 +419,9 @@ export function createEsmEngine(deps: EsmDeps) {
 	return {
 		registerHooks(h: Hooks): void {
 			hooks = h;
+		},
+		useFiles(files: ModuleFiles): void {
+			cache = createCache(files, rewritingVersion(), (url) => records.has(url));
 		},
 		dynamicImport,
 		importEsm(url: string): Promise<object> {
@@ -389,17 +452,9 @@ export function createEsmEngine(deps: EsmDeps) {
 		/** A CommonJS or eval source with its import() led here; the same text if there is none, or it does not parse. */
 		rewriteImports(text: string): string {
 			if (!/\bimport\b/.test(text)) return text;
-			let tree: any;
-			try {
-				tree = deps.parse(text.startsWith("#!") ? "//" + text.slice(2) : text, { ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true });
-			} catch {
-				return text;
-			}
-			const edits: Edit[] = [];
-			walk(tree, (n) => {
-				if (n.type === "ImportExpression") edits.push([n.start, n.start + "import".length, "__kw_import"]);
-			});
-			return edits.length ? splice(text, edits) : text;
+			const make = () => importsRewritten(text, deps.parse);
+			// A NUL first: apart from the modules' keys, which start with their URL.
+			return cache ? cache.memo(`\0${text}`, make) : make();
 		},
 	};
 }

@@ -62,6 +62,8 @@ export function fileUrl(p: string): string {
 	return "file://" + encodeURI(p).replace(/[?#]/g, encodeURIComponent);
 }
 export function filePath(url: string): string {
+	// Most need no parsing, which shows when there are thousands.
+	if (url.startsWith("file:///") && !/[%?#\\]|\/\.\.?(\/|$)/.test(url)) return url.slice(7);
 	return decodeURIComponent(new URL(url).pathname);
 }
 

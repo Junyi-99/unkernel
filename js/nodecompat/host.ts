@@ -63,6 +63,20 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 			resolve(c);
 		};
 		const swallow = () => {};
+		/** Answer the worker's blocked call. */
+		const answer = (id: number, errno: number, data: Uint8Array) => {
+			ctl[1] = errno;
+			ctl[2] = data.length;
+			if (data.length <= CHANNEL) {
+				new Uint8Array(sab, 16, data.length).set(data);
+				ctl[3] = 0;
+			} else {
+				stash.set(id, data);
+				ctl[3] = 1;
+			}
+			Atomics.store(ctl, 0, 1);
+			Atomics.notify(ctl, 0);
+		};
 
 		ctx.signal.addEventListener("abort", () => end(143));
 
@@ -79,29 +93,32 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 				case "fs": {
 					fsCall(m.op, m.args).then(
 						(a) => {
-							if (m.sync) {
-								ctl[1] = a.errno;
-								ctl[2] = a.data.length;
-								if (a.data.length <= CHANNEL) {
-									new Uint8Array(sab, 16, a.data.length).set(a.data);
-									ctl[3] = 0;
-								} else {
-									stash.set(m.id, a.data);
-									ctl[3] = 1;
-								}
-								Atomics.store(ctl, 0, 1);
-								Atomics.notify(ctl, 0);
-							} else w.post({ t: "fsres", id: m.id, errno: a.errno, data: a.data });
+							if (m.sync) answer(m.id, a.errno, a.data);
+							else w.post({ t: "fsres", id: m.id, errno: a.errno, data: a.data });
 						},
 						(e: Error) => {
-							if (m.sync) {
-								ctl[1] = EIO;
-								ctl[2] = 0;
-								ctl[3] = 0;
-								Atomics.store(ctl, 0, 1);
-								Atomics.notify(ctl, 0);
-							} else w.post({ t: "fsres", id: m.id, error: e.message });
+							if (m.sync) answer(m.id, EIO, new Uint8Array(0));
+							else w.post({ t: "fsres", id: m.id, error: e.message });
 						},
+					);
+					break;
+				}
+				case "fsmany": {
+					// Several requests on their way at once, one answer: for each, u32 errno, u32 length, the bytes.
+					Promise.all((m.requests as [number, Uint8Array][]).map(([op, args]) => fsCall(op, args))).then(
+						(all) => {
+							const data = new Uint8Array(all.reduce((n, a) => n + 8 + a.data.length, 0));
+							const view = new DataView(data.buffer);
+							let at = 0;
+							for (const a of all) {
+								view.setUint32(at, a.errno, true);
+								view.setUint32(at + 4, a.data.length, true);
+								data.set(a.data, at + 8);
+								at += 8 + a.data.length;
+							}
+							answer(m.id, 0, data);
+						},
+						() => answer(m.id, EIO, new Uint8Array(0)),
 					);
 					break;
 				}

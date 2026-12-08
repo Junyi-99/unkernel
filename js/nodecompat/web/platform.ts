@@ -369,6 +369,7 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 			return (0, eval)(esm.rewriteImports(code));
 		},
 		registerHooks: esm.registerHooks,
+		useModuleFiles: esm.useFiles,
 		importEsm: (url) => {
 			unsettled = true;
 			return esm.importEsm(url).finally(() => (unsettled = false));
