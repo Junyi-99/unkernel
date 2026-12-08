@@ -34,6 +34,13 @@ export interface Resolver {
 	typeOf(file: string): string | undefined;
 	kind(p: string): Kind;
 	realpath(p: string): string;
+	/** A regular file looked at already: what kind() and realpath() would answer. */
+	prime(p: string, real: string): void;
+	/** The paths that kind() or realpath() found to be there. */
+	looked(): string[];
+	/** Answers looked up ahead of being asked for, held until forget(): what is there only, so that a file made meanwhile is found. */
+	hint(p: string, kind: "file" | "dir", real: string): void;
+	forget(): void;
 }
 
 const CONDITIONS: Record<Mode, string[]> = {
@@ -47,9 +54,10 @@ const err = (code: string, message: string, extra?: object) => Object.assign(new
 export function createResolver(env: ResolverEnv): Resolver {
 	const path = env.path;
 	const kinds = new Map<string, Kind>();
+	const hints = new Map<string, [kind: "file" | "dir", real: string]>();
 	const kind = (p: string): Kind => {
 		let k = kinds.get(p);
-		if (k === undefined) kinds.set(p, (k = env.stat(p)));
+		if (k === undefined) kinds.set(p, (k = hints.get(p)?.[0] ?? env.stat(p)));
 		return k;
 	};
 	const pkgCache = new Map<string, any>();
@@ -79,6 +87,8 @@ export function createResolver(env: ResolverEnv): Resolver {
 	const realpath = (p: string): string => {
 		let r = realCache.get(p);
 		if (r === undefined) {
+			r = hints.get(p)?.[1];
+			if (r !== undefined) return realCache.set(p, r), r;
 			try {
 				r = env.realpath(p);
 			} catch {
@@ -227,6 +237,13 @@ export function createResolver(env: ResolverEnv): Resolver {
 
 	return {
 		kind, realpath, readPackage, scope, typeOf,
+		prime(p, real) {
+			kinds.set(p, "file");
+			realCache.set(p, real);
+		},
+		looked: () => [...new Set([...[...kinds].filter(([, k]) => k).map(([p]) => p), ...realCache.keys()])],
+		hint: (p, k, real) => void hints.set(p, [k, real]),
+		forget: () => hints.clear(),
 		resolve(request, fromDir, fromFile, mode) {
 			let found: string | undefined;
 			if (request.startsWith("#")) found = resolveImports(request, fromDir, fromFile, mode);

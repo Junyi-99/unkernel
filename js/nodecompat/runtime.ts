@@ -14,6 +14,7 @@ import { createFs, type Answer } from "./guestfs.ts";
 import { createGuestNet, GUEST_MODULES } from "./guestnet.ts";
 import { Args, OP } from "./protocol.ts";
 import { BUILTIN_KEY, CJS_KEY, createEsm, fileUrl, type Hooks } from "./esm.ts";
+import { createModuleFiles, type ModuleFiles } from "./modfiles.ts";
 import { createResolver } from "./resolve.ts";
 import { EV, FSOP } from "./svc.ts";
 import { createWorkerThreads, type WorkerInit } from "./workers.ts";
@@ -55,6 +56,8 @@ export interface Platform {
 	versions: Record<string, string>;
 	/** ES modules (esm.ts): install synchronous resolve/load hooks into the platform's own ESM engine. */
 	registerHooks?: (hooks: Hooks) => void;
+	/** For such an engine: the guest's files in batches, and a place for its cache (modfiles.ts). */
+	useModuleFiles?: (files: ModuleFiles) => void;
 	/** `import(url)` for the main program, and `require(file)` for an ES module (the engine's own require(esm)). */
 	importEsm?: (url: string) => Promise<unknown>;
 	requireEsm?: (file: string) => any;
@@ -102,20 +105,36 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 		if (was !== refs > 0) port.ref(refs > 0);
 	};
 
+	/** Post a request and block until the host answers it. */
+	const blocking = (message: { t: string; id: number }): Answer => {
+		const { id } = message;
+		Atomics.store(ctl, 0, 0);
+		port.post(message);
+		Atomics.wait(ctl, 0, 0);
+		const errno = ctl[1]!, len = ctl[2]!;
+		if (!ctl[3]) return { errno, data: new Uint8Array(init.sab, dataStart, len).slice() };
+		// Bigger than the channel: a buffer of the right size, filled by the host.
+		const big = new SharedArrayBuffer(8 + len);
+		const c2 = new Int32Array(big, 0, 1);
+		port.post({ t: "fetch", id, sab: big });
+		Atomics.wait(c2, 0, 0);
+		return { errno, data: new Uint8Array(big, 8, len).slice() };
+	};
+
 	const bridge = {
-		sync(op: number, args: Uint8Array): Answer {
-			const id = nextId++;
-			Atomics.store(ctl, 0, 0);
-			port.post({ t: "fs", id, op, args, sync: true });
-			Atomics.wait(ctl, 0, 0);
-			const errno = ctl[1]!, len = ctl[2]!;
-			if (!ctl[3]) return { errno, data: new Uint8Array(init.sab, dataStart, len).slice() };
-			// Bigger than the channel: a buffer of the right size, filled by the host.
-			const big = new SharedArrayBuffer(8 + len);
-			const c2 = new Int32Array(big, 0, 1);
-			port.post({ t: "fetch", id, sab: big });
-			Atomics.wait(c2, 0, 0);
-			return { errno, data: new Uint8Array(big, 8, len).slice() };
+		sync: (op: number, args: Uint8Array): Answer => blocking({ t: "fs", id: nextId++, op, args, sync: true } as any),
+		/** Several file system requests with one wait (host.ts, not through a worker thread's workers-host.ts). */
+		many(requests: [number, Uint8Array][]): Answer[] {
+			const { errno, data } = blocking({ t: "fsmany", id: nextId++, requests } as any);
+			if (errno) return requests.map(() => ({ errno, data }));
+			const view = new DataView(data.buffer, data.byteOffset, data.length);
+			let at = 0;
+			return requests.map(() => {
+				const n = view.getUint32(at + 4, true);
+				const a = { errno: view.getUint32(at, true), data: data.subarray(at + 8, at + 8 + n) };
+				at += 8 + n;
+				return a;
+			});
 		},
 		async(op: number, args: Uint8Array): Promise<Answer> {
 			const id = nextId++;
@@ -559,9 +578,21 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 		}
 		let mainModule: Module | undefined;
 		// ES modules: the platform's engine asks esm.ts's hooks, which answer from the guest; wrappers of CommonJS files and of builtins call back into this loader.
+		// A platform with its own ESM engine also looks at files in batches and keeps what it made of them.
+		const files = plat.useModuleFiles && createModuleFiles({
+			path: path.posix, bridge, resolver, fs, env, uid: init.uid,
+			main: () => proc.argv[1],
+			later: (ms, fn) => {
+				const timers = plat.require("timers") as typeof import("node:timers");
+				const timer = timers.setTimeout(fn, ms);
+				timer.unref();
+				return () => timers.clearTimeout(timer);
+			},
+			atExit: (fn) => void proc.on("exit", fn),
+		});
 		const esm = plat.registerHooks ? createEsm({
 			path: path.posix, resolver, cwd: () => cwd,
-			readSource: (f) => fs.readFileSync(f, "utf8") as string,
+			readSource: (f) => files?.take(f) ?? (fs.readFileSync(f, "utf8") as string),
 			isNativeBuiltin: (n) => n !== "console" && PASSTHROUGH.has(n),
 			builtin,
 			checkCjs: (src, f) => void compile(src.startsWith("#!") ? "//" + src : src, f),
@@ -570,6 +601,7 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 			Object.defineProperty(globalThis, CJS_KEY, { value: (f: string) => load(f, null).exports });
 			Object.defineProperty(globalThis, BUILTIN_KEY, { value: (n: string) => builtin(n) });
 			plat.registerHooks!(esm.hooks);
+			if (files) plat.useModuleFiles!(files);
 		}
 		return {
 			builtin,
