@@ -467,7 +467,10 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 		})();
 		const ttyModule = () => ttyCache ??= { ...plat.require("tty"), isatty: (fd: number) => !!([init.isTTY.stdin, init.isTTY.stdout, init.isTTY.stderr] as boolean[])[fd] };
 		const builtinNames = [...PASSTHROUGH, "fs", "fs/promises", "process", "os", "tty", "module", ...GUEST_MODULES, ...REFUSED].filter((n) => !n.startsWith("_"));
-		const ModuleApi: any = Object.assign(function Module() {}, {
+		// What `new Module()` gives, as npm's init does to run a file of questions.
+		const CjsModule = Module;
+		const ModuleApi: any = Object.assign(function Module(id = "", parent: any = null) { return new CjsModule(id, parent); }, {
+			_resolveFilename: (request: string, parent?: { filename: string }) => makeRequire(parent as any ?? new CjsModule(path.posix.join(cwd, "noop.js"), null)).resolve(request),
 			builtinModules: builtinNames,
 			isBuiltin: (n: string) => builtinNames.includes(n.replace(/^node:/, "")),
 			createRequire: (f: string | URL) => {
@@ -476,8 +479,17 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 				return makeRequire(new Module(file, null));
 			},
 			_cache: cache, Module,
+			// The node_modules directories above a directory, nearest first (npm's init asks).
+			_nodeModulePaths: (from: string) => {
+				const dirs: string[] = [];
+				for (let d = path.posix.resolve(cwd, from); ; d = path.posix.dirname(d)) {
+					if (path.posix.basename(d) !== "node_modules") dirs.push(path.posix.join(d, "node_modules"));
+					if (d === "/") return dirs;
+				}
+			},
 		});
 		ModuleApi.Module = ModuleApi;
+		ModuleApi.prototype = CjsModule.prototype;
 		// The rest of node:module, so that a named import of it links (an ES module fails as a whole on a
 		// missing name). The compile cache is only an optimization: off, quietly. Others refuse when called.
 		Object.assign(ModuleApi, { enableCompileCache: () => ({ status: 3 }), getCompileCacheDir: () => undefined, flushCompileCache: () => {}, syncBuiltinESMExports: () => {}, findSourceMap: () => undefined });

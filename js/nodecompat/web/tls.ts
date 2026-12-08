@@ -3,7 +3,7 @@
 // node:tls for a browser's engine: each connection is a kwtls process in the
 // guest (kwtls.zig), which does the TLS and carries the plain bytes on its
 // stdin and stdout. Clients only: no servers, no client certificates, no
-// ALPN, no sessions.
+// ALPN, no sessions. A program's own `ca` is trusted instead of the store.
 
 import { DIGESTS } from "./hash.ts";
 
@@ -41,16 +41,30 @@ export function createGuestTls(d: GuestTlsDeps) {
 		if (path) return path;
 		const bytes = d.helper();
 		if (!bytes) throw err("ERR_UNSUPPORTED_OPERATION", "nodecompat: TLS is not available: the page was built without kwtls");
+		return (path = cached("kwtls", "", bytes, 0o755));
+	}
+	/** A file of these bytes in the user's cache, named by their hash. */
+	function cached(prefix: string, suffix: string, bytes: Uint8Array, mode: number): string {
 		const dir = `${d.env().HOME || "/root"}/.cache/unkernel`;
 		const name = Array.from(DIGESTS.sha256!.run(bytes).subarray(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
-		const file = `${dir}/kwtls-${name}`;
+		const file = `${dir}/${prefix}-${name}${suffix}`;
 		if (!d.fs.existsSync(file)) {
 			d.fs.mkdirSync(dir, { recursive: true });
 			const temp = `${file}.${Math.random().toString(36).slice(2)}`;
-			d.fs.writeFileSync(temp, bytes, { mode: 0o755 });
+			d.fs.writeFileSync(temp, bytes, { mode });
 			d.fs.renameSync(temp, file);
 		}
-		return (path = file);
+		return file;
+	}
+	/** The file of a `ca` option (a PEM, or a list of them), written once for each list. */
+	const caFiles = new WeakMap<object, string>();
+	function caFile(ca: unknown): string {
+		const known = typeof ca === "object" && ca ? caFiles.get(ca) : undefined;
+		if (known) return known;
+		const pem = (Array.isArray(ca) ? ca : [ca]).map((c) => (typeof c === "string" ? c : new TextDecoder().decode(c))).join("\n");
+		const file = cached("ca", ".pem", new TextEncoder().encode(pem + "\n"), 0o644);
+		if (typeof ca === "object" && ca) caFiles.set(ca, file);
+		return file;
 	}
 
 	class TLSSocket extends d.Duplex {
@@ -76,9 +90,9 @@ export function createGuestTls(d: GuestTlsDeps) {
 			this.remotePort = port;
 			const verify = (options.rejectUnauthorized ?? d.env().NODE_TLS_REJECT_UNAUTHORIZED !== "0") !== false;
 			if (options.socket) throw err("ERR_UNSUPPORTED_OPERATION", "nodecompat: TLS over a socket of the program's is not available in the browser");
-			if (options.ca || options.cert || options.key || options.pfx) throw err("ERR_UNSUPPORTED_OPERATION", "nodecompat: own certificates (ca, cert, key, pfx) are not available in the browser");
+			if (options.cert || options.key || options.pfx) throw err("ERR_UNSUPPORTED_OPERATION", "nodecompat: client certificates (cert, key, pfx) are not available in the browser");
 
-			const child = (this.#child = d.spawn(helper(), [host, String(port), this.servername || host, verify ? "verify" : "insecure"], { stdio: ["pipe", "pipe", "pipe"] }));
+			const child = (this.#child = d.spawn(helper(), [host, String(port), this.servername || host, verify ? "verify" : "insecure", ...(verify && options.ca ? [caFile(options.ca)] : [])], { stdio: ["pipe", "pipe", "pipe"] }));
 			let status = "";
 			child.stderr.on("data", (chunk: any) => {
 				status += chunk;
@@ -184,13 +198,27 @@ export function createGuestTls(d: GuestTlsDeps) {
 		return socket;
 	}
 
+	let roots: string[] | undefined;
+	/** The guest's CA store, which is what kwtls verifies against. */
+	const systemRoots = (): string[] => {
+		if (roots) return roots;
+		let text = "";
+		try {
+			text = String(d.fs.readFileSync("/etc/ssl/certs/ca-certificates.crt", "utf8"));
+		} catch { /* a guest without one: no roots */ }
+		return (roots = text.match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g) ?? []);
+	};
+
 	return {
 		connect, TLSSocket,
 		createServer: unsupported("a TLS server"),
 		Server: unsupported("a TLS server"),
 		createSecureContext: unsupported("tls.createSecureContext"),
 		checkServerIdentity: () => undefined,
-		rootCertificates: [] as string[],
+		get rootCertificates(): string[] {
+			return systemRoots();
+		},
+		getCACertificates: (type = "default"): string[] => (type === "extra" ? [] : systemRoots().slice()),
 		DEFAULT_MIN_VERSION: "TLSv1.2", DEFAULT_MAX_VERSION: "TLSv1.3",
 	};
 }
