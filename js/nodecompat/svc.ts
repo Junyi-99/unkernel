@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The process and socket service of the guest's kwcmd (guest/src/kwcmd.c,
-// protocol version 3) as the runtime in the worker uses it: channels (a
+// protocol version 4) as the runtime in the worker uses it: channels (a
 // child process, a connected socket, a listening socket) with their frames,
 // pulled input and acknowledged output, plus the plain request/answer calls
 // (spawnSync, kill, lookup) that ride on the file system service.
@@ -88,6 +88,8 @@ export interface SpawnSpec {
 	gid?: number;
 	/** 0 ignore, 1 pipe, 2 inherit, for fds 0 to 2. */
 	stdio: [number, number, number];
+	/** [to, from]: the child's fd `to` is the guest process's open fd `from`, over `stdio`'s. */
+	fds?: Array<[number, number]>;
 }
 
 function spawnArgs(a: Args, s: SpawnSpec): void {
@@ -96,8 +98,12 @@ function spawnArgs(a: Args, s: SpawnSpec): void {
 	const env = Object.entries(s.env);
 	a.u32(env.length);
 	for (const [k, v] of env) a.str(`${k}=${v}`);
-	a.str(s.cwd ?? "").u8(s.detached ? 1 : 0).u32(s.uid ?? 0xffffffff).u32(s.gid ?? 0xffffffff);
+	a.str(s.cwd ?? "").u8((s.detached ? 1 : 0) | (s.fds?.length ? 2 : 0)).u32(s.uid ?? 0xffffffff).u32(s.gid ?? 0xffffffff);
 	a.bytes(Uint8Array.from(s.stdio));
+	if (s.fds?.length) {
+		a.u32(s.fds.length);
+		for (const [to, from] of s.fds) a.u32(to).u32(from);
+	}
 }
 
 export interface SyncResult {

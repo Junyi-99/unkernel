@@ -40,7 +40,7 @@ import { errorText } from "./output.ts";
 /** The host port kwcmd connects to (guest/src/kwcmd.c KWCMD_PORT). */
 export const CMD_PORT = 1020;
 /** The protocol version this host speaks. */
-export const CMD_VERSION = 3;
+export const CMD_VERSION = 4;
 
 const CMD_START = 1;
 const CMD_DATA = 2;
@@ -109,9 +109,11 @@ export interface HostCommandContext {
 	 * version 3; js/nodecompat/svc.ts): `send` is one SVCREQ frame's
 	 * payload (at most 65535 bytes), `onEvent` gets each SVCEVT frame's
 	 * payload (one listener; set it before sending). Undefined when the
-	 * guest's kwcmd is older than version 3.
+	 * guest's kwcmd is older than version 3. `fds`: its spawn requests can
+	 * name the process's descriptors for the child (version 4).
 	 */
 	readonly svc?: {
+		readonly fds: boolean;
 		send(payload: Uint8Array): Promise<void>;
 		onEvent(cb: (payload: Uint8Array) => void): void;
 	};
@@ -304,6 +306,7 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 		});
 	}) : undefined;
 	const svc = version >= 3 ? {
+		fds: version >= 4,
 		send: (payload: Uint8Array) => {
 			if (gone || closed) return Promise.reject(new Error(`${name}: the guest process is gone`));
 			return send(encodeTtyFrame(CMD_SVCREQ, payload));
