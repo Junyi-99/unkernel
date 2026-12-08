@@ -3,10 +3,10 @@
 // A TLS client for the guest, for node programs on a browser's engine,
 // which has no TLS for a byte stream of its own:
 //
-//   kwtls HOST PORT SERVERNAME verify|insecure
+//   kwtls HOST PORT SERVERNAME verify|insecure [CAFILE]
 //
-// It connects, shakes hands and checks the certificate against the guest's
-// CA store (Zig's std.crypto.tls), then writes "OK\n" on stderr and carries
+// It connects, shakes hands and checks the certificate against CAFILE, else
+// the guest's CA store (Zig's std.crypto.tls), then writes "OK\n" on stderr and carries
 // stdin to the server and the server's data to stdout. End of stdin sends
 // close_notify. A failure is one line "ERR <name>" on stderr, exit 1.
 
@@ -55,7 +55,7 @@ fn run(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 5) return error.Usage;
+    if (args.len != 5 and args.len != 6) return error.Usage;
     const host = args[1];
     const port = try std.fmt.parseInt(u16, args[2], 10);
     const server_name = args[3];
@@ -72,7 +72,9 @@ fn run(init: std.process.Init) !void {
     var bundle: Certificate.Bundle = .empty;
     var lock: Io.RwLock = .init;
     const now = Io.Clock.real.now(io);
-    if (verify) try bundle.rescan(gpa, io, now);
+    if (verify) {
+        if (args.len == 6) try bundle.addCertsFromFilePathAbsolute(gpa, io, now, args[5]) else try bundle.rescan(gpa, io, now);
+    }
 
     var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
     io.random(&entropy);

@@ -2313,3 +2313,20 @@ parts that are easy to get wrong.
   10.0.2.15 is rewritten to the tailnet address). A raw-Ethernet
   relay backend is not useful: v86's relay gave DHCP but no upstream DNS
   or TCP.
+
+## nodecompat's module engine in browsers (`js/nodecompat/web/esm.ts`)
+
+acorn keeps each scope's declared names in Sets (`createParse`,
+`web/platform.ts`).
+
+- **Why:** its own lists are arrays, searched with `indexOf` at each
+  declaration and export, so a scope costs the square of its names. A bundled
+  program has thousands at its top level: Claude Code 2.1.332 took 9.2 s to
+  its first screen with the arrays (headless Chrome, 2026-12-07).
+- **Why not skip the checks:** that is as fast, but V8, which sees a module's
+  body as a function's body without its imports and exports, does not make up
+  for them: repeated functions, a local against an imported name and an export
+  of an undeclared name would load where Node refuses them.
+- **Cost:** it relies on acorn's internals (`enterScope`, and the `var`,
+  `lexical` and `functions` lists, used with `push`, `indexOf` as a test and
+  `[0]`). Check them when the bundled Node, and so its acorn, changes.

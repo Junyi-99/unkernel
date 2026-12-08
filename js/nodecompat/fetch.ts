@@ -33,7 +33,7 @@ export function createFetch(d: FetchDeps): typeof fetch {
 		if (!headers.has("accept-language")) headers.set("accept-language", "*");
 		if (!headers.has("sec-fetch-mode")) headers.set("sec-fetch-mode", "cors");
 		if (!headers.has("user-agent")) headers.set("user-agent", "node");
-		if (!headers.has("accept-encoding")) headers.set("accept-encoding", "gzip, deflate, br");
+		if (!headers.has("accept-encoding")) headers.set("accept-encoding", typeof d.zlib.createBrotliDecompress === "function" ? "gzip, deflate, br" : "gzip, deflate");
 		let redirected = false;
 		for (let hops = 0; ; hops++) {
 			const mod = url.protocol === "https:" ? d.https() : d.http;

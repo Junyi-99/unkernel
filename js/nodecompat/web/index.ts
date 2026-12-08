@@ -7,6 +7,8 @@
 import { createNodeCommand, type WorkerHandle } from "../host.ts";
 import type { HostCommand } from "../../core/commands.ts";
 
+export { NPM_SETUP } from "../npm.ts";
+
 export interface WebNodeOptions {
 	/** Node's lib/ sources, as bundle-lib.ts writes them. */
 	libUrl: string | URL;

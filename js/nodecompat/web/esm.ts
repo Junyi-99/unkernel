@@ -40,6 +40,8 @@ interface Record_ {
 	json?: boolean;
 	step?: Generator | AsyncGenerator;
 	done?: boolean;
+	/** Its body is on the stack. */
+	evaluating?: boolean;
 	running?: Promise<unknown>;
 	failed?: { error: unknown };
 }
@@ -307,15 +309,20 @@ export function createEsmEngine(deps: EsmDeps) {
 		if (r.failed) throw r.failed.error;
 		if (r.done) return undefined;
 		if (r.running) return r.running;
+		// Met again inside its own evaluation: an import cycle goes on without it.
+		if (r.evaluating) return undefined;
 		const fail = (error: unknown): never => {
 			r.failed = { error };
 			throw error;
 		};
 		let result: any;
+		r.evaluating = true;
 		try {
 			result = r.step!.next();
 		} catch (e) {
 			fail(e);
+		} finally {
+			r.evaluating = false;
 		}
 		if (!r.async) {
 			r.done = true;
@@ -366,6 +373,7 @@ export function createEsmEngine(deps: EsmDeps) {
 		/** require() of an ES module: only a graph that does not await. */
 		requireEsm(url: string): any {
 			const { record, list } = load(url);
+			if (list.some((m) => m.evaluating)) throw err("ERR_REQUIRE_CYCLE_MODULE", `Cannot require() ES Module ${url} in a cycle`);
 			if (awaits(record)) throw err("ERR_REQUIRE_ASYNC_MODULE", `require() cannot be used on an ESM graph with top-level await. Use import() instead: ${url}`);
 			evaluate(list);
 			const ns = namespace(record) as any;

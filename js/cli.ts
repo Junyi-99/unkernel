@@ -24,6 +24,7 @@ import type { ProfileOptions } from "./core/profile.ts";
 import type { JitStats, KwemuStats } from "./core/jit.ts";
 import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 import { nodeCommand } from "./nodecompat/node.ts";
+import { NPM_SETUP } from "./nodecompat/npm.ts";
 
 // Node's compile cache (V8's code cache and, from a checkout, the sources
 // with their types stripped), on before the SDK's modules load: they come in
@@ -721,9 +722,10 @@ try {
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
-	if (nodeCompatDir) {
-		const r = await vm.exec("sudo", ["ln", "-sf", "/opt/kwnode/node", "/run/kw/bin/node"]);
-		if (r.exitCode) log(`[host] --node-compat: could not link the guest's node (exit ${r.exitCode})`);
+	if (nodeCompatArg) {
+		const link = nodeCompatDir ? "ln -sf /opt/kwnode/node /run/kw/bin/node && " : "";
+		const r = await vm.exec("sudo", ["sh", "-c", link + NPM_SETUP]);
+		if (r.exitCode) log(`[host] --node-compat: could not set up the guest's node and npm (exit ${r.exitCode})`);
 	}
 	vmReady(vm);
 } catch (e) {

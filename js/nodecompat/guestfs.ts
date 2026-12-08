@@ -487,9 +487,15 @@ export function createFs(deps: FsDeps) {
 	// -- promises: FileHandle ---------------------------------------------
 	class FileHandle {
 		fd: number;
-		constructor(fd: number) {
+		/** As opened: what changes a file's attributes here goes by its path, so not after a rename. */
+		path: unknown;
+		constructor(fd: number, path?: unknown) {
 			this.fd = fd;
+			this.path = path;
 		}
+		chmod(mode: unknown) { return runAsync(G.chmod!(this.path, mode)); }
+		chown(uid: unknown, gid: unknown) { return runAsync(G.chown!(this.path, uid, gid)); }
+		utimes(atime: unknown, mtime: unknown) { return runAsync(G.utimes!(this.path, atime, mtime)); }
 		read(buf: any, a?: any, b?: any, c?: any) {
 			if (buf === undefined) buf = Buffer.alloc(16384);
 			const [fd, bb, off, len, pos] = rd(this.fd, buf, a, b, c);
@@ -509,7 +515,7 @@ export function createFs(deps: FsDeps) {
 		close() { return runAsync(closeG(this.fd)); }
 		[Symbol.asyncDispose]() { return this.close(); }
 	}
-	promises.open = (p: unknown, f?: unknown, m?: unknown) => runAsync(openG(p, f, m)).then((fd) => new FileHandle(fd));
+	promises.open = (p: unknown, f?: unknown, m?: unknown) => runAsync(openG(p, f, m)).then((fd) => new FileHandle(fd, p));
 	promises.readFile = (p: unknown, o?: unknown) => (p instanceof FileHandle ? p.readFile(o) : runAsync(readFileG(p, o)));
 	promises.writeFile = (p: unknown, d: unknown, o?: unknown) => (p instanceof FileHandle ? p.writeFile(d, o) : runAsync(writeFileG(p, d, o, "w")));
 	promises.access = (p: unknown, m?: unknown) => runAsync(accessG(p, m));
@@ -703,11 +709,54 @@ export function createFs(deps: FsDeps) {
 	promises.cp = (a: unknown, b: unknown, o?: unknown) => runAsync(cpG(a, b, o));
 	fs.openAsBlob = async (p: unknown, o?: { type?: string }) => new Blob([await runAsync(readFileG(p, undefined)) as Uint8Array<ArrayBuffer>], { type: o?.type ?? "" });
 
+	// -- watchFile: by looking, as libuv's does -------------------------------
+	const watched = new Map<string, { listeners: Set<Function>; timer: any; watcher: any }>();
+	const gone = () => ({ dev: 0, ino: 0, mode: 0, nlink: 0, uid: 0, gid: 0, rdev: 0, size: 0, blksize: 0, blocks: 0, atimeMs: 0, mtimeMs: 0, ctimeMs: 0, birthtimeMs: 0, atime: new Date(0), mtime: new Date(0), ctime: new Date(0), birthtime: new Date(0), isFile: () => false, isDirectory: () => false, isSymbolicLink: () => false });
+	fs.watchFile = (p: unknown, o: any, listener?: any) => {
+		if (typeof o === "function") [listener, o] = [o, undefined];
+		const key = String(p);
+		let entry = watched.get(key);
+		if (!entry) {
+			let previous: any, busy = false;
+			const listeners = new Set<Function>();
+			const look = () => {
+				if (busy) return;
+				busy = true;
+				runAsync(G.stat!(p)).catch(gone).then((now: any) => {
+					busy = false;
+					const first = previous === undefined;
+					const changed = !first && (now.mtimeMs !== previous.mtimeMs || now.size !== previous.size || now.ino !== previous.ino || now.mode !== previous.mode);
+					// A file that is not there is told once at the start, as Node does.
+					if (changed || (first && now.mtimeMs === 0)) for (const l of listeners) l(now, previous ?? now);
+					previous = now;
+				});
+			};
+			const timer: any = setInterval(look, o?.interval ?? 5007);
+			if (o?.persistent === false) timer.unref?.();
+			const watcher = { ref: () => (timer.ref?.(), watcher), unref: () => (timer.unref?.(), watcher) };
+			watched.set(key, (entry = { listeners, timer, watcher }));
+			look();
+		}
+		entry.listeners.add(listener);
+		return entry.watcher;
+	};
+	fs.unwatchFile = (p: unknown, listener?: Function) => {
+		const entry = watched.get(String(p));
+		if (!entry) return;
+		if (listener) entry.listeners.delete(listener);
+		else entry.listeners.clear();
+		if (entry.listeners.size) return;
+		clearInterval(entry.timer);
+		watched.delete(String(p));
+	};
+
 	// -- the rest ---------------------------------------------------------
 	const unsupported = (name: string) => () => {
 		throw Object.assign(new Error(`ENOSYS: function not implemented, ${name} (fs.${name} is not supported by nodecompat yet)`), { code: "ENOSYS", errno: -38, syscall: name });
 	};
-	for (const n of ["watch", "watchFile", "unwatchFile", "opendir", "opendirSync", "statfs", "statfsSync", "readv", "readvSync", "writev", "writevSync", "lchown", "lchownSync", "lutimes", "lutimesSync", "fchmod", "fchmodSync", "fchown", "fchownSync", "futimes", "futimesSync"]) fs[n] ??= unsupported(n);
+	for (const n of ["watch", "opendir", "opendirSync", "statfs", "statfsSync", "readv", "readvSync", "writev", "writevSync", "lchown", "lchownSync", "lutimes", "lutimesSync", "fchmod", "fchmodSync", "fchown", "fchownSync", "futimes", "futimesSync"]) fs[n] ??= unsupported(n);
+	// Named in fs/promises too, for the ES modules that import them where there is no host module to take names from.
+	for (const n of ["lutimes", "statfs", "opendir"]) promises[n] ??= async () => unsupported(n)();
 
 	fs.constants = {
 		UV_FS_SYMLINK_DIR: 1, UV_FS_SYMLINK_JUNCTION: 2,

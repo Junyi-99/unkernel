@@ -159,7 +159,11 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 	const own: Record<string, () => unknown> = {
 		timers: () => ({ ...timers, promises: timersPromises }),
 		"timers/promises": () => timersPromises,
-		perf_hooks: () => ({ performance: globalThis.performance, PerformanceObserver: (globalThis as any).PerformanceObserver }),
+		perf_hooks: () => ({
+			performance: globalThis.performance, PerformanceObserver: (globalThis as any).PerformanceObserver,
+			// Nothing here can measure the delay: a histogram that stays empty.
+			monitorEventLoopDelay: () => ({ enable: () => true, disable: () => true, reset: () => {}, min: 0, max: 0, mean: 0, stddev: 0, percentile: () => 0 }),
+		}),
 		os: () => ({
 			constants: lib.internalBinding("constants").os,
 			cpus: () => Array.from({ length: g.navigator?.hardwareConcurrency ?? 1 }, () => ({ model: "unkernel", speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } })),
@@ -170,6 +174,7 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 		tty: () => ({ ReadStream: class ReadStream {}, WriteStream: class WriteStream {} }),
 		vm: () => ({
 			runInThisContext: (code: string) => (0, eval)(code),
+			isContext: () => false,
 			compileFunction: (code: string, params: string[] = []) => new Function(...params, code),
 			Script: class {
 				code: string;
@@ -202,13 +207,22 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 				for (let i = 0; i < bytes.length; i += 65536) crypto.getRandomValues(bytes.subarray(i, i + 65536));
 				return view;
 			};
+			// The rest of node:crypto: named, so that an ES module importing one links, and refusing when called.
+			const refused = Object.fromEntries("argon2 argon2Sync checkPrime checkPrimeSync createCipheriv createDecipheriv createDiffieHellman createDiffieHellmanGroup createECDH createMac createPrivateKey createPublicKey createSecretKey createSign createVerify diffieHellman generatePrime generatePrimeSync getCipherInfo getDiffieHellman hkdf hkdfSync parsePKCS12 pbkdf2 pbkdf2Sync generateKeyPair generateKeyPairSync generateKey generateKeySync privateDecrypt privateEncrypt publicDecrypt publicEncrypt scrypt scryptSync sign setEngine setFips verify encapsulate decapsulate Certificate Cipheriv Decipheriv DiffieHellman DiffieHellmanGroup ECDH KeyObject Sign Verify X509Certificate".split(" ").map((name) => [name, function () {
+				throw Object.assign(new Error(`nodecompat: crypto.${name} is not available in the browser`), { code: "ERR_UNSUPPORTED_OPERATION" });
+			}]));
 			return {
+				...refused,
 				...createHashes(Buffer, lib.require("stream").Transform, loop.nextTick),
-				webcrypto: g.crypto, subtle: g.crypto?.subtle, getRandomValues: (v: Uint8Array) => fill(v),
-				// No keys: importable, for the programs that only name it.
-				createPrivateKey: () => {
-					throw Object.assign(new Error("nodecompat: crypto.createPrivateKey is not available in the browser"), { code: "ERR_UNSUPPORTED_OPERATION" });
+				getHashes: () => ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"], getCiphers: () => [], getCurves: () => [], getMacs: () => [], getFips: () => 0, constants: {},
+				timingSafeEqual: (a: ArrayBufferView, b: ArrayBufferView) => {
+					if (a.byteLength !== b.byteLength) throw Object.assign(new RangeError("Input buffers must have the same byte length"), { code: "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH" });
+					const x = new Uint8Array(a.buffer as ArrayBuffer, a.byteOffset, a.byteLength), y = new Uint8Array(b.buffer as ArrayBuffer, b.byteOffset, b.byteLength);
+					let different = 0;
+					for (let i = 0; i < x.length; i++) different |= x[i]! ^ y[i]!;
+					return different === 0;
 				},
+				webcrypto: g.crypto, subtle: g.crypto?.subtle, getRandomValues: (v: Uint8Array) => fill(v),
 				randomUUID: () => g.crypto.randomUUID(),
 				randomFillSync: (v: any, offset = 0, size = v.length - offset) => (fill(v.subarray(offset, offset + size)), v),
 				randomBytes: (n: number, cb?: Function) => {
@@ -288,9 +302,36 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 	};
 
 	// ES modules (esm.ts here), and import() in the CommonJS and eval sources.
-	let parse: Function | undefined;
+	let parse: ((source: string, options: object) => unknown) | undefined;
+	// acorn with a scope's declared names in Sets: its own lists are arrays,
+	// searched at each declaration and export, which is quadratic in the size of
+	// a scope, seconds at the start of a bundled program (.agents/js.md).
+	const createParse = (acorn: any) => {
+		// What acorn does with such a list: push, indexOf as "is it there", and [0].
+		class Names {
+			all = new Set<string>();
+			declare 0?: string;
+			push(name: string) {
+				if (!this.all.size) this[0] = name;
+				this.all.add(name);
+			}
+			indexOf(name: string) {
+				return this.all.has(name) ? 0 : -1;
+			}
+		}
+		const Parser = acorn.Parser.extend((Base: any) => class extends Base {
+			enterScope(flags: number) {
+				super.enterScope(flags);
+				const scope = this.currentScope();
+				scope.var = new Names();
+				scope.lexical = new Names();
+				scope.functions = new Names();
+			}
+		});
+		return (source: string, options: object) => Parser.parse(source, options);
+	};
 	const esm = createEsmEngine({
-		parse: (source, options) => (parse ??= lib.require("internal/deps/acorn/acorn/dist/acorn").parse)!(source, options),
+		parse: (source, options) => (parse ??= createParse(lib.require("internal/deps/acorn/acorn/dist/acorn")))(source, options),
 		platformBuiltin: require,
 	});
 	const importFrom = (file: string) => (specifier: unknown, options?: unknown) => esm.dynamicImport(specifier, `file://${encodeURI(file)}`, options);
