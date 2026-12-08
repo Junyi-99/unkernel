@@ -10,6 +10,8 @@ import { errnoError, i32, Pipe, Pump, signalName, signalNumber, SIGNALS, u32, EV
 
 export interface ProcDeps {
 	svc: Svc;
+	/** The guest can give a child the descriptors the program holds (svc.ts SpawnSpec.fds). */
+	spawnFds: boolean;
 	hold(d: number): void;
 	Buffer: typeof Buffer;
 	EventEmitter: typeof import("node:events").EventEmitter;
@@ -33,7 +35,7 @@ export function createChildProcess(d: ProcDeps) {
 
 	type StdioKind = "pipe" | "ignore" | "inherit";
 
-	function normStdio(stdio: unknown, dflt: StdioKind[] = ["pipe", "pipe", "pipe"]): { kinds: [number, number, number]; ipc: boolean; names: StdioKind[] } {
+	function normStdio(stdio: unknown, dflt: StdioKind[] = ["pipe", "pipe", "pipe"]): { kinds: [number, number, number]; fds: Array<[number, number]>; ipc: boolean; names: StdioKind[] } {
 		let arr: unknown[];
 		if (stdio === undefined || stdio === null) arr = dflt;
 		else if (typeof stdio === "string") arr = [stdio, stdio, stdio];
@@ -41,10 +43,12 @@ export function createChildProcess(d: ProcDeps) {
 		else throw argErr("ERR_INVALID_ARG_VALUE", `The argument 'stdio' is invalid. Received ${String(stdio)}`);
 		const kinds: number[] = [];
 		const names: StdioKind[] = [];
+		// Open files of the program for the child: its fds are the guest process's own.
+		const fds: Array<[number, number]> = [];
 		let ipc = false;
 		for (let i = 0; i < Math.max(3, arr.length); i++) {
 			let s = arr[i] as any;
-			if (s === undefined || s === null) s = dflt[i] ?? "pipe";
+			if (s === undefined || s === null) s = i < 3 ? dflt[i] : "ignore";
 			let k: StdioKind;
 			if (s === "pipe" || s === "overlapped") k = "pipe";
 			else if (s === "ignore") k = "ignore";
@@ -52,22 +56,26 @@ export function createChildProcess(d: ProcDeps) {
 			else if (s === "ipc") {
 				ipc = true;
 				continue;
-			} else if (typeof s === "number") {
-				if (s !== i && !(s >= 0 && s <= 2)) throw argErr("ERR_NOT_SUPPORTED", "child_process: only the file descriptors 0 to 2 can be given as stdio");
-				k = s === i ? "inherit" : "inherit";
-				if (s !== i) throw argErr("ERR_NOT_SUPPORTED", "child_process: stdio can only inherit the same file descriptor");
-			} else if (s && typeof s === "object" && typeof s.fd === "number") {
-				if (s.fd !== i) throw argErr("ERR_NOT_SUPPORTED", "child_process: stdio can only inherit the same file descriptor");
+			} else {
+				// A number, or what holds one: a FileHandle, an open fs stream, process.stdout.
+				const fd = typeof s === "number" ? s : typeof s?.fd === "number" ? s.fd : undefined;
+				if (fd === undefined || !Number.isInteger(fd) || fd < 0) throw argErr("ERR_INVALID_ARG_VALUE", `The argument 'stdio' is invalid. Received ${d.util.inspect(s)}`);
 				k = "inherit";
-			} else throw argErr("ERR_INVALID_ARG_VALUE", `The argument 'stdio' is invalid. Received ${String(s)}`);
+				// The guest process's own 0 to 2 at their places need no word about it.
+				if (fd !== i || i > 2) {
+					if (!d.spawnFds) throw argErr("ERR_NOT_SUPPORTED", "child_process: giving a child a file descriptor needs a newer guest (kwcmd protocol version 4): update the base image and reboot");
+					fds.push([i, fd]);
+				}
+			}
 			if (i >= 3) {
-				if (k !== "ignore") throw argErr("ERR_NOT_SUPPORTED", "child_process: stdio beyond 0 to 2 is not supported");
+				if (k === "pipe") throw argErr("ERR_NOT_SUPPORTED", "child_process: pipes beyond stdio 0 to 2 are not supported");
+				if (k === "inherit" && !fds.some(([to]) => to === i)) throw argErr("ERR_NOT_SUPPORTED", "child_process: stdio beyond 0 to 2 takes a file descriptor or 'ignore'");
 				continue;
 			}
 			names.push(k);
 			kinds.push(k === "pipe" ? 1 : k === "ignore" ? 0 : 2);
 		}
-		return { kinds: kinds as [number, number, number], ipc, names };
+		return { kinds: kinds as [number, number, number], fds, ipc, names };
 	}
 
 	function normEnv(env: unknown): Record<string, string> {
@@ -159,6 +167,8 @@ export function createChildProcess(d: ProcDeps) {
 				this.exitCode = -r.errno;
 				this.#release();
 				svc.forget(this.#id);
+				// Node throws for a bad descriptor.
+				if (r.errno === 9) throw errnoError(r.errno, "spawn");
 				// Node: error first, then close with the negative errno.
 				process.nextTick(() => {
 					this.stdin?.destroy();
@@ -293,14 +303,14 @@ export function createChildProcess(d: ProcDeps) {
 		const n = normOptions(file, args, options);
 		const o = n.opts;
 		if (o.timeout !== undefined && (typeof o.timeout !== "number" || o.timeout < 0)) throw argErr("ERR_OUT_OF_RANGE", `The value of "timeout" is out of range. It must be an unsigned integer. Received ${o.timeout}`, RangeError);
-		const { kinds, names, ipc } = normStdio(o.stdio);
+		const { kinds, fds, names, ipc } = normStdio(o.stdio);
 		void ipc;
 		const child = new ChildProcess();
 		const env = normEnv(o.env);
 		if (o.__ipcPath) env.NODE_UNKERNEL_IPC = o.__ipcPath;
 		const spec: SpawnSpec = {
 			file: n.file, args: n.args, env, cwd: o.cwd ? String(o.cwd instanceof URL ? o.cwd.pathname : o.cwd) : d.cwd(),
-			detached: !!o.detached, uid: o.uid, gid: o.gid, stdio: kinds,
+			detached: !!o.detached, uid: o.uid, gid: o.gid, stdio: kinds, fds,
 		};
 		if (!spec.cwd!.startsWith("/")) spec.cwd = d.cwd() + "/" + spec.cwd;
 		child.spawn(spec, names, n.file, n.spawnargs);
@@ -313,7 +323,7 @@ export function createChildProcess(d: ProcDeps) {
 	function spawnSync(file: string, args?: unknown, options?: unknown): any {
 		const n = normOptions(file, args, options);
 		const o = n.opts;
-		const { kinds } = normStdio(o.stdio);
+		const { kinds, fds } = normStdio(o.stdio);
 		const input = o.input === undefined || o.input === null ? undefined : typeof o.input === "string" ? Buf.from(o.input, o.encoding && o.encoding !== "buffer" ? o.encoding : "utf8") : Buf.from(o.input.buffer ? new Uint8Array(o.input.buffer, o.input.byteOffset, o.input.byteLength) : o.input);
 		if (input && kinds[0] === 1 && !input.length) { /* still a pipe: closed at once */ }
 		const env = normEnv(o.env);
@@ -326,7 +336,7 @@ export function createChildProcess(d: ProcDeps) {
 		let r: ReturnType<typeof svc.spawnSync>;
 		try {
 			r = svc.spawnSync(
-				{ file: n.file, args: n.args, env, cwd: o.cwd ? String(o.cwd) : d.cwd(), detached: !!o.detached, uid: o.uid, gid: o.gid, stdio: kinds },
+				{ file: n.file, args: n.args, env, cwd: o.cwd ? String(o.cwd) : d.cwd(), detached: !!o.detached, uid: o.uid, gid: o.gid, stdio: kinds, fds },
 				{ timeout: o.timeout > 0 ? o.timeout : 0, killSignal: signalNumber(o.killSignal, 15), maxBuffer: o.maxBuffer === Infinity ? 0 : o.maxBuffer ?? 1024 * 1024, input: inputFile ? undefined : input, inputFile },
 			);
 		} finally {

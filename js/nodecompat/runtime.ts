@@ -32,6 +32,8 @@ export interface InitMessage {
 	sab: SharedArrayBuffer;
 	/** The guest's kwcmd has the process and socket service (svc.ts). */
 	svc?: boolean;
+	/** Its spawn requests can give a child the process's descriptors (kwcmd version 4). */
+	spawnFds?: boolean;
 	/** Set for a worker the program started with worker_threads (workers.ts). */
 	worker?: WorkerInit;
 }
@@ -372,7 +374,7 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 
 	// -- processes and the network (guestnet.ts) -----------------------------------
 	const guest = createGuestNet({
-		port, bridge, available: !!init.svc, hold, plat, process: proc, cwd: () => cwd, fs,
+		port, bridge, available: !!init.svc, spawnFds: !!init.spawnFds, hold, plat, process: proc, cwd: () => cwd, fs,
 		readFile: (f) => { try { return fs.readFileSync(f, "utf8") as string; } catch { return undefined; } },
 		unlink: (f) => { try { fs.unlinkSync(f); } catch { /* gone already */ } },
 		writeFile: (f, data) => { fs.writeFileSync(f, data); },

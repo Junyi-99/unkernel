@@ -103,6 +103,7 @@
  * channel, local, remote; 12 STREAMERR u8 stream, i32 errno (then the
  * stream is over). An address is u8 family (4, 6, 0 UNIX), u32 port, str.
  * Signals' numbers are Linux's. Hosts with version 2 never get these.
+ * Version 4 adds the descriptors of SPAWN and SPAWNSYNC (flags bit 1).
  *
  * Exit: the host's status; 127 with a message when the host does not
  * provide the command (no vsock device, nothing listening, ERROR); 126 when
@@ -142,7 +143,7 @@
 
 /* The host's port; js/core/commands.ts has it as CMD_PORT. */
 #define KWCMD_PORT	1020
-#define KWCMD_VERSION	3
+#define KWCMD_VERSION	4
 #define KWCMD_PATH	"/usr/bin/kwbox"	/* the links' target: kwbox.c */
 #define KWCMD_DIR	"/run/kw/bin"
 #define NAME_MAX_LEN	64
@@ -610,6 +611,9 @@ static char *rdstr_a(struct rd *r)
 	return d;
 }
 
+#define SPAWN_MAPS	32
+#define SPAWN_TO_MAX	1024
+
 struct spawnreq {
 	char *file, *cwd;
 	char **argv, **envp;
@@ -617,6 +621,9 @@ struct spawnreq {
 	unsigned int flags, uid, gid;
 	unsigned char stdio[3];
 	int stdin_fd;	/* with stdio[0] 1: this file is the child's stdin, not a pipe (-1: a pipe) */
+	/* The child's descriptor `to` is this process's `from` (the program's open files). */
+	struct { uint32_t to, from; } map[SPAWN_MAPS];
+	uint32_t maps;
 };
 
 static void spawn_free(struct spawnreq *q)
@@ -667,6 +674,17 @@ static int spawn_parse(struct rd *r, struct spawnreq *q)
 	memcpy(q->stdio, r->p, 3);
 	r->p += 3;
 	r->left -= 3;
+	if (q->flags & 2) {
+		q->maps = rd32(r);
+		if (r->bad || q->maps > SPAWN_MAPS)
+			goto bad;
+		for (uint32_t i = 0; i < q->maps; i++) {
+			q->map[i].to = rd32(r);
+			q->map[i].from = rd32(r);
+			if (r->bad || q->map[i].to >= SPAWN_TO_MAX)
+				goto bad;
+		}
+	}
 	if (!q->file)
 		goto bad;
 	return 0;
@@ -688,12 +706,21 @@ bad:
  */
 static pid_t do_spawn(const struct spawnreq *q, int par[3])
 {
-	int chd[3] = { -1, -1, -1 }, ep[2], i, err = 0;
+	int chd[3] = { -1, -1, -1 }, ep[2], i, err = 0, above = 3;
 	sigset_t all;
 	pid_t pid;
 
 	for (i = 0; i < 3; i++)
 		par[i] = -1;
+	/* Only what is open, and not this process's own connection. */
+	for (uint32_t m = 0; m < q->maps; m++) {
+		int from = q->map[m].from;
+
+		if (from < 0 || from == s || from == sigfd || fcntl(from, F_GETFD) < 0)
+			return -EBADF;
+		if ((int)q->map[m].to >= above)
+			above = q->map[m].to + 1;
+	}
 	for (i = 0; i < 3 && !err; i++) {
 		if (q->stdio[i] == 1 && i == 0 && q->stdin_fd >= 0) {
 			chd[0] = q->stdin_fd;
@@ -722,7 +749,7 @@ static pid_t do_spawn(const struct spawnreq *q, int par[3])
 	sigprocmask(SIG_SETMASK, &all, NULL);
 	pid = fork();
 	if (!pid) {
-		int fd;
+		int from[SPAWN_MAPS];
 
 		for (int sig = 1; sig < 32; sig++)
 			if (sig != SIGKILL && sig != SIGSTOP)
@@ -730,10 +757,16 @@ static pid_t do_spawn(const struct spawnreq *q, int par[3])
 		sigprocmask(SIG_SETMASK, &base_mask, NULL);
 		if (q->flags & 1)
 			setsid();
-		/* Out of the way of 0-2 first, so no dup2() overwrites a source. */
+		/* Out of the way of every target first, so no dup2() overwrites a source. */
+		ep[1] = fcntl(ep[1], F_DUPFD_CLOEXEC, above);
+		for (uint32_t m = 0; m < q->maps; m++) {
+			from[m] = fcntl(q->map[m].from, F_DUPFD_CLOEXEC, above);
+			if (from[m] < 0)
+				goto child_fail;
+		}
 		for (i = 0; i < 3; i++) {
-			if (chd[i] != i && chd[i] < 3)
-				chd[i] = fcntl(chd[i], F_DUPFD_CLOEXEC, 3);
+			if (chd[i] != i && chd[i] < above)
+				chd[i] = fcntl(chd[i], F_DUPFD_CLOEXEC, above);
 		}
 		for (i = 0; i < 3; i++) {
 			if (chd[i] == i)
@@ -741,14 +774,15 @@ static pid_t do_spawn(const struct spawnreq *q, int par[3])
 			else if (dup2(chd[i], i) < 0)
 				goto child_fail;
 		}
+		for (uint32_t m = 0; m < q->maps; m++)
+			if (dup2(from[m], q->map[m].to) < 0)
+				goto child_fail;
 		if (q->cwd && q->cwd[0] && chdir(q->cwd))
 			goto child_fail;
 		if (q->gid != 0xffffffffu && setgid(q->gid))
 			goto child_fail;
 		if (q->uid != 0xffffffffu && setuid(q->uid))
 			goto child_fail;
-		fd = 0;
-		(void)fd;
 		environ = q->envp;
 		execvp(q->file, q->argv);
 child_fail:
@@ -812,8 +846,10 @@ static int fd_nonblock(int fd)
 /*
  * SPAWNSYNC (FSREQ op 27): the SPAWN arguments (file, u32 argc, argc str,
  * u32 envc, envc str, cwd (str, empty: the guest process's), u8 flags (bit 0
- * detached), u32 uid, gid (0xffffffff: unchanged), u8 stdio[3] (0 ignore, 1
- * pipe, 2 inherit this process's own fd); file is searched in the new PATH), u32 timeout ms (0: none),
+ * detached, bit 1 descriptors follow), u32 uid, gid (0xffffffff: unchanged),
+ * u8 stdio[3] (0 ignore, 1 pipe, 2 inherit this process's own fd), with bit 1
+ * u32 n and n times u32 to, u32 from (the child's fd `to` is this process's
+ * fd `from`, over stdio's); file is searched in the new PATH, u32 timeout ms (0: none),
  * u32 kill signal, u32 maxBuffer (0: none), str input file (a file of the
  * guest to be the child's stdin, "": none), then the input bytes. Runs the
  * process to its end here (this process serves nothing else meanwhile, as

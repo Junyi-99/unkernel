@@ -19,6 +19,7 @@ export interface GuestNetDeps {
 	bridge: Bridge;
 	/** The guest has the process and socket service (protocol version 3). */
 	available: boolean;
+	spawnFds: boolean;
 	hold(d: number): void;
 	plat: { require(name: string): any; nodeLib?: NodeLib; tls?: (deps: { fs: any; spawn(file: string, args: string[], options: object): any; env(): Record<string, string | undefined> }) => any };
 	process: any;
@@ -58,6 +59,7 @@ export function createGuestNet(d: GuestNetDeps) {
 	}));
 	const dns = () => lazy("dns", () => createDns({ svc: need(), hold: d.hold, host: plat.require("net"), readFile: d.readFile }));
 	const cp = () => lazy("child_process", () => createChildProcess({
+		spawnFds: d.spawnFds,
 		svc: need(), hold: d.hold, Buffer: plat.require("buffer").Buffer, EventEmitter: plat.require("events").EventEmitter,
 		Readable: plat.require("stream").Readable, Writable: plat.require("stream").Writable, process: d.process, cwd: d.cwd,
 		util: plat.require("util"), net, unlink: d.unlink, writeFile: d.writeFile,

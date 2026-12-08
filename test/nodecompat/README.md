@@ -75,6 +75,8 @@ them). An older guest (version 2) has the other modules but `child_process`,
   `process.kill`, `fork` with an IPC channel (`cp-child.js`), `unref`.
   `cp-stream.js`: 8 MB through `cat` with backpressure, pipe chains,
   inherit, EPIPE, 50 children, maxBuffer, big sync input and output.
+  `cp-fd.js`: the program's open files as a child's stdio (and beyond 2),
+  needs a guest of version 4.
   `cp-lat.js`: spawn latency (prints times, not diffed).
 - `net-basic.js`: echo server and client, `localhost`, ECONNREFUSED,
   ENOTFOUND, EADDRINUSE, 5 MB both ways, UNIX sockets, half-open,

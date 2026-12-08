@@ -150,7 +150,7 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 		ctx.svc?.onEvent((data) => w.post({ t: "svcev", data }));
 		const init: InitMessage = {
 			t: "init", argv: [...ctx.args], env: { ...ctx.env }, cwd: ctx.cwd, pid: ctx.pid, uid: ctx.uid, gid: ctx.gid,
-			isTTY: { ...ctx.isTTY }, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc,
+			isTTY: { ...ctx.isTTY }, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, spawnFds: !!ctx.svc?.fds,
 		};
 		w.post(init);
 	});
