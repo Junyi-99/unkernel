@@ -97,13 +97,14 @@ Differences from Node that the diffs show or hide:
 
 - A server that listens without a host gets `0.0.0.0` (`family: "IPv4"`),
   because the guest kernel has no IPv6; Node gives `::`.
-- `child_process`: stdio is pipe, ignore, inherit or an open file (beyond 2
-  only a file or ignore), plus the IPC slot of `fork`; handle passing and
-  `serialization: "advanced"` are not supported. IPC is JSON lines over a UNIX socket in the guest
+- `child_process` is Node's own lib (`nodechild.ts`; `NODECOMPAT_CP=own`
+  selects the hand-written one): stdio is pipe, ignore, inherit, an open
+  file (beyond 2 only a file or ignore) or another child's pipe, plus the IPC
+  slot of `fork`; handle passing and `serialization: "advanced"` are not
+  supported. IPC is JSON lines over a UNIX socket in the guest
   (`/tmp/.unkernel-ipc-*`). A request (arguments and environment of a
   spawn) must fit 64 KiB. `uid`/`gid` work for a guest process that may.
-  `process.execPath` is `/usr/local/bin/node`, which `spawn` maps to the
-  guest's `node` found on PATH.
+  `process.execPath` is `/run/kw/bin/node`, the guest's `node` link.
 - `spawnSync`/`execSync` stop the guest's kwcmd from serving anything else
   until the child ends, as they stop the program.
 - Name lookup (`getaddrinfo`) blocks kwcmd while it runs, so a slow resolver

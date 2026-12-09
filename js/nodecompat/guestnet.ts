@@ -9,6 +9,7 @@ import { createDns } from "./dns.ts";
 import { createFetch } from "./fetch.ts";
 import { createHttp } from "./http.ts";
 import { createNet } from "./net.ts";
+import { createNodeChildProcess } from "./nodechild.ts";
 import { createNodeHttp, type NodeLib } from "./nodelib.ts";
 import { createTls } from "./tls.ts";
 import { createSvc, EV, type Svc } from "./svc.ts";
@@ -21,7 +22,7 @@ export interface GuestNetDeps {
 	available: boolean;
 	spawnFds: boolean;
 	hold(d: number): void;
-	plat: { require(name: string): any; nodeLib?: NodeLib; tls?: (deps: { fs: any; spawn(file: string, args: string[], options: object): any; env(): Record<string, string | undefined> }) => any };
+	plat: { require(name: string): any; nodeLib?: NodeLib; fsLib?: NodeLib; tls?: (deps: { fs: any; spawn(file: string, args: string[], options: object): any; env(): Record<string, string | undefined> }) => any };
 	process: any;
 	cwd(): string;
 	readFile(path: string): string | undefined;
@@ -58,6 +59,13 @@ export function createGuestNet(d: GuestNetDeps) {
 		isTlsSocket: (o) => o instanceof plat.require("tls").TLSSocket, warn: (m, t) => d.process.emitWarning(m, t),
 	}));
 	const dns = () => lazy("dns", () => createDns({ svc: need(), hold: d.hold, host: plat.require("net"), readFile: d.readFile }));
+	// Node's own child_process where the platform can run it; the one written here elsewhere, or with
+	// NODECOMPAT_CP=own in the environment (to compare the two).
+	const nodeCp = () => lazy("child_process:node", () => createNodeChildProcess((plat.nodeLib ?? plat.fsLib)!, {
+		svc: need(), spawnFds: d.spawnFds, hold: d.hold, Buffer: plat.require("buffer").Buffer, Duplex: plat.require("stream").Duplex,
+		nextTick: (fn) => d.process.nextTick(fn), process: d.process, cwd: d.cwd, unlink: d.unlink, writeFile: d.writeFile, net, timers: plat.require("timers"),
+	}));
+	const ownNode = () => !!(plat.nodeLib ?? plat.fsLib) && d.process.env.NODECOMPAT_CP !== "own";
 	const cp = () => lazy("child_process", () => createChildProcess({
 		spawnFds: d.spawnFds,
 		svc: need(), hold: d.hold, Buffer: plat.require("buffer").Buffer, EventEmitter: plat.require("events").EventEmitter,
@@ -66,7 +74,7 @@ export function createGuestNet(d: GuestNetDeps) {
 	}));
 
 	const tls = () => lazy("tls", () => plat.tls
-		? plat.tls({ fs: d.fs, spawn: (file, args, options) => cp().module.spawn(file, args, options), env: () => d.process.env })
+		? plat.tls({ fs: d.fs, spawn: (file, args, options) => (ownNode() ? nodeCp() : cp().module).spawn(file, args, options), env: () => d.process.env })
 		: createTls({ net: net(), host: plat.require("tls"), env: () => d.process.env }));
 	// Node's own http where the platform can run it; the one written here elsewhere, or with
 	// NODECOMPAT_HTTP=own in the environment (to compare the two).
@@ -86,7 +94,7 @@ export function createGuestNet(d: GuestNetDeps) {
 		fetch: (hostFetch: typeof fetch) => createFetch({ http: http().http, https: http().https, zlib: plat.require("zlib"), Readable: plat.require("stream").Readable, hostFetch }),
 		builtin(name: string): any {
 			switch (name) {
-				case "child_process": return cp().module;
+				case "child_process": return ownNode() ? nodeCp() : cp().module;
 				case "net": return net();
 				case "dns": return dns();
 				case "dns/promises": return dns().promises;

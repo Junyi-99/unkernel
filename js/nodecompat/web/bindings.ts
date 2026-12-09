@@ -7,6 +7,7 @@
 // a proxy's target) is answered with "unknown", which only util.inspect
 // shows. No Node or DOM APIs: lib.ts loads this where there are none.
 
+import { uvBinding } from "../svc.ts";
 import { ZLIB_CONSTANTS, zlibBinding } from "./zlib.ts";
 
 const tag = (v: unknown): string => Object.prototype.toString.call(v).slice(8, -1);
@@ -531,7 +532,7 @@ export function createBindings(requireLib: (id: string) => any): (name: string) 
 		},
 		messaging: { structuredClone: (v: unknown, o?: any) => structuredClone(v, o), markAsUntransferable: () => {}, broadcastChannel: undefined, DOMException: globalThis.DOMException },
 		// Every error of the platform's libuv, as the guest names them (errname, getErrorMap).
-		uv: { errname: (n: number) => `Unknown system error ${n}`, getErrorMap: () => new Map(), getErrorMessage: (n: number) => `Unknown system error ${n}` },
+		uv: uvBinding(),
 		mksnapshot: { setSerializeCallback: () => {}, setDeserializeCallback: () => {}, setDeserializeMainFunction: () => {}, isBuildingSnapshotBuffer: [0] },
 		options: { getCLIOptionsValues: () => ({}), getCLIOptionsInfo: () => new Map(), getOptionsAsFlags: () => [], getEmbedderOptions: () => ({}), getEnvOptionsInputType: () => new Map(), getNamespaceOptionsInputType: () => new Map(), envSettings: {}, types: {}, noGlobalSearchPaths: false, shouldNotRegisterESMLoader: false },
 		trace_events: { trace: () => {}, isTraceCategoryEnabled: () => false, getCategoryEnabledBuffer: () => new Uint8Array(1), setTraceCategoryStateUpdateHandler: () => {}, getEnabledCategories: () => undefined, createTracing: () => undefined },

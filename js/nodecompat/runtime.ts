@@ -261,7 +261,7 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 	const env: Record<string, string> = { ...init.env };
 	Object.assign(proc, {
 		title: "node", version: plat.version, versions: plat.versions, arch: "arm64", platform: "linux",
-		release: { name: "node" }, argv: [] as string[], execArgv: [] as string[], execPath: "/usr/local/bin/node", argv0: "node",
+		release: { name: "node" }, argv: [] as string[], execArgv: [] as string[], execPath: "/run/kw/bin/node", argv0: "node",
 		env, pid: init.pid, ppid: 1, exitCode: undefined, config: { variables: {} }, features: {},
 		stdin: stdinStream, stdout, stderr,
 		cwd: () => cwd,
@@ -691,7 +691,7 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 	};
 	// `node -`, or `node` with a stdin that is not a terminal: the script is stdin's, run like -e.
 	if (evalCode === undefined && (args[0] === "-" || (!args.length && !init.isTTY.stdin))) {
-		proc.argv = ["/usr/local/bin/node", ...(args[0] === "-" ? args : [])];
+		proc.argv = ["/run/kw/bin/node", ...(args[0] === "-" ? args : [])];
 		const chunks: Uint8Array[] = [];
 		stdinStream.on("data", (c: Uint8Array) => chunks.push(c));
 		stdinStream.once("end", () => guarded(() => loader.evalString(Buf.concat(chunks).toString("utf8"), false)));
@@ -699,11 +699,11 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 	}
 	guarded(() => {
 		if (evalCode !== undefined) {
-			proc.argv = ["/usr/local/bin/node", ...(init.worker?.eval ? ["[worker eval]"] : []), ...args];
+			proc.argv = ["/run/kw/bin/node", ...(init.worker?.eval ? ["[worker eval]"] : []), ...args];
 			loader.evalString(evalCode, print);
 		} else if (args.length) {
 			const script = path.posix.resolve(cwd, args[0]!);
-			proc.argv = ["/usr/local/bin/node", script, ...args.slice(1)];
+			proc.argv = ["/run/kw/bin/node", script, ...args.slice(1)];
 			loader.runMain(script);
 		} else {
 			writeErr("node: no script given (the interactive REPL is not supported by nodecompat yet)\n");
