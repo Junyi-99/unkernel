@@ -12,6 +12,7 @@ import { createEsmEngine } from "./esm.ts";
 import { BlockList } from "./blocklist.ts";
 import { createHashes } from "./crypto.ts";
 import { createLib } from "./lib.ts";
+import type { NodeLib } from "../nodelib.ts";
 import { createLoop } from "./loop.ts";
 import { createGuestTls } from "./tls.ts";
 import type { Platform, Port } from "../runtime.ts";
@@ -131,6 +132,13 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 	});
 
 	const lib = createLib({ source: (id) => o.sources[id], process: real });
+	const fsLib: NodeLib = {
+		source: (id) => o.sources[id]!,
+		require: (id) => lib.require(id),
+		internalBinding: lib.internalBinding,
+		primordials: lib.primordials,
+		compile: (code, params, filename) => new Function(...params, `${code}\n//# sourceURL=${filename}`),
+	};
 	g.Buffer = lib.require("buffer").Buffer;
 
 	const timers = {
@@ -369,7 +377,7 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 			return (0, eval)(esm.rewriteImports(code));
 		},
 		registerHooks: esm.registerHooks,
-		useModuleFiles: esm.useFiles,
+		useModuleFiles: esm.useFiles, fsLib,
 		importEsm: (url) => {
 			unsettled = true;
 			return esm.importEsm(url).finally(() => (unsettled = false));

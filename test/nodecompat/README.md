@@ -97,9 +97,9 @@ Differences from Node that the diffs show or hide:
 
 - A server that listens without a host gets `0.0.0.0` (`family: "IPv4"`),
   because the guest kernel has no IPv6; Node gives `::`.
-- `child_process`: stdio is fds 0 to 2 (pipe, ignore, inherit) plus the IPC
-  slot of `fork`; other fds, handle passing and `serialization: "advanced"`
-  are not supported. IPC is JSON lines over a UNIX socket in the guest
+- `child_process`: stdio is pipe, ignore, inherit or an open file (beyond 2
+  only a file or ignore), plus the IPC slot of `fork`; handle passing and
+  `serialization: "advanced"` are not supported. IPC is JSON lines over a UNIX socket in the guest
   (`/tmp/.unkernel-ipc-*`). A request (arguments and environment of a
   spawn) must fit 64 KiB. `uid`/`gid` work for a guest process that may.
   `process.execPath` is `/usr/local/bin/node`, which `spawn` maps to the

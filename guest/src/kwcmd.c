@@ -126,6 +126,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -1061,6 +1062,7 @@ static int op_lookup(struct rd *r, struct buf *b)
 }
 
 static int op_spawn(struct rd *r, struct buf *b);
+static int op_watch(struct rd *r);
 
 /* The ops, numbered as js/nodecompat/protocol.ts. The answer's errno is
  * patched in at b->p[0..4]; `r` is past id and op. */
@@ -1377,6 +1379,73 @@ static int do_fs(unsigned int op, struct rd *r, struct buf *b)
 		return op_spawn(r, b);
 	case 31:	/* TTY: u32 mode (see op_tty) */
 		return op_tty(r);
+	case 32: {	/* FCHMOD: i32 fd, u32 mode */
+		int fd = rd32(r);
+		unsigned int mode = rd32(r);
+
+		return r->bad ? EINVAL : fchmod(fd, mode) ? errno : 0;
+	}
+	case 33: {	/* FCHOWN: i32 fd, u32 uid, u32 gid */
+		int fd = rd32(r);
+		unsigned int uid = rd32(r), gid = rd32(r);
+
+		return r->bad ? EINVAL : fchown(fd, uid, gid) ? errno : 0;
+	}
+	case 34: {	/* LCHOWN: str path, u32 uid, u32 gid */
+		unsigned int uid, gid;
+
+		if (rdstr(r, p1))
+			return EINVAL;
+		uid = rd32(r);
+		gid = rd32(r);
+		return r->bad ? EINVAL : lchown(p1, uid, gid) ? errno : 0;
+	}
+	case 35: {	/* FUTIMES: i32 fd, i64 atime_s, atime_ns, mtime_s, mtime_ns */
+		int fd = rd32(r);
+		struct timespec ts[2];
+
+		ts[0].tv_sec = rd64(r);
+		ts[0].tv_nsec = rd64(r);
+		ts[1].tv_sec = rd64(r);
+		ts[1].tv_nsec = rd64(r);
+		return r->bad ? EINVAL : futimens(fd, ts) ? errno : 0;
+	}
+	case 36: {	/* LUTIMES: as UTIMES, of a link itself */
+		struct timespec ts[2];
+
+		if (rdstr(r, p1))
+			return EINVAL;
+		ts[0].tv_sec = rd64(r);
+		ts[0].tv_nsec = rd64(r);
+		ts[1].tv_sec = rd64(r);
+		ts[1].tv_nsec = rd64(r);
+		return r->bad ? EINVAL : utimensat(AT_FDCWD, p1, ts, AT_SYMLINK_NOFOLLOW) ? errno : 0;
+	}
+	case 37: {	/* STATFS: str path -> u64 type, bsize, frsize, blocks, bfree, bavail, files, ffree */
+		struct statfs sf;
+		unsigned char v[64];
+
+		if (rdstr(r, p1))
+			return EINVAL;
+		if (statfs(p1, &sf))
+			return errno;
+		put64(v, sf.f_type);
+		put64(v + 8, sf.f_bsize);
+		put64(v + 16, sf.f_frsize);
+		put64(v + 24, sf.f_blocks);
+		put64(v + 32, sf.f_bfree);
+		put64(v + 40, sf.f_bavail);
+		put64(v + 48, sf.f_files);
+		put64(v + 56, sf.f_ffree);
+		return bput(b, v, sizeof(v)) ? ENOMEM : 0;
+	}
+	case 39:	/* WATCH: see op_watch() */
+		return op_watch(r);
+	case 38: {	/* FDATASYNC: i32 fd */
+		int fd = rd32(r);
+
+		return r->bad ? EINVAL : fdatasync(fd) ? errno : 0;
+	}
 	case 29:	/* LOOKUP: str host, u8 family -> (u8 family, u8 n, address)* */
 		return op_lookup(r, b);
 	case 26: {	/* CHDIR: str path (this process: what getcwd() says to the host's later relative opens) */
@@ -1434,6 +1503,7 @@ static void fs_request(const unsigned char *f, size_t len)
 #define CH_PROC		1
 #define CH_SOCK		2
 #define CH_LISTEN	3
+#define CH_WATCH	4
 #define EV_DATA		3
 #define EV_EOF		4
 #define EV_EXIT		5
@@ -1444,6 +1514,7 @@ static void fs_request(const unsigned char *f, size_t len)
 #define EV_LISTENERR	10
 #define EV_ACCEPTED	11
 #define EV_STREAMERR	12
+#define EV_WATCHED	14
 #define READ_MAX	60000
 #define BACKLOG_MAX	(1u << 20)	/* queued toward the host: stop reading above this */
 #define CREDIT_MAX	(4u << 20)
@@ -1465,7 +1536,12 @@ struct chan {
 	struct sockaddr_storage cand[NCAND];
 	socklen_t candlen[NCAND];
 	int ncand, icand;
+	char name[NAME_MAX + 1];	/* CH_WATCH: the watched path's own name */
 };
+
+/* As libuv's uv_fs_event. */
+#define WATCH_CHANGE	(IN_ATTRIB | IN_MODIFY)
+#define WATCH_RENAME	(IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO)
 
 static struct chan *chans[MAXCH];
 static uint32_t acc_id;
@@ -1654,6 +1730,38 @@ static void ensure_sigfd(void)
 	sigaddset(&par_mask, SIGCHLD);
 	sigaddset(&par_mask, SIGWINCH);
 	sigfd = signalfd(-1, &m, SFD_NONBLOCK | SFD_CLOEXEC);
+}
+
+/* WATCH (FSREQ op 39): u32 channel, str path; EV_WATCHED follows until the channel is freed. */
+static int op_watch(struct rd *r)
+{
+	char path[PATH_MAX];
+	uint32_t id = rd32(r);
+	const char *base;
+	struct chan *c;
+	int fd, e;
+
+	if (r->bad || rdstr(r, path))
+		return EINVAL;
+	if (chan_find(id))
+		return EEXIST;
+	fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (fd < 0)
+		return errno;
+	if (inotify_add_watch(fd, path, WATCH_CHANGE | WATCH_RENAME) < 0) {
+		e = errno;
+		close(fd);
+		return e;
+	}
+	c = chan_new(id, CH_WATCH);
+	if (!c) {
+		close(fd);
+		return EMFILE;
+	}
+	c->rfd[0] = fd;
+	base = strrchr(path, '/');
+	snprintf(c->name, sizeof(c->name), "%s", base ? base + 1 : path);
+	return 0;
 }
 
 /* SPAWN (FSREQ op 30): u32 channel, the SPAWN arguments -> u32 pid. A synchronous answer, so the host has the pid and a failed exec's errno at once. */
@@ -2087,7 +2195,28 @@ static void svc_request(const unsigned char *f, size_t len)
 }
 
 /* One pass over the channels' fds after poll(): `p` has the entries chan_poll() filled in. */
-struct pe { struct chan *c; int role; };	/* role: 0..2 read stream, 3 write, 4 connect, 5 accept */
+/* What inotify saw, one SVCEVT each: u8 change (else a name came or went), the name. */
+static void watch_read(struct chan *c)
+{
+	static char buf[16384] __attribute__((aligned(__alignof__(struct inotify_event))));
+	ssize_t n = read(c->rfd[0], buf, sizeof(buf));
+
+	for (ssize_t at = 0; at + (ssize_t)sizeof(struct inotify_event) <= n;) {
+		const struct inotify_event *e = (const void *)(buf + at);
+		const char *name = e->len ? e->name : c->name;
+		unsigned char out[1 + NAME_MAX + 1];
+		size_t len = strlen(name);
+
+		at += sizeof(*e) + e->len;
+		if (!(e->mask & (WATCH_CHANGE | WATCH_RENAME)) || len > NAME_MAX)
+			continue;
+		out[0] = !(e->mask & WATCH_RENAME);
+		memcpy(out + 1, name, len);
+		evt(c->id, EV_WATCHED, out, 1 + len);
+	}
+}
+
+struct pe { struct chan *c; int role; };	/* role: 0..2 read stream, 3 write, 4 connect, 5 accept, 6 watch */
 
 static int chan_poll(struct pollfd *p, struct pe *pe)
 {
@@ -2098,6 +2227,13 @@ static int chan_poll(struct pollfd *p, struct pe *pe)
 
 		if (!c || c->freed)
 			continue;
+		if (c->kind == CH_WATCH) {
+			if (c->rfd[0] >= 0 && BACKLOG() <= BACKLOG_MAX) {
+				p[n] = (struct pollfd){ .fd = c->rfd[0], .events = POLLIN };
+				pe[n++] = (struct pe){ c, 6 };
+			}
+			continue;
+		}
 		if (c->kind == CH_LISTEN) {
 			if (c->rfd[0] >= 0) {
 				p[n] = (struct pollfd){ .fd = c->rfd[0], .events = POLLIN };
@@ -2134,7 +2270,9 @@ static void chan_ready(struct pollfd *p, struct pe *pe, int n)
 
 		if (!p[i].revents || c->freed)
 			continue;
-		if (role == 5) {
+		if (role == 6) {
+			watch_read(c);
+		} else if (role == 5) {
 			do_accept(c);
 		} else if (role == 4) {
 			int err = 0;
