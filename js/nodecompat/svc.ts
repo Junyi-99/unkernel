@@ -112,7 +112,7 @@ export interface SpawnSpec {
 	fds?: Array<[number, number]>;
 }
 
-function spawnArgs(a: Args, s: SpawnSpec): void {
+export function spawnArgs(a: Args, s: SpawnSpec): void {
 	a.str(s.file).u32(s.args.length);
 	for (const x of s.args) a.str(x);
 	const env = Object.entries(s.env);

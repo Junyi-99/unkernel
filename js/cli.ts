@@ -23,6 +23,7 @@ import type { MountsOption } from "./core/mounts.ts";
 import type { ProfileOptions } from "./core/profile.ts";
 import type { JitStats, KwemuStats } from "./core/jit.ts";
 import type { FetchDistroProgress } from "./node/distro-fetch.ts";
+import { fastTools } from "./fasttools.ts";
 import { nodeCommand } from "./nodecompat/node.ts";
 import { NPM_SETUP } from "./nodecompat/npm.ts";
 
@@ -56,7 +57,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
-       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi] [--node-compat[=DIR]]
+       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi] [--node-compat[=DIR]] [--fast-tools]
        [--restore FILE]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
@@ -240,6 +241,12 @@ connects each connection to the guest's 127.0.0.1:GUESTPORT (repeatable), e.g.
 SDK's vm.connect()), not the network, so it works with --no-net too, and it
 needs vsock. Half-closes pass through; a refused guest port resets the host
 connection.
+
+--fast-tools replaces the guest's sort and grep by the host's, which run
+several times faster on a lot of data and cost a couple of milliseconds a
+call. Only the common options and patterns (sort -r -n -u; grep -c -v -i -n
+-q -l -H -h -F -E -w -x -s -e, simple patterns) are done by the host, with
+busybox's behavior; anything else runs the guest's own tool.
 
 --wasi (prototype) runs the guest's WASI programs (wasm32-wasi .wasm files,
 preview 1 or 0, executable, run by path; wasi-threads too) on this host's
@@ -707,7 +714,7 @@ try {
 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
 		mounts,
-		commands: nodeCompatArg ? { node: nodeCommand() } : undefined,
+		commands: nodeCompatArg || flag("fast-tools") ? { ...(nodeCompatArg ? { node: nodeCommand() } : {}), ...(flag("fast-tools") ? fastTools() : {}) } : undefined,
 		restore,
 		distro,
 		profile,
