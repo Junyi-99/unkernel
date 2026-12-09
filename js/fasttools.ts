@@ -578,7 +578,9 @@ const seq: HostCommand = async (ctx) => {
 
 /** The bytes of text, as UTF-8 characters when they are, as bytes when not. */
 const utf8 = new TextDecoder("utf-8", { fatal: true });
+const ascii = /^[\x00-\x7f]*$/;
 const chars = (l: string): string[] => {
+	if (ascii.test(l)) return l.split("");
 	try {
 		return [...utf8.decode(unbin(l))];
 	} catch {
@@ -607,6 +609,7 @@ const rev = textTool("rev", (a) => { const p = parseArgs(a, ""); return p && { f
 	// UTF-8 characters whole; the bytes of text that is not UTF-8.
 	const enc = new TextEncoder();
 	return join(lines(t).map((l) => {
+		if (ascii.test(l)) return l.split("").reverse().join("");
 		try {
 			return bin(enc.encode([...utf8.decode(unbin(l))].reverse().join("")));
 		} catch {
