@@ -56,7 +56,10 @@ kernel (SMP, below).
   `woke_up`, idle), `rescuer_thread`, `smpboot_thread_fn`, devtmpfsd
   (`devtmpfs_work_fn`), oom_reaper, kcompactd (`kcompactd_loop`), kswapd
   (`kswapd_loop`), khvcd, kjournald2 (`kjournald2_loop`), ext4lazyinit
-  (`ext4_lazyinit_thread`, at its loop top) and on SMP the TREE_RCU
+  (`ext4_lazyinit_thread`, at its loop top), psimon (`psi_rtpoll_loop`: the
+  PSI poll worker, which exists while a privileged task holds a trigger on
+  `/proc/pressure/*` or a cgroup's pressure file, as systemd does) and on
+  SMP the TREE_RCU
   grace-period kthread (`rcu_gp_kthread_loop`). Waits that a wakeup does not
   end (`wait_event*()`) also end on `kw_park_pending()`, and the loop then
   skips its work. **A new kernel thread (a driver, a config option) needs
