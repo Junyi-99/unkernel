@@ -242,11 +242,12 @@ SDK's vm.connect()), not the network, so it works with --no-net too, and it
 needs vsock. Half-closes pass through; a refused guest port resets the host
 connection.
 
---fast-tools replaces the guest's sort and grep by the host's, which run
-several times faster on a lot of data and cost a couple of milliseconds a
-call. Only the common options and patterns (sort -r -n -u; grep -c -v -i -n
--q -l -H -h -F -E -w -x -s -e, simple patterns) are done by the host, with
-busybox's behavior; anything else runs the guest's own tool.
+--fast-tools replaces busybox's sort, grep, sed, seq, tac, rev, nl, fold, cut,
+paste, uniq, comm, expand, unexpand, shuf, hexdump, hd, xxd, od, gzip, gunzip
+and zcat by the host's, which run many times faster on a lot of data and cost
+a couple of milliseconds a call. Only the common options and patterns are
+done by the host, with busybox's behavior; anything else runs the guest's
+own tool (js/fasttools.ts).
 
 --wasi (prototype) runs the guest's WASI programs (wasm32-wasi .wasm files,
 preview 1 or 0, executable, run by path; wasi-threads too) on this host's

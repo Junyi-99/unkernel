@@ -2104,6 +2104,14 @@ export function start(): void {
 					show(`\r\n[FAILED] nodecompat: ${e.message}\r\n`);
 				});
 		}
+		// busybox's slow tools on this browser's engine (?fasttools=1): loaded only when asked for.
+		if (cfg.fasttools) {
+			const added = vm;
+			import("../../js/fasttools.ts")
+				.then(({ fastTools }) => Promise.all(Object.entries(fastTools()).map(([name, fn]) => added.addCommand(name, fn))))
+				.then(() => ui.hostLog("[host] sort, grep, sed and other tools run on this browser's engine"))
+				.catch((e: Error) => ui.hostLog(`[host] fasttools: ${e.message}`));
+		}
 		checkReady();
 		const inst = local();
 		if (inst) {

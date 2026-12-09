@@ -174,6 +174,10 @@
 //   ?nodecompat=1                      experimental: the guest's `node` runs on the browser's
 //                                      JavaScript engine (js/nodecompat/web); without
 //                                      ciphers, TLS servers or worker_threads
+//   ?fasttools=1                       sort, grep, sed, seq, tac, rev, nl, fold, cut, paste, uniq,
+//                                      comm, expand, unexpand, shuf, hexdump, hd, xxd, od, gzip,
+//                                      gunzip and zcat run on the browser's engine (js/fasttools.ts),
+//                                      much faster on large inputs; other options run the guest's
 //   ?worker=1                          run the kernel in a Web Worker (the SDK's
 //                                      createKernel({ worker: true })), so it never blocks the
 //                                      page. The data disk and the Wisp network are built in the
@@ -374,6 +378,8 @@ export interface Config {
 	jit: boolean;
 	/** The guest's `node` on the browser's engine (?nodecompat=1; needs a cross-origin isolated page). */
 	nodecompat: boolean;
+	/** busybox's slow tools on the browser's engine (?fasttools=1). */
+	fasttools: boolean;
 	/** A display, /dev/fb0 (on unless ?display=0). */
 	display: boolean;
 	/** A sound card, played with Web Audio (on unless ?sound=0). */
@@ -767,6 +773,7 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		tsHost,
 		jit: params.get("jit") !== "0",
 		nodecompat: url.get("nodecompat") === "1" && typeof crossOriginIsolated === "boolean" && crossOriginIsolated,
+		fasttools: url.get("fasttools") === "1",
 		display: params.get("display") !== "0",
 		sound: params.get("sound") !== "0",
 		mic: params.get("mic") !== "0" && params.get("sound") !== "0",
