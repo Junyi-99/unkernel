@@ -11,7 +11,7 @@ import { createHttp } from "./http.ts";
 import { createNet } from "./net.ts";
 import { createNodeHttp, type NodeLib } from "./nodelib.ts";
 import { createTls } from "./tls.ts";
-import { createSvc, type Svc } from "./svc.ts";
+import { createSvc, EV, type Svc } from "./svc.ts";
 import type { Bridge } from "./guestfs.ts";
 
 export interface GuestNetDeps {
@@ -98,6 +98,32 @@ export function createGuestNet(d: GuestNetDeps) {
 			return undefined;
 		},
 		kill: (pid: number, sig?: number | string) => cp().kill(pid, sig),
+		/** fs.watch (fsbinding.ts): what inotify sees at an absolute path. */
+		watch(path: string, event: (change: boolean, name: Uint8Array) => void) {
+			// Without the service (an older guest, a worker thread) as where there is no inotify.
+			if (!d.available) return { errno: 38, close() {}, ref() {}, unref() {} };
+			const s = need();
+			let held = false, open = true;
+			const hold = (on: boolean) => {
+				if (on !== held) d.hold(on ? 1 : -1);
+				held = on;
+			};
+			const id = s.alloc({ event: (kind, p) => { if (open && kind === EV.WATCHED) event(!!p[0], p.subarray(1)); } });
+			const errno = s.watch(id, path);
+			if (errno) s.forget(id);
+			else hold(true);
+			return {
+				errno,
+				close() {
+					if (!open) return;
+					open = false;
+					hold(false);
+					s.free(id);
+				},
+				ref: () => { if (open) hold(true); },
+				unref: () => hold(false),
+			};
+		},
 		/** In a forked child: the IPC channel to the parent. */
 		ipcChild(path: string): void {
 			cp().ipcChild(path);

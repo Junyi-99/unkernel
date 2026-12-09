@@ -13,8 +13,8 @@ import { Args, type RawStat } from "./protocol.ts";
 import type { Answer, Bridge } from "./guestfs.ts";
 
 export const SVCOP = { CONNECT: 2, LISTEN: 3, WRITE: 4, WEOF: 5, READ: 6, FREE: 8, CLOSERD: 9 } as const;
-export const EV = { DATA: 3, EOF: 4, EXIT: 5, WACK: 6, CONNECTED: 7, CONNERR: 8, LISTENING: 9, LISTENERR: 10, ACCEPTED: 11, STREAMERR: 12, WINSIZE: 13 } as const;
-export const FSOP = { SPAWNSYNC: 27, KILL: 28, LOOKUP: 29, SPAWN: 30, TTY: 31 } as const;
+export const EV = { DATA: 3, EOF: 4, EXIT: 5, WACK: 6, CONNECTED: 7, CONNERR: 8, LISTENING: 9, LISTENERR: 10, ACCEPTED: 11, STREAMERR: 12, WINSIZE: 13, WATCHED: 14 } as const;
+export const FSOP = { SPAWNSYNC: 27, KILL: 28, LOOKUP: 29, SPAWN: 30, TTY: 31, WATCH: 39 } as const;
 
 /** Data bytes per frame (a frame is at most 65535 bytes, the header of a request 6). */
 const CHUNK = 60000;
@@ -133,6 +133,8 @@ export interface Svc {
 	forget(id: number): void;
 	/** Start a process on channel `id`: its pid, or the errno of the failure. */
 	spawn(id: number, s: SpawnSpec): { pid: number; errno: number };
+	/** Watch a path on channel `id` (EV.WATCHED): an errno (0: watching). */
+	watch(id: number, path: string): number;
 	connect(id: number, kind: 0 | 1, host: string, port: number): void;
 	listen(id: number, kind: 0 | 1, host: string, port: number, backlog: number): void;
 	write(id: number, stream: number, data: Uint8Array): void;
@@ -185,6 +187,9 @@ export function createSvc(deps: SvcDeps): Svc {
 			spawnArgs(a, s);
 			const r = deps.bridge.sync(FSOP.SPAWN, a.done());
 			return r.errno ? { pid: 0, errno: r.errno } : { pid: u32(r.data), errno: 0 };
+		},
+		watch(id, path) {
+			return deps.bridge.sync(FSOP.WATCH, new Args().u32(id).str(path).done()).errno;
 		},
 		connect(id, kind, host, port) {
 			request(id, SVCOP.CONNECT, new Args().u8(kind).str(host).u32(port));

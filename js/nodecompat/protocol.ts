@@ -33,6 +33,15 @@ export const OP = {
 	LINK: 23, // str existing, str new
 	CHOWN: 24, // str path, u32 uid, u32 gid
 	TRUNCATE: 25, // str path, i64 len
+	CHDIR: 26, // str path: the guest process's working directory
+	// 27 to 31: svc.ts's.
+	FCHMOD: 32, // i32 fd, u32 mode
+	FCHOWN: 33, // i32 fd, u32 uid, u32 gid
+	LCHOWN: 34, // str path, u32 uid, u32 gid
+	FUTIMES: 35, // i32 fd, i64 atime_s, atime_ns, mtime_s, mtime_ns
+	LUTIMES: 36, // str path, the same
+	STATFS: 37, // str path -> u64 type, bsize, frsize, blocks, bfree, bavail, files, ffree
+	FDATASYNC: 38, // i32 fd
 } as const;
 
 /** The most one request carries (a frame is 65535 bytes, 6 of them the id and op). */

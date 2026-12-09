@@ -4,6 +4,7 @@
 // modules for what does not touch the guest (path, events, stream, util,
 // buffer, crypto, zlib, ...).
 
+import { FS_COMPILED } from "./nodefs.ts";
 import { LIB_HTTP, type NodeLib } from "./nodelib.ts";
 import { run, type InitMessage, type Port } from "./runtime.ts";
 import type { WorkerBoot } from "./workers.ts";
@@ -40,9 +41,13 @@ function loadNodeLib(): NodeLib | undefined {
 		const { internalBinding, primordials } = require("internal/test/binding");
 		const natives = internalBinding("builtins").natives as Record<string, string>;
 		const internals = new Map<string, unknown>();
-		for (const id of LIB_HTTP) {
+		for (const id of [...LIB_HTTP, ...Object.keys(natives).filter((n) => FS_COMPILED.test(n))]) {
 			for (const [, name] of natives[id]!.matchAll(/require\('(internal\/[^']+)'\)/g)) {
-				if (!name!.startsWith("internal/deps/") && !internals.has(name!)) internals.set(name!, require(name!));
+				// internal/blob would read the platform's files: nodefs.ts has its own.
+				if (/^internal\/(deps\/(?!minimatch)|blob$)/.test(name!) || FS_COMPILED.test(name!) || internals.has(name!)) continue;
+				try {
+					internals.set(name!, require(name!));
+				} catch { /* one behind a flag of Node's: what needs it fails when it does */ }
 			}
 		}
 		return {

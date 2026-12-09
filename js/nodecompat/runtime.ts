@@ -11,8 +11,9 @@
 // the platform it builds on (path, events, stream, buffer, ...).
 
 import { createFs, type Answer } from "./guestfs.ts";
+import { createNodeFs } from "./nodefs.ts";
 import { createGuestNet, GUEST_MODULES } from "./guestnet.ts";
-import { Args, OP } from "./protocol.ts";
+import { Args, ERRNO, OP } from "./protocol.ts";
 import { BUILTIN_KEY, CJS_KEY, createEsm, fileUrl, type Hooks } from "./esm.ts";
 import { createModuleFiles, type ModuleFiles } from "./modfiles.ts";
 import { createResolver } from "./resolve.ts";
@@ -49,6 +50,8 @@ export interface Port {
 export interface Platform {
 	/** Node's own lib/ sources and internals, where the platform has them (nodelib.ts). */
 	nodeLib?: import("./nodelib.ts").NodeLib;
+	/** Node's own lib/ for nodefs.ts alone, where there is no `nodeLib` (a platform that cannot run Node's http). */
+	fsLib?: import("./nodelib.ts").NodeLib;
 	require(name: string): any;
 	/** Compile a function body (vm.compileFunction where there is one). */
 	compile?: (code: string, params: string[], filename: string) => Function;
@@ -263,10 +266,14 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 		stdin: stdinStream, stdout, stderr,
 		cwd: () => cwd,
 		chdir(d: string) {
-			const abs = path.resolve(cwd, String(d));
-			const a = bridge.sync(OP.STAT, new Args().str(abs).u8(1).done());
-			if (a.errno) throw Object.assign(new Error(`ENOENT: no such file or directory, chdir ${cwd} -> '${d}'`), { code: "ENOENT", errno: -2, syscall: "chdir", path: cwd, dest: String(d) });
-			cwd = abs;
+			// In the guest process too: relative paths of fs are resolved there.
+			const a = bridge.sync(OP.CHDIR, new Args().str(String(d)).done());
+			if (a.errno) {
+				const [code, message] = ERRNO[a.errno] ?? [`E${a.errno}`, `error ${a.errno}`];
+				throw Object.assign(new Error(`${code}: ${message}, chdir ${cwd} -> '${d}'`), { code, errno: -a.errno, syscall: "chdir", path: cwd, dest: String(d) });
+			}
+			const real = bridge.sync(OP.REALPATH, new Args().str(".").done());
+			cwd = real.errno ? path.resolve(cwd, String(d)) : new TextDecoder().decode(real.data);
 		},
 		exit(code?: number) {
 			finish(code ?? proc.exitCode ?? 0);
@@ -370,7 +377,12 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 	port.ref(false);
 
 	// -- fs ------------------------------------------------------------------------
-	const { fs, promises } = createFs({ bridge, cwd: () => cwd, path: path.posix, Buffer: Buf, Readable, Writable });
+	// Node's own lib/fs where the platform can run it; the one written here elsewhere, or with
+	// NODECOMPAT_FS=own in the environment (to compare the two).
+	const fsLib = plat.fsLib ?? plat.nodeLib;
+	const { fs, promises } = fsLib && env.NODECOMPAT_FS !== "own"
+		? createNodeFs(fsLib, { bridge, cwd: () => cwd, Buffer: Buf, process: proc, nextTick: real.nextTick.bind(real), watch: (p, event) => guest.watch(p, event) })
+		: createFs({ bridge, cwd: () => cwd, path: path.posix, Buffer: Buf, Readable, Writable });
 
 	// -- processes and the network (guestnet.ts) -----------------------------------
 	const guest = createGuestNet({
@@ -405,7 +417,8 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 				return mode === 0o040000 ? "dir" : mode === 0o100000 ? "file" : null;
 			},
 			readText: (f) => fs.readFileSync(f, "utf8") as string,
-			realpath: (p) => fs.realpathSync(p) as string,
+			// In one request; Node's realpathSync looks at each component.
+			realpath: (p) => fs.realpathSync.native(p) as string,
 			nodePath: () => env.NODE_PATH,
 		});
 		const resolveFile = (request: string, fromDir: string, fromFile: string): string => resolver.resolve(request, fromDir, fromFile, "require");
