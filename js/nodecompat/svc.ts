@@ -38,7 +38,27 @@ export const ERRNAMES: Readonly<Record<number, [string, string]>> = {
 	103: ["ECONNABORTED", "software caused connection abort"], 104: ["ECONNRESET", "connection reset by peer"], 105: ["ENOBUFS", "no buffer space available"],
 	107: ["ENOTCONN", "socket is not connected"], 110: ["ETIMEDOUT", "connection timed out"], 111: ["ECONNREFUSED", "connection refused"],
 	113: ["EHOSTUNREACH", "host is unreachable"],
+	6: ["ENXIO", "no such device or address"], 16: ["EBUSY", "resource busy or locked"], 17: ["EEXIST", "file already exists"], 18: ["EXDEV", "cross-device link not permitted"],
+	19: ["ENODEV", "no such device"], 23: ["ENFILE", "file table overflow"], 25: ["ENOTTY", "inappropriate ioctl for device"], 27: ["EFBIG", "file too large"],
+	28: ["ENOSPC", "no space left on device"], 29: ["ESPIPE", "invalid seek"], 30: ["EROFS", "read-only file system"], 31: ["EMLINK", "too many links"],
+	39: ["ENOTEMPTY", "directory not empty"], 106: ["EISCONN", "socket is already connected"],
 };
+
+/** internalBinding('uv') with the guest's errnos: the UV_E* codes (negative errnos), errname and the error map. */
+export function uvBinding() {
+	const map = new Map<number, [string, string]>([[-4095, ["EOF", "end of file"]]]);
+	const out: Record<string, unknown> = { UV_EOF: -4095 };
+	for (const [n, [name, msg]] of Object.entries(ERRNAMES)) {
+		map.set(-n, [name, msg]);
+		out[`UV_${name}`] = -n;
+	}
+	out.errname = (n: number) => map.get(n)?.[0] ?? `Unknown system error ${n}`;
+	// Declared, or the browser's lib (a Proxy that makes up missing properties) hands Node's `errmap ??=` a made-up one.
+	out.errmap = undefined;
+	out.getErrorMap = () => map;
+	out.getErrorMessage = (n: number) => map.get(n)?.[1] ?? `Unknown system error ${n}`;
+	return out;
+}
 
 /** An Error as Node makes it from a negative errno (new ErrnoException). */
 export function errnoError(errno: number, syscall: string, extra: { address?: string; port?: number; path?: string; dest?: string } = {}, spawnfile?: string): NodeJS.ErrnoException {

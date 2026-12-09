@@ -4,6 +4,7 @@
 // modules for what does not touch the guest (path, events, stream, util,
 // buffer, crypto, zlib, ...).
 
+import { CHILD_COMPILED } from "./nodechild.ts";
 import { FS_COMPILED } from "./nodefs.ts";
 import { LIB_HTTP, type NodeLib } from "./nodelib.ts";
 import { run, type InitMessage, type Port } from "./runtime.ts";
@@ -41,15 +42,19 @@ function loadNodeLib(): NodeLib | undefined {
 		const { internalBinding, primordials } = require("internal/test/binding");
 		const natives = internalBinding("builtins").natives as Record<string, string>;
 		const internals = new Map<string, unknown>();
-		for (const id of [...LIB_HTTP, ...Object.keys(natives).filter((n) => FS_COMPILED.test(n))]) {
+		for (const id of [...LIB_HTTP, ...Object.keys(natives).filter((n) => FS_COMPILED.test(n) || CHILD_COMPILED.test(n))]) {
 			for (const [, name] of natives[id]!.matchAll(/require\('(internal\/[^']+)'\)/g)) {
 				// internal/blob would read the platform's files: nodefs.ts has its own.
-				if (/^internal\/(deps\/(?!minimatch)|blob$)/.test(name!) || FS_COMPILED.test(name!) || internals.has(name!)) continue;
+				if (/^internal\/(deps\/(?!minimatch)|blob$)/.test(name!) || FS_COMPILED.test(name!) || CHILD_COMPILED.test(name!) || internals.has(name!)) continue;
 				try {
 					internals.set(name!, require(name!));
 				} catch { /* one behind a flag of Node's: what needs it fails when it does */ }
 			}
 		}
+		// child_process checks its cwd with the platform's own (it only validates).
+		try {
+			internals.set("internal/fs/utils", require("internal/fs/utils"));
+		} catch { /* as above */ }
 		return {
 			source: (id) => natives[id]!,
 			require: (id) => {
