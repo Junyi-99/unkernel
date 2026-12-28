@@ -50,9 +50,11 @@ export const MAX_REQUEST = 0xffff - 6;
 export const WRITE_CHUNK = 56 * 1024;
 
 /**
- * Collects what is added until nothing more comes of the running turn's
- * promises, then hands it over at once: file system requests, and answers,
- * cross between threads in fewer messages. `flush` does so now.
+ * Hands over the first item at once, and what is added after it in the same
+ * turn (its promises' callbacks included) together at the end of that turn:
+ * file system requests, and answers, cross between threads in fewer messages.
+ * The first does not wait, since the program may go on to compute for long,
+ * and the guest can work meanwhile. `flush` hands over what waits now.
  */
 export function gather<T>(deliver: (items: T[]) => void): { add(item: T): void; flush(): void } {
 	// Microtasks to pass with nothing added: one request's answer reaches a program's callback, and that its next request, in fewer.
@@ -66,16 +68,17 @@ export function gather<T>(deliver: (items: T[]) => void): { add(item: T): void; 
 		deliver(all);
 	};
 	const look = () => {
-		if (!items.length) left = 0;
-		else if (--left > 0) queue(look);
+		if (--left > 0) queue(look);
 		else flush();
 	};
 	return {
 		add(item) {
-			items.push(item);
 			const idle = left <= 0;
 			left = QUIET;
-			if (idle) queue(look);
+			if (idle) {
+				deliver([item]);
+				queue(look);
+			} else items.push(item);
 		},
 		flush,
 	};
