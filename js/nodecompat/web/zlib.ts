@@ -153,6 +153,80 @@ class Reader {
 	}
 }
 
+/**
+ * Decodes symbols of a block while the input surely holds the next one whole:
+ * what inflateBody() does a symbol at a time, without its generators. Returns
+ * whether the block ended; if not, inflateBody() goes on from here.
+ */
+function inflateFast(r: Reader, w: Window, literals: Table, distances: Table): boolean {
+	const { input } = r;
+	const lcodes = literals.codes, lmask = (1 << literals.bits) - 1;
+	const dcodes = distances.codes, dmask = (1 << distances.bits) - 1;
+	// A length and distance take 48 bits at most, so 6 bytes, and each of the two fills reads up to 4.
+	const end = input.length - 8;
+	let { at, hold, count } = r;
+	let { buf, len } = w;
+	let size = buf.length - 258;
+	let ended = false;
+	while (at <= end) {
+		if (len > size) {
+			w.len = len;
+			w.room(258);
+			({ buf, len } = w);
+			size = buf.length - 258;
+		}
+		while (count <= 24) {
+			hold |= input[at++]! << count;
+			count += 8;
+		}
+		let e = lcodes[hold & lmask]!;
+		let n = e & 15;
+		if (!n) throw new ZlibError("invalid code");
+		hold >>>= n;
+		count -= n;
+		const s = e >> 4;
+		if (s < 256) {
+			buf[len++] = s;
+			continue;
+		}
+		if (s === 256) {
+			ended = true;
+			break;
+		}
+		if (s > 285) throw new ZlibError("invalid literal/length code");
+		n = LENGTH_EXTRA[s - 257]!;
+		let length = LENGTH_BASE[s - 257]! + (hold & ((1 << n) - 1));
+		hold >>>= n;
+		count -= n;
+		while (count <= 24) {
+			hold |= input[at++]! << count;
+			count += 8;
+		}
+		e = dcodes[hold & dmask]!;
+		n = e & 15;
+		if (!n) throw new ZlibError("invalid code");
+		hold >>>= n;
+		count -= n;
+		const d = e >> 4;
+		if (d > 29) throw new ZlibError("invalid distance code");
+		n = DIST_EXTRA[d]!;
+		if (count < n) {
+			hold |= input[at++]! << count;
+			count += 8;
+		}
+		const distance = DIST_BASE[d]! + (hold & ((1 << n) - 1));
+		hold >>>= n;
+		count -= n;
+		if (distance > len) throw new ZlibError("invalid distance too far back");
+		for (let from = len - distance; length--; ) buf[len++] = buf[from++]!;
+	}
+	r.at = at;
+	r.hold = hold;
+	r.count = count;
+	w.len = len;
+	return ended;
+}
+
 function* inflateBody(r: Reader, w: Window): Generator<void, void> {
 	let last = 0;
 	while (!last) {
@@ -195,6 +269,7 @@ function* inflateBody(r: Reader, w: Window): Generator<void, void> {
 			distances = table(lengths.subarray(nl));
 		}
 		for (;;) {
+			if (r.input.length - r.at >= 8 && inflateFast(r, w, literals, distances)) break;
 			const s = yield* r.symbol(literals);
 			if (s < 256) {
 				w.room(1);
