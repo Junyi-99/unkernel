@@ -192,6 +192,19 @@ export function parseCommands(commands: CommandsOption | undefined, vsock: boole
 
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
+/** Bytes of frames sent as one write, at most (a bigger frame goes alone). */
+const MAX_JOINED = 64 << 10;
+
+function join(frames: Uint8Array[], bytes: number): Uint8Array {
+	const all = new Uint8Array(bytes);
+	let at = 0;
+	for (const f of frames) {
+		all.set(f, at);
+		at += f.length;
+	}
+	return all;
+}
+
 /** One guest process running a command: read START, call the handler, relay, send EXIT. */
 async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCommand>, log: (msg: string) => void): Promise<void> {
 	const reader = conn.readable.getReader();
@@ -200,12 +213,23 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 	const dec = new TextDecoder();
 	const enc = new TextEncoder();
 	let gone = false;
-	/** Every frame goes out through here, in call order. */
+	/** Every frame goes out through here, in call order. Those that wait for a write to end share the next one. */
 	let tail: Promise<void> = Promise.resolve();
+	let waiting: { frames: Uint8Array[]; bytes: number; written: Promise<void> } | undefined;
 	const send = (frame: Uint8Array): Promise<void> => {
-		const p = tail.then(() => writer.write(frame));
-		tail = p.catch(() => {});
-		return p;
+		if (waiting && waiting.bytes + frame.length <= MAX_JOINED) {
+			waiting.frames.push(frame);
+			waiting.bytes += frame.length;
+			return waiting.written;
+		}
+		const batch = { frames: [frame], bytes: frame.length, written: tail };
+		batch.written = tail.then(() => {
+			if (waiting === batch) waiting = undefined;
+			return writer.write(batch.frames.length > 1 ? join(batch.frames, batch.bytes) : frame);
+		});
+		waiting = batch;
+		tail = batch.written.catch(() => {});
+		return batch.written;
 	};
 	/** The next frame, or undefined once the connection ended. */
 	const next = async () => {

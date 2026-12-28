@@ -13,7 +13,7 @@
 import { createFs, type Answer } from "./guestfs.ts";
 import { createNodeFs } from "./nodefs.ts";
 import { createGuestNet, GUEST_MODULES } from "./guestnet.ts";
-import { Args, ERRNO, OP } from "./protocol.ts";
+import { gather, Args, ERRNO, OP } from "./protocol.ts";
 import { BUILTIN_KEY, CJS_KEY, createEsm, fileUrl, type Hooks } from "./esm.ts";
 import { createModuleFiles, type ModuleFiles } from "./modfiles.ts";
 import { createResolver } from "./resolve.ts";
@@ -86,7 +86,7 @@ const REFUSED = new Set([
 	"wasi", "worker_threads", "domain",
 ]);
 
-export function run(port: Port, init: InitMessage, plat: Platform): void {
+export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const path = plat.require("path") as typeof import("node:path");
 	const { EventEmitter } = plat.require("events") as typeof import("node:events");
 	const { Readable, Writable } = plat.require("stream") as typeof import("node:stream");
@@ -95,6 +95,17 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 	const enc = new TextEncoder();
 
 	let cwd = init.cwd || "/";
+
+	// Asynchronous file system requests made in one turn go together, and before anything else that is posted after them.
+	const requests = gather<{ id: number; op: number; args: Uint8Array }>((all) =>
+		hostPort.post(all.length > 1 ? { t: "fsbatch", requests: all } : { t: "fs", ...all[0], sync: false }));
+	const port: Port = {
+		...hostPort,
+		post(m, t) {
+			requests.flush();
+			hostPort.post(m, t);
+		},
+	};
 
 	// -- the bridge to the guest's file system service -----------------------
 	const ctl = new Int32Array(init.sab, 0, 4);
@@ -144,7 +155,7 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 			hold(1);
 			return new Promise<Answer>((resolve, reject) => {
 				pending.set(id, { resolve, reject });
-				port.post({ t: "fs", id, op, args, sync: false });
+				requests.add({ id, op, args });
 			}).finally(() => hold(-1));
 		},
 	};
@@ -336,6 +347,12 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 	real.on("beforeExit", () => proc.emit("beforeExit", proc.exitCode ?? 0));
 
 	// -- messages from the host -------------------------------------------------
+	const answered = (m: { id: number; errno: number; data: Uint8Array; error?: string }): void => {
+		const w = pending.get(m.id);
+		pending.delete(m.id);
+		if (m.error) w?.reject(new Error(m.error));
+		else w?.resolve({ errno: m.errno, data: m.data });
+	};
 	port.onMessage((m) => {
 		if (m.t === "svcev" && m.data[4] === EV.WINSIZE && !m.data[0] && !m.data[1] && !m.data[2] && !m.data[3]) {
 			const v = new DataView(m.data.buffer, m.data.byteOffset + 5);
@@ -346,11 +363,9 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 				w.emit("resize");
 			}
 			proc.emit("SIGWINCH", "SIGWINCH");
-		} else if (m.t === "fsres") {
-			const w = pending.get(m.id);
-			pending.delete(m.id);
-			if (m.error) w?.reject(new Error(m.error));
-			else w?.resolve({ errno: m.errno, data: m.data });
+		} else if (m.t === "fsres") answered(m);
+		else if (m.t === "fsresbatch") {
+			for (const a of m.answers) answered(a);
 		} else if (m.t === "stdin") {
 			stdinWaiting = false;
 			if (stdinRef) hold(-1);

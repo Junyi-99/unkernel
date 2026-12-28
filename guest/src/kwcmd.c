@@ -1461,10 +1461,15 @@ static int do_fs(unsigned int op, struct rd *r, struct buf *b)
 	return ENOSYS;
 }
 
-/* One FSREQ: u32 id, u16 op, arguments. The answer goes out as FSRESP frames of at most 60000 bytes. */
+/*
+ * One FSREQ: u32 id, u16 op, arguments. The answer goes out as FSRESP frames
+ * of at most 60000 bytes, queued: the answers to requests that came together
+ * leave together (handle_input).
+ */
+#define FS_JOIN		32768	/* bytes of answers sent as one, about */
 static void fs_request(const unsigned char *f, size_t len)
 {
-	static unsigned char frame[5 + 60000];
+	unsigned char frame[5];
 	struct buf b = { 0 };
 	struct rd r = { f + 6, len >= 6 ? len - 6 : 0, 0 };
 	uint32_t id;
@@ -1489,14 +1494,14 @@ static void fs_request(const unsigned char *f, size_t len)
 		b.len = 4;
 	}
 	put32(b.p, e);
-	drain_out();
 	do {
 		size_t n = b.len - off > 60000 ? 60000 : b.len - off;
 
 		put32(frame, id);
 		frame[4] = off + n >= b.len;
-		memcpy(frame + 5, b.p + off, n);
-		send_frame(T_FSRESP, frame, 5 + n);
+		eq_put(T_FSRESP, frame, 5, b.p + off, n);
+		if (BACKLOG() >= FS_JOIN)
+			drain_out();
 		off += n;
 	} while (off < b.len);
 	if (b.cap)
@@ -2362,6 +2367,9 @@ static void handle_input(void)
 		if (ilen - off < HDR + len)
 			break;
 		off += HDR + len;
+		/* What follows may block or end this process: the answers go first. */
+		if (f[0] != T_FSREQ)
+			flush_out();
 		switch (f[0]) {
 		case T_DATA:
 			write_all(1, f + HDR, len);
@@ -2395,6 +2403,7 @@ static void handle_input(void)
 				die(126, "unknown frame type %u from the host", f[0]);
 		}
 	}
+	flush_out();
 	memmove(in, in + off, ilen - off);
 	ilen -= off;
 }

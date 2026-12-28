@@ -15,6 +15,7 @@
 // in; an asynchronous one is answered by a message.
 
 import type { HostCommand, HostCommandContext } from "../core/commands.ts";
+import { gather } from "./protocol.ts";
 import type { InitMessage } from "./runtime.ts";
 
 /** The platform's way to run runtime.ts in a worker (worker-node.ts for Node). */
@@ -63,6 +64,15 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 			resolve(c);
 		};
 		const swallow = () => {};
+		/** Answers to asynchronous requests: those that come together go to the worker together. */
+		const answers = gather<unknown>((all) => {
+			if (!done) w.post(all.length > 1 ? { t: "fsresbatch", answers: all } : { t: "fsres", ...(all[0] as object) });
+		});
+		const request = (id: number, op: number, args: Uint8Array) => {
+			// A worker thread's (workers-host.ts) has an id of its own kind, and its own way back.
+			const reply = (a: object) => (typeof id === "number" ? answers.add({ id, ...a }) : w.post({ t: "fsres", id, ...a }));
+			fsCall(op, args).then((a) => reply({ errno: a.errno, data: a.data }), (e: Error) => reply({ error: e.message }));
+		};
 		/** Answer the worker's blocked call. */
 		const answer = (id: number, errno: number, data: Uint8Array) => {
 			ctl[1] = errno;
@@ -91,18 +101,13 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 		w.onMessage((m) => {
 			switch (m.t) {
 				case "fs": {
-					fsCall(m.op, m.args).then(
-						(a) => {
-							if (m.sync) answer(m.id, a.errno, a.data);
-							else w.post({ t: "fsres", id: m.id, errno: a.errno, data: a.data });
-						},
-						(e: Error) => {
-							if (m.sync) answer(m.id, EIO, new Uint8Array(0));
-							else w.post({ t: "fsres", id: m.id, error: e.message });
-						},
-					);
+					if (m.sync) fsCall(m.op, m.args).then((a) => answer(m.id, a.errno, a.data), () => answer(m.id, EIO, new Uint8Array(0)));
+					else request(m.id, m.op, m.args);
 					break;
 				}
+				case "fsbatch":
+					for (const r of m.requests) request(r.id, r.op, r.args);
+					break;
 				case "fsmany": {
 					// Several requests on their way at once, one answer: for each, u32 errno, u32 length, the bytes.
 					Promise.all((m.requests as [number, Uint8Array][]).map(([op, args]) => fsCall(op, args))).then(

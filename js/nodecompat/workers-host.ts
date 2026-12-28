@@ -68,6 +68,9 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 				deliver?.({ t: "fs", id: key, op: m.op, args: m.args, sync: false });
 				break;
 			}
+			case "fsbatch":
+				for (const r of m.requests) onChild(child, { t: "fs", ...r, sync: false });
+				break;
 			case "fetch": {
 				const data = child.stash.get(m.id);
 				child.stash.delete(m.id);

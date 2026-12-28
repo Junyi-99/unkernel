@@ -49,6 +49,40 @@ export const MAX_REQUEST = 0xffff - 6;
 /** Data per WRITE / WRITEFILE request, leaving room for the arguments (a path is up to 4096 bytes). */
 export const WRITE_CHUNK = 56 * 1024;
 
+/**
+ * Collects what is added until nothing more comes of the running turn's
+ * promises, then hands it over at once: file system requests, and answers,
+ * cross between threads in fewer messages. `flush` does so now.
+ */
+export function gather<T>(deliver: (items: T[]) => void): { add(item: T): void; flush(): void } {
+	// Microtasks to pass with nothing added: one request's answer reaches a program's callback, and that its next request, in fewer.
+	const QUIET = 16;
+	let items: T[] = [];
+	let left = 0;
+	const flush = () => {
+		if (!items.length) return;
+		const all = items;
+		items = [];
+		deliver(all);
+	};
+	const look = () => {
+		if (!items.length) left = 0;
+		else if (--left > 0) queue(look);
+		else flush();
+	};
+	return {
+		add(item) {
+			items.push(item);
+			const idle = left <= 0;
+			left = QUIET;
+			if (idle) queue(look);
+		},
+		flush,
+	};
+}
+// The platform's own: a program may replace the global.
+const queue = globalThis.queueMicrotask.bind(globalThis);
+
 /** Linux errno numbers (asm-generic) to names and Node's messages. */
 export const ERRNO: Readonly<Record<number, [string, string]>> = {
 	1: ["EPERM", "operation not permitted"],
