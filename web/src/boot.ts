@@ -813,7 +813,9 @@ export function start(): void {
 				// distro image (its first blocks come over HTTP) and the distro's init.
 				const user = cfg.distro ? capitalize(cfg.guest) : "the base shell";
 				write(okLine(`Started Linux${cmdlineNote()}`, ui.stageTime("boot")) + "\r\n" +
-					okLine(`Started ${user}`, ui.stageTime("userspace")) + "\r\n\r\n" + intro() + "\r\n" + replay);
+					okLine(`Started ${user}`, ui.stageTime("userspace")) + "\r\n" +
+					(cfg.nodecompat ? okLine("Enabled nodecompat: node runs on this browser's engine (experimental)") + "\r\n" : "") +
+					"\r\n" + intro() + "\r\n" + replay);
 			}
 			replay = "";
 		}
@@ -2100,6 +2102,22 @@ export function start(): void {
 		});
 		for (const name of ["open", "xdg-open"])
 			vm.addCommand(name, openUrl, { timeout: 120000 }).catch((e: Error) => ui.hostLog(`[host] the guest's ${name}: ${e.message}`));
+		// The guest's `node` on this browser's engine (?nodecompat=1): loaded only when asked for.
+		if (cfg.nodecompat) {
+			const added = vm;
+			Promise.all([import("../../js/nodecompat/web/index.ts"), import("virtual:unkernel-node-lib")])
+				.then(async ([{ nodeCommand, NPM_SETUP }, lib]) => {
+					await added.addCommand("node", nodeCommand({ libUrl: lib.default }));
+					const r = await added.exec("sudo", ["sh", "-c", NPM_SETUP]);
+					if (r.exitCode) throw new Error(`could not add the guest's npm (exit ${r.exitCode})`);
+				})
+				.then(() => ui.hostLog("[host] the guest's node runs on this browser's engine (experimental)"))
+				.catch((e: Error) => {
+					ui.hostLog(`[host] nodecompat: ${e.message}`);
+					// The boot lines said it is on: say here that it is not.
+					show(`\r\n[FAILED] nodecompat: ${e.message}\r\n`);
+				});
+		}
 		checkReady();
 		const inst = local();
 		if (inst) {
