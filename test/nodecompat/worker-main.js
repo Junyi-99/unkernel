@@ -78,6 +78,7 @@ if (!isMainThread) {
 
 const log = (...v) => console.log(...v.map((x) => (typeof x === "string" ? x : x === undefined ? "undefined" : JSON.stringify(x))));
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wk-"));
+// Asked for before anything else is waited for: a worker may be gone by the time its message is dealt with.
 const events = (w) => new Promise((res) => { const ev = []; w.on("error", (e) => ev.push(["error", e.name, e.message.replace(dir, "<dir>")])); w.on("exit", (c) => { ev.push(["exit", c]); res(ev); }); });
 const once = (w, e) => new Promise((r) => w.once(e, r));
 const t = async (name, f) => { try { log(name, await f()); } catch (e) { log(name, "THROW", e.code, e.message.split("\n")[0]); } };
@@ -87,6 +88,7 @@ const t = async (name, f) => { try { log(name, await f()); } catch (e) { log(nam
 
 	await t("echo", async () => {
 		const w = new Worker(__filename, { workerData: { mode: "echo" }, argv: ["a1", "a2"], env: { FOO: "bar" } });
+		const end = events(w);
 		const online = once(w, "online");
 		const tid = w.threadId > 0;
 		const r = [];
@@ -96,15 +98,16 @@ const t = async (name, f) => { try { log(name, await f()); } catch (e) { log(nam
 		w.postMessage({ x: [1, 2, { y: new Date(0) }] });
 		await new Promise((res) => w.once("message", res));
 		w.postMessage("close");
-		const ev = await events(w);
+		const ev = await end;
 		return [r, ev, tid, typeof w.postMessage];
 	});
 	await t("fs", async () => {
 		const f = path.join(dir, "in.txt");
 		fs.writeFileSync(f, "from main");
 		const w = new Worker(__filename, { workerData: { mode: "fs", file: f, cwd: process.cwd() } });
+		const end = events(w);
 		const m = await once(w, "message");
-		await events(w);
+		await end;
 		return [m, fs.readFileSync(f + ".out", "utf8")];
 	});
 	await t("shared", async () => {
@@ -117,18 +120,20 @@ const t = async (name, f) => { try { log(name, await f()); } catch (e) { log(nam
 	await t("transfer", async () => {
 		const buf = new Uint8Array([9, 8, 7]).buffer;
 		const w = new Worker(__filename, { workerData: { mode: "transfer" } });
+		const end = events(w);
 		w.postMessage(buf, [buf]);
 		const m = await once(w, "message");
-		await events(w);
+		await end;
 		return [m, buf.byteLength];
 	});
 	await t("port", async () => {
 		const { port1, port2 } = new MessageChannel();
 		const w = new Worker(__filename, { workerData: { mode: "port", port: port2 }, transferList: [port2] });
+		const end = events(w);
 		port1.postMessage("hi");
 		const m = await new Promise((r) => port1.once("message", r));
 		port1.close();
-		await events(w);
+		await end;
 		return m;
 	});
 	await t("throw", async () => events(new Worker(__filename, { workerData: { mode: "throw" } })));
@@ -148,27 +153,30 @@ const t = async (name, f) => { try { log(name, await f()); } catch (e) { log(nam
 	});
 	await t("stdout stream", async () => {
 		const w = new Worker(__filename, { workerData: { mode: "stdio" }, stdout: true, stderr: true });
+		const end = events(w);
 		let o = "", e = "";
 		w.stdout.on("data", (d) => (o += d));
 		w.stderr.on("data", (d) => (e += d));
-		await events(w);
+		await end;
 		await new Promise((r) => setTimeout(r, 50));
 		return [o, e];
 	});
 	await t("stdin stream", async () => {
 		const w = new Worker(__filename, { workerData: { mode: "stdin" }, stdin: true, stdout: true });
+		const end = events(w);
 		let o = "";
 		w.stdout.on("data", (d) => (o += d));
 		w.stdin.write("line1\n");
 		w.stdin.end("line2\n");
-		await events(w);
+		await end;
 		await new Promise((r) => setTimeout(r, 50));
 		return JSON.stringify(o);
 	});
 	await t("nested", async () => {
 		const w = new Worker(__filename, { workerData: { mode: "nested", depth: 1 } });
+		const end = events(w);
 		const m = await once(w, "message");
-		await events(w);
+		await end;
 		return [m.nested, m.depth, m.tid > 0];
 	});
 	await t("blocked parent", async () => {
@@ -184,27 +192,30 @@ const t = async (name, f) => { try { log(name, await f()); } catch (e) { log(nam
 	});
 	await t("broadcast", async () => {
 		const w = new Worker(__filename, { workerData: { mode: "broadcast" } });
+		const end = events(w);
 		await once(w, "message");
 		const bc = new BroadcastChannel("nc-test");
 		bc.postMessage("hello");
 		const m = await once(w, "message");
 		bc.close();
-		await events(w);
+		await end;
 		return m;
 	});
 	await t("require in worker", async () => {
 		fs.writeFileSync(path.join(dir, "dep.js"), "module.exports = { dep: 'loaded', counter: (globalThis.__c = (globalThis.__c ?? 0) + 1) };");
 		globalThis.__c = 10; // the worker has its own globals and module cache
 		const w = new Worker(__filename, { workerData: { mode: "require", dir } });
+		const end = events(w);
 		const m = await once(w, "message");
-		await events(w);
+		await end;
 		return m;
 	});
 	await t("env", async () => {
 		process.env.FOO = "from-parent";
 		const w = new Worker(__filename, { workerData: { mode: "env" } });
+		const end = events(w);
 		const m = await once(w, "message");
-		await events(w);
+		await end;
 		return [m, process.env.WORKER_ONLY ?? null];
 	});
 	await t("terminate", async () => {
@@ -216,14 +227,16 @@ const t = async (name, f) => { try { log(name, await f()); } catch (e) { log(nam
 	});
 	await t("eval", async () => {
 		const w = new Worker("const { parentPort, workerData } = require('worker_threads'); parentPort.postMessage([workerData, typeof require, process.argv.slice(2)]);", { eval: true, workerData: 42, argv: ["z"] });
+		const end = events(w);
 		const m = await once(w, "message");
-		await events(w);
+		await end;
 		return m;
 	});
 	await t("eval fs", async () => {
 		const w = new Worker(`require('worker_threads').parentPort.postMessage(require('fs').existsSync(${JSON.stringify(dir)}))`, { eval: true });
+		const end = events(w);
 		const m = await once(w, "message");
-		await events(w);
+		await end;
 		return m;
 	});
 	await t("bad path", () => new Worker("worker.js"));

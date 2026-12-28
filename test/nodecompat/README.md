@@ -31,7 +31,8 @@ package.json has one) and as the guest's `node`; diff the two outputs.
   `process`, `tty`, `module`, native ones), the error codes of failures.
   The one expected difference: `node:cluster` is refused by the guest.
 - `cjs-import.js`: `import()` in a CommonJS file, next to comments and strings that
-  look like one;
+  look like one. The expected difference in a browser: `in an eval`, whose code
+  the runtime does not see;
 - `cjs-resolve.js`: what `require()` finds and in which order, and that it sees
   files as they are at that moment (changed, made or removed meanwhile). The
   expected differences: `./f.txt` (Node loads an unknown extension as
