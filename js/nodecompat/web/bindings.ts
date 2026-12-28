@@ -28,8 +28,10 @@ const typedName = getter(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toS
 const typed = (v: unknown): string | undefined => (isObj(v) ? (typedName.call(v) as string | undefined) : undefined);
 
 function types(): Record<string, (v: unknown) => boolean> {
-	const isArrayBuffer = brand(getter(ArrayBuffer.prototype, "byteLength"));
-	const isShared = typeof SharedArrayBuffer === "function" ? brand(getter(SharedArrayBuffer.prototype, "byteLength")) : () => false;
+	// Buffer.from() asks this of every view it is given: a view is neither, and `brand` would throw and catch to tell.
+	const buffer = (ok: (v: unknown) => boolean) => (v: unknown) => !ArrayBuffer.isView(v) && ok(v);
+	const isArrayBuffer = buffer(brand(getter(ArrayBuffer.prototype, "byteLength")));
+	const isShared = typeof SharedArrayBuffer === "function" ? buffer(brand(getter(SharedArrayBuffer.prototype, "byteLength"))) : () => false;
 	const boxed = (name: string, proto: { valueOf(): unknown }) => {
 		const ok = brand(proto.valueOf);
 		return (v: unknown) => typeof v === "object" && tag(v) === name && ok(v);
