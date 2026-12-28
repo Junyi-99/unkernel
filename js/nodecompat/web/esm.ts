@@ -163,10 +163,11 @@ function rewrite(url: string, text: string, parse: EsmDeps["parse"]): Rewritten 
  * Whether a script may have an import() in its code. Most that are written in one are types in comments,
  * `@type {import("x")}`, for which parsing the file would be a waste. Only what cannot be code whatever comes
  * before is passed over: on a line that starts as a comment does, with nothing ahead of it that may end the
- * comment, or a template or string that the line is in.
+ * comment, or a template or string that the line is in. Nor is `import()` with nothing in it code, but messages
+ * have it.
  */
 export function mayImport(text: string): boolean {
-	for (const { index } of text.matchAll(/\bimport(?:\s|\/\*[^]*?\*\/|\/\/.*)*\(/g)) {
+	for (const { index } of text.matchAll(/\bimport(?:\s|\/\*[^]*?\*\/|\/\/.*)*\((?!\s*\))/g)) {
 		const start = Math.max(text.lastIndexOf("\n", index), text.lastIndexOf("\r", index), text.lastIndexOf("\u2028", index), text.lastIndexOf("\u2029", index)) + 1;
 		const line = text.slice(start, index);
 		if (!/^\s*(\/\/|\/\*|\*\s*@)/.test(line) || /\*\/|`|\$\{/.test(line) || /\\\r?$/.test(text.slice(Math.max(0, start - 3), start - 1))) return true;
