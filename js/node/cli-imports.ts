@@ -27,3 +27,4 @@ export { prestartNodeWorker } from "./worker.ts";
 export { cliSound, cliSoundIn } from "./sound.ts";
 export { cliCamera } from "./camera.ts";
 export { serveWasiPrograms } from "./wasi.ts";
+export { fastTools } from "../fasttools.ts";

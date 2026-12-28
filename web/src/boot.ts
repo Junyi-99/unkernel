@@ -2100,6 +2100,14 @@ export function start(): void {
 		});
 		for (const name of ["open", "xdg-open"])
 			vm.addCommand(name, openUrl, { timeout: 120000 }).catch((e: Error) => ui.hostLog(`[host] the guest's ${name}: ${e.message}`));
+		// busybox's slow tools on this browser's engine (?fasttools=1): loaded only when asked for.
+		if (cfg.fasttools) {
+			const added = vm;
+			import("../../js/fasttools.ts")
+				.then(({ fastTools }) => Promise.all(Object.entries(fastTools()).map(([name, fn]) => added.addCommand(name, fn, { timeout: 120000 }))))
+				.then(() => ui.hostLog("[host] sort, grep, sed and other tools run on this browser's engine"))
+				.catch((e: Error) => ui.hostLog(`[host] fasttools: ${e.message}`));
+		}
 		checkReady();
 		const inst = local();
 		if (inst) {

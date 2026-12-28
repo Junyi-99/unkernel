@@ -37,7 +37,7 @@ import type { PtyEnd } from "./core/tty.ts";
 nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
-	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
+	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, fastTools, formatProfile, frameToPpm, isCheckout,
 	moduleIsMemory64, nodeFs, nodePlatform, openDisk, prestartNodeWorker, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
@@ -58,7 +58,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
-       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
+       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi] [--fast-tools]
        [--restore FILE] [--run "command" [--cwd GUESTDIR]]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
@@ -255,6 +255,14 @@ connects each connection to the guest's 127.0.0.1:GUESTPORT (repeatable), e.g.
 SDK's vm.connect()), not the network, so it works with --no-net too, and it
 needs vsock. Half-closes pass through; a refused guest port resets the host
 connection.
+
+--fast-tools replaces busybox's sort, grep, sed, seq, tac, rev, nl, fold, cut,
+paste, uniq, comm, expand, unexpand, shuf, hexdump, hd, xxd, od, gzip, gunzip
+and zcat by the host's, which run many times faster on a lot of data and cost
+a couple of milliseconds a call. Only the common options and patterns are
+done by the host, with busybox's behavior; anything else runs the guest's
+own tool (js/fasttools.ts). They read all of their input before they write:
+not for an input that goes on, as in "tail -f log | grep x". It needs vsock.
 
 --wasi (prototype) runs the guest's WASI programs (wasm32-wasi .wasm files,
 preview 1 or 0, executable, run by path; wasi-threads too) on this host's
@@ -703,6 +711,10 @@ if (flag("wasi") && flag("no-vsock")) {
 	process.stderr.write("[host] --wasi needs vsock (kwwasi connects over it); drop --no-vsock\n");
 	process.exit(1);
 }
+if (flag("fast-tools") && flag("no-vsock")) {
+	process.stderr.write("[host] --fast-tools needs vsock (kwcmd connects over it); drop --no-vsock\n");
+	process.exit(1);
+}
 if (forwards.length && flag("no-vsock")) {
 	process.stderr.write("[host] --forward needs vsock (kwtty connects in the guest); drop --no-vsock\n");
 	process.exit(1);
@@ -799,6 +811,7 @@ try {
 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
 		mounts,
+		commands: flag("fast-tools") ? fastTools() : undefined,
 		restore,
 		distro,
 		profile,

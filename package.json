@@ -66,6 +66,7 @@
     "test:wasi": "node test/wasi-node.ts",
     "test:api": "node --test test/api.test.ts",
     "test:distro": "node --test test/distro.test.ts",
+    "test:fasttools": "node --test test/fasttools.test.ts",
     "test:cli": "node --test test/cli.test.ts",
     "test:distro-fetch": "node --test test/distro-fetch.test.ts",
     "test:gl-gpu": "node --test test/gl-gpu.test.ts",

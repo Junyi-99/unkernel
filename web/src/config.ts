@@ -183,6 +183,10 @@
 //   ?root=initramfs                   safe mode for this boot (kw.root=initramfs): the plain
 //                                      image root instead of the overlay root; /data stays
 //                                      mounted (Settings' Safe mode button; .agents/data-disk.md)
+//   ?fasttools=1                       sort, grep, sed, seq, tac, rev, nl, fold, cut, paste, uniq,
+//                                      comm, expand, unexpand, shuf, hexdump, hd, xxd, od, gzip,
+//                                      gunzip and zcat run on the browser's engine (js/fasttools.ts),
+//                                      much faster on large inputs; other options run the guest's
 //   ?worker=1                          run the kernel in a Web Worker (the SDK's
 //                                      createKernel({ worker: true })), so it never blocks the
 //                                      page. The data disk and the Wisp network are built in the
@@ -387,6 +391,8 @@ export interface Config {
 	tsHost: string;
 	/** kwemu's JIT tier (?jit=0 turns it off). */
 	jit: boolean;
+	/** busybox's slow tools on the browser's engine (?fasttools=1). */
+	fasttools: boolean;
 	/** A display, /dev/fb0 (on unless ?display=0). */
 	display: boolean;
 	/** A sound card, played with Web Audio (on unless ?sound=0). */
@@ -814,6 +820,7 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		tsServerKey,
 		tsHost,
 		jit: params.get("jit") !== "0",
+		fasttools: url.get("fasttools") === "1",
 		display: params.get("display") !== "0",
 		sound: params.get("sound") !== "0",
 		mic: params.get("mic") !== "0" && params.get("sound") !== "0",

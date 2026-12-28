@@ -709,7 +709,8 @@ base shell, Node, 2026-11-22).
   cmd run NAME`, it connects to vsock port 1020 and is that command's
   process. `kwbox cmd sync NAME...` makes the links; the SDK runs it
   through kwtty. The handler can read the guest's files through it (FSREQ)
-  and turn it into the guest's own program of that name (EXEC).
+  and turn it into the guest's own program of that name (EXEC), which
+  `--fast-tools` (`js/fasttools.ts`) does for what it leaves to busybox.
 - `kwbox shm memfd SIZE [SEED]` and `kwbox shm export FILE` export a patterned
   memfd or a file and print its id.
 - `kwbox vtest bridge --link vsock:2:1019 --daemon`: the guest
