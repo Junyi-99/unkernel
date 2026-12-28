@@ -440,18 +440,16 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			look: init.worker ? undefined : (wants) => {
 				const answers = bridge.many(wants.flatMap(([p, want]): [number, Uint8Array][] => {
 					const arg = new Args().str(p).done();
-					const stat: [number, Uint8Array] = [OP.STAT, new Args().str(p).u8(1).done()];
-					return want === "kind" ? [stat] : want === "text" ? [stat, [OP.READFILE, arg]] : [stat, [OP.READFILE, arg], [OP.REALPATH, arg]];
+					return want === "kind" ? [[OP.STAT, new Args().str(p).u8(1).done()]] : want === "text" ? [[OP.READFILE, arg]] : [[OP.READFILE, arg], [OP.REALPATH, arg]];
 				}));
 				let at = 0;
-				return wants.map(([, want]) => {
-					const kind = kindOf(answers[at++]!);
-					const text = want === "kind" ? undefined : answers[at++]!, real = want === "file" ? answers[at++]! : undefined;
-					return {
-						kind,
-						text: kind === "file" && text && !text.errno ? utf8.decode(text.data) : undefined,
-						real: kind === "file" && real && !real.errno ? utf8.decode(real.data) : undefined,
-					};
+				return wants.map(([p, want]) => {
+					const a = answers[at++]!, real = want === "file" ? answers[at++]! : undefined;
+					if (want === "kind") return { kind: kindOf(a) };
+					if (!a.errno) return { kind: "file", text: utf8.decode(a.data), real: real && !real.errno ? utf8.decode(real.data) : undefined };
+					// Reading tells what it is, but for a file that cannot be read.
+					const code = ERRNO[a.errno]?.[0];
+					return { kind: code === "ENOENT" || code === "ENOTDIR" ? null : code === "EISDIR" ? "dir" : kindOf(bridge.sync(OP.STAT, new Args().str(p).u8(1).done())) };
 				});
 			},
 			nodePath: () => env.NODE_PATH,

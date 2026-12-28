@@ -142,7 +142,9 @@ export function createResolver(env: ResolverEnv): Resolver {
 	const tryFile = (p: string) => (kind(p) === "file" ? p : undefined);
 	const tryExts = (p: string): string | undefined => {
 		if (/\.([cm]?js|json)$/.test(p)) look([[p, "file"], ...scopes(path.dirname(p))]);
-		else if (!known(p) || !known(`${p}.js`)) look([[p, "kind"], [`${p}.js`, "file"], [`${p}.json`, "kind"], [`${p}.node`, "kind"], ...(kinds.get(p) === "dir" ? [] : scopes(path.dirname(p)))]);
+		// A package's directory seldom has a file of its name next to it.
+		else if (kinds.get(p) === "dir") look([[`${p}.js`, "kind"], [`${p}.json`, "kind"], [`${p}.node`, "kind"]]);
+		else if (!known(p) || !known(`${p}.js`)) look([[p, "kind"], [`${p}.js`, "file"], ...scopes(path.dirname(p))]);
 		if (tryFile(p)) return p;
 		// The first there is: what comes after it is not looked at.
 		const ext = EXTS.find((e) => tryFile(p + e));
@@ -150,7 +152,7 @@ export function createResolver(env: ResolverEnv): Resolver {
 	};
 	const tryDir = (dir: string): string | undefined => {
 		if (kind(dir) !== "dir") return undefined;
-		look([[path.join(dir, "package.json"), "text"], [path.join(dir, "index"), "kind"], [path.join(dir, "index.js"), "file"]]);
+		if (!pkgCache.get(path.join(dir, "package.json"))?.main) look([[path.join(dir, "package.json"), "text"], [path.join(dir, "index"), "kind"], [path.join(dir, "index.js"), "file"]]);
 		const pkg = readPackage(dir);
 		if (pkg && typeof pkg.main === "string" && pkg.main) {
 			const m = path.resolve(dir, pkg.main);
