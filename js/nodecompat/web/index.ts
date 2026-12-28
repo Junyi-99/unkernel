@@ -3,6 +3,10 @@
 // nodecompat for browsers: the `node` command, to give createKernel's
 // commands or vm.addCommand. The page must be cross-origin isolated (the
 // worker blocks on a SharedArrayBuffer for the synchronous calls).
+//
+// Most of a program's start is getting Node's lib/ ready, which is the same
+// for each. So one worker is kept waiting with that done. It runs one program
+// and ends with it, as any other: nothing of a program is left for the next.
 
 import { createNodeCommand, type WorkerHandle } from "../host.ts";
 import type { HostCommand } from "../../core/commands.ts";
@@ -12,14 +16,45 @@ export { NPM_SETUP } from "../npm.ts";
 export interface WebNodeOptions {
 	/** Node's lib/ sources, as bundle-lib.ts writes them. */
 	libUrl: string | URL;
+	/** Keep a worker ready for the next program (default true): it starts sooner, for the memory of an idle one. */
+	spare?: boolean;
+}
+
+interface Started {
+	worker: Worker;
+	/** Its script did not load, or threw before it had a program. */
+	failed: boolean;
+}
+
+/** The waiting worker by lib/ URL: one for the page, however many kernels it starts. */
+const spares = new Map<string, Started>();
+
+function start(libUrl: string): Started {
+	const worker = new Worker(new URL("./worker-web.ts", import.meta.url), { type: "module", name: "unkernel-node" });
+	const s: Started = { worker, failed: false };
+	worker.addEventListener("error", () => (s.failed = true));
+	worker.postMessage({ t: "lib", url: libUrl });
+	return s;
+}
+
+function take(libUrl: string): Worker {
+	const s = spares.get(libUrl);
+	spares.delete(libUrl);
+	if (s && !s.failed) return s.worker;
+	s?.worker.terminate();
+	return start(libUrl).worker;
 }
 
 export function nodeCommand(options: WebNodeOptions): HostCommand {
 	const libUrl = new URL(options.libUrl, globalThis.location?.href).href;
+	const refill = () => {
+		if (options.spare !== false && !spares.has(libUrl)) spares.set(libUrl, start(libUrl));
+	};
+	refill();
 	return createNodeCommand({
 		spawn(): WorkerHandle {
-			const w = new Worker(new URL("./worker-web.ts", import.meta.url), { type: "module", name: "unkernel-node" });
-			w.postMessage({ t: "lib", url: libUrl });
+			const w = take(libUrl);
+			refill();
 			let ended: ((code: number | undefined) => void) | undefined;
 			return {
 				post: (m, t) => w.postMessage(m, (t ?? []) as Transferable[]),

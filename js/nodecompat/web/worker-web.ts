@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The worker for browsers: runtime.ts on platform.ts. The first message
-// says where Node's lib/ is (bundle-lib.ts), the next is the program's
-// InitMessage (host.ts).
+// says where Node's lib/ is (bundle-lib.ts), and everything that does not
+// depend on the program is made ready then: the worker may be waiting for one
+// (index.ts). The next is the program's InitMessage (host.ts).
 
-import { createWebPlatform } from "./platform.ts";
+import { createWebPlatform, type LibBundle, type WebPlatform } from "./platform.ts";
 import { run, type InitMessage } from "../runtime.ts";
 
 /** The dedicated worker's global (the page's tsconfig has no webworker lib). */
@@ -14,29 +15,37 @@ const scope = globalThis as unknown as {
 };
 
 const listeners: ((m: any) => void)[] = [];
-let lib: Promise<{ version: string; versions: Record<string, string>; sources: Record<string, string>; kwtls?: string }> | undefined;
 const post = scope.postMessage.bind(scope);
 
-async function start(init: InitMessage): Promise<void> {
-	const bundle = await lib!;
-	const { platform, port } = createWebPlatform({
-		...bundle,
+let libUrl = "";
+let ready: Promise<WebPlatform>;
+
+async function prepare(): Promise<WebPlatform> {
+	const r = await fetch(libUrl);
+	if (!r.ok) throw new Error(`${libUrl}: HTTP ${r.status}`);
+	return createWebPlatform({
+		...((await r.json()) as LibBundle),
 		port: {
 			post: (m, t) => post(m, t ?? []),
 			onMessage: (cb) => void listeners.push(cb),
 			ref: () => {},
 		},
 	});
-	run(port, init, platform);
+}
+
+async function start(init: InitMessage): Promise<void> {
+	// What failed while nobody waited (the network was away) gets another try.
+	const web = await ready.catch(prepare);
+	web.begin();
+	run(web.port, init, web.platform);
 }
 
 scope.addEventListener("message", (e) => {
 	const m = e.data;
 	if (m.t === "lib") {
-		lib = fetch(m.url).then((r) => {
-			if (!r.ok) throw new Error(`${m.url}: HTTP ${r.status}`);
-			return r.json();
-		});
+		libUrl = m.url;
+		ready = prepare();
+		ready.catch(() => {}); // start() tells
 	} else if (m.t === "init") {
 		start(m).catch((err) => {
 			post({ t: "out", fd: 2, data: new TextEncoder().encode(`nodecompat: ${err?.stack ?? err}\n`) }, []);

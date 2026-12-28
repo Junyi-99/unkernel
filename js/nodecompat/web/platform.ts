@@ -17,16 +17,38 @@ import { createLoop } from "./loop.ts";
 import { createGuestTls } from "./tls.ts";
 import type { Platform, Port } from "../runtime.ts";
 
-export interface WebPlatformOptions {
+/** What bundle-lib.ts writes. */
+export interface LibBundle {
 	/** lib/'s sources by module id, and the version they are. */
 	sources: Record<string, string>;
 	version: string;
 	versions: Record<string, string>;
-	/** The channel to the host. */
-	port: Port;
 	/** The guest's TLS client (kwtls.zig), base64, if it was built. */
 	kwtls?: string;
 }
+
+export interface WebPlatformOptions extends LibBundle {
+	/** The channel to the host. */
+	port: Port;
+}
+
+export interface WebPlatform {
+	platform: Platform;
+	port: Port;
+	/** The program starts now: the platform may have been ready, and waiting, for long. */
+	begin(): void;
+}
+
+/**
+ * Modules every program loads (runtime.ts, and lib/fs and lib/console with
+ * what they require), loaded before there is one. None of them looks at the
+ * program's environment or directory as it loads.
+ */
+const PRELOAD = [
+	"path", "events", "stream", "buffer", "util", "url", "os", "querystring", "string_decoder", "async_hooks", "diagnostics_channel", "console",
+	"stream/promises", "internal/process/permission", "internal/readline/interface", "internal/webidl", "internal/encoding",
+	"internal/console/constructor", "internal/process/promises",
+];
 
 /** Modules of lib/ that work on the bindings written here. */
 const FROM_LIB = new Set([
@@ -35,7 +57,7 @@ const FROM_LIB = new Set([
 	"string_decoder", "url", "util", "util/types", "sys",
 ]);
 
-export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; port: Port } {
+export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	const g = globalThis as any;
 	const handlers = new Map<string, ((...a: any[]) => void)[]>();
 	const emit = (name: string, ...a: unknown[]): boolean => {
@@ -46,7 +68,8 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 	const loop = createLoop((e) => {
 		if (!emit("uncaughtException", e)) throw e;
 	});
-	const started = performance.now();
+	let started = performance.now();
+	let begun = false;
 	// To block for ever is how a worker stops where it stands: the host ends it on the "exit" it was sent.
 	const stop = (): never => {
 		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
@@ -91,6 +114,7 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 	// Nothing left to wait for: as Node, "beforeExit", and "exit" if that asked for nothing more.
 	let before = false;
 	loop.onIdle(() => {
+		if (!begun) return;
 		if (!before) {
 			before = true;
 			emit("beforeExit", real.exitCode ?? 0);
@@ -384,5 +408,12 @@ export function createWebPlatform(o: WebPlatformOptions): { platform: Platform; 
 		},
 		requireEsm: (file) => esm.requireEsm(`file://${encodeURI(file)}`),
 	};
-	return { platform, port };
+	for (const id of PRELOAD) if (o.sources[id] !== undefined) lib.require(id);
+	return {
+		platform, port,
+		begin() {
+			begun = true;
+			started = performance.now();
+		},
+	};
 }
