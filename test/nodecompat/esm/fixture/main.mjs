@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+import Thing, { answer, twice, counter, bump } from "./lib.mjs";
+import * as lib from "./lib.mjs";
+import cjs, { a, b, c, d } from "./cjs.cjs";
+import obj, { x, helper } from "./cjs-obj.cjs";
+import callable, { extra } from "./cjs-fn.cjs";
+import * as re from "./cjs-reexport.cjs";
+import esmod, { named } from "./cjs-esmodule.cjs";
+import cjsPkg, { hello, version } from "cjs-pkg";
+import esmPkg, { name as pkgName } from "esm-pkg";
+import { sub } from "esm-pkg/sub";
+import { feature } from "esm-pkg/features/x";
+import dual from "dual";
+import data from "./data.json" with { type: "json" };
+import { a as typedA, meta } from "./typed/a.js";
+import { x as impX, version as impV } from "./imp/use.mjs";
+import { sniffed } from "./sniff.js";
+import fs, { readFileSync, existsSync } from "node:fs";
+import fsBare from "fs";
+import { readFile } from "node:fs/promises";
+import * as fsp from "fs/promises";
+import { platform, EOL } from "node:os";
+import process2, { argv, env, cwd } from "node:process";
+import { isatty } from "node:tty";
+import { createRequire, builtinModules } from "node:module";
+import path, { join } from "node:path";
+import { EventEmitter } from "node:events";
+import { inspect } from "node:util";
+
+const log = (...v) => console.log(...v.map((x) => (typeof x === "string" ? x : x === undefined ? "undefined" : JSON.stringify(x))));
+const t = async (name, f) => { try { log(name, await f()); } catch (e) { log(name, "THROW", e.code); } };
+
+log("named", answer, twice(4), Thing.kind, typeof lib.default, Object.keys(lib).sort());
+log("live", counter, bump(), lib.counter);
+log("cjs", cjs, a, typeof b, c, d);
+log("cjs-obj", x, helper, Object.keys(obj).sort());
+log("cjs-fn", callable(), extra);
+log("cjs-reexport", Object.keys(re).sort());
+log("cjs-esmodule", esmod, named);
+log("cjs-pkg", cjsPkg.deep, hello("w"), version);
+log("esm-pkg", esmPkg, pkgName, sub, feature);
+log("dual", dual);
+log("json", data);
+log("typed", typedA, meta);
+log("imports", impX, impV);
+log("sniffed", sniffed);
+log("meta", import.meta.url.split("/").slice(-1)[0], import.meta.dirname.split("/").slice(-1)[0].replace(/^esm-.*/, "esm-*"), import.meta.filename.split("/").slice(-1)[0]);
+log("meta resolve", import.meta.resolve("./lib.mjs").split("/").slice(-1)[0], import.meta.resolve("node:fs"));
+log("fs same", fs === fsBare, typeof readFileSync, existsSync(import.meta.filename), fsp.readFile === readFile, typeof fs.promises.readFile);
+log("os", platform(), JSON.stringify(EOL));
+log("process", process2 === process, argv.length, typeof env, cwd() === process.cwd());
+log("tty", isatty(99));
+log("module", typeof createRequire, builtinModules.includes("fs"), createRequire(import.meta.url)("./cjs.cjs").a);
+log("native", path === (await import("node:path")).default, join("a", "b"), new EventEmitter() instanceof EventEmitter, typeof inspect);
+log("this", this === undefined, typeof require, typeof __filename);
+log("tla", await Promise.resolve("top-level-await"));
+log("fs read", readFileSync(import.meta.dirname + "/data.json", "utf8").length);
+
+// dynamic import
+log("dyn esm", (await import("./lib.mjs")).answer, (await import("./lib.mjs")) === lib);
+log("dyn cjs", (await import("./cjs.cjs")).default === cjs);
+log("dyn json", (await import("./data.json", { with: { type: "json" } })).default.name);
+log("dyn from cjs", await (await import("./cjs-dynamic-import.cjs")).default);
+log("require esm", (await import("./cjs-requires-esm.cjs")).default);
+log("require tla", (await import("./cjs-tla-esm.cjs")).default);
+log("dyn builtin", (await import("node:fs")).default === fs, (await import("node:path")).sep);
+await t("dyn missing", () => import("./nope.mjs"));
+await t("dyn missing pkg", () => import("no-such-package-xyz"));
+await t("dyn no ext", () => import("./lib"));
+await t("dyn dir", () => import("./typed"));
+await t("dyn not exported", () => import("esm-pkg/m.js"));
+await t("dyn json no attr", () => import("./data.json"));
+await t("dyn bad builtin", () => import("node:nope"));
+await t("dyn named missing", async () => { const m = await import("./lib.mjs"); return m.nothing; });
+await t("syntax error", async () => { const m = await import("./syntax-error-" + "none.mjs"); return m; });
+await t("dyn refused", () => import("node:cluster").then(() => "loaded"));  // the guest refuses it (ERR_UNSUPPORTED_BUILTIN)
+await t("dyn worker_threads", () => import("node:worker_threads").then((m) => typeof m.Worker));
+const rq = createRequire(import.meta.url);
+log("require in esm", rq("./cjs.cjs") === cjs, rq("./lib.mjs").answer, rq("cjs-pkg").version);
+await t("require not exported", () => rq("esm-pkg/m.js"));
+const r2 = createRequire(import.meta.dirname + "/imp/");
+log("require imports", r2("#x"));

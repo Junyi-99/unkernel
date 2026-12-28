@@ -38,7 +38,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, prestartNodeWorker, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, prestartNodeWorker, nodeCommand, NPM_SETUP, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -58,7 +58,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
-       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
+       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi] [--node-compat]
        [--restore FILE] [--run "command" [--cwd GUESTDIR]]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
@@ -255,6 +255,12 @@ connects each connection to the guest's 127.0.0.1:GUESTPORT (repeatable), e.g.
 SDK's vm.connect()), not the network, so it works with --no-net too, and it
 needs vsock. Half-closes pass through; a refused guest port resets the host
 connection.
+
+--node-compat (experimental) runs the guest's node on this host's JavaScript
+engine (js/nodecompat/), with npm and npx: the program's files, processes,
+sockets and terminal are the guest's. This is no security boundary: a
+program run so can reach this host. Only for programs you trust. It needs
+vsock and a checkout (the npm package has no worker for it).
 
 --wasi (prototype) runs the guest's WASI programs (wasm32-wasi .wasm files,
 preview 1 or 0, executable, run by path; wasi-threads too) on this host's
@@ -703,6 +709,10 @@ if (flag("wasi") && flag("no-vsock")) {
 	process.stderr.write("[host] --wasi needs vsock (kwwasi connects over it); drop --no-vsock\n");
 	process.exit(1);
 }
+if (flag("node-compat") && flag("no-vsock")) {
+	process.stderr.write("[host] --node-compat needs vsock (kwcmd connects over it); drop --no-vsock\n");
+	process.exit(1);
+}
 if (forwards.length && flag("no-vsock")) {
 	process.stderr.write("[host] --forward needs vsock (kwtty connects in the guest); drop --no-vsock\n");
 	process.exit(1);
@@ -799,6 +809,7 @@ try {
 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
 		mounts,
+		commands: flag("node-compat") ? { node: nodeCommand() } : undefined,
 		restore,
 		distro,
 		profile,
@@ -814,6 +825,10 @@ try {
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
+	if (flag("node-compat")) {
+		const r = await vm.exec("sudo", ["sh", "-c", NPM_SETUP]);
+		if (r.exitCode) log(`[host] --node-compat: could not set up the guest's npm (exit ${r.exitCode})`);
+	}
 	vmReady(vm);
 } catch (e) {
 	process.stderr.write(`[host] boot failed: ${(e as Error).stack ?? e}\n`);

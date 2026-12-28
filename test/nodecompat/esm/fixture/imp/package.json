@@ -1,0 +1,1 @@
+{"name":"imp","imports":{"#x":{"import":"./i.mjs","require":"./r.cjs"},"#dep":"cjs-pkg"}}

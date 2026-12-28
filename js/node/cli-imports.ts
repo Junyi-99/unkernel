@@ -27,3 +27,5 @@ export { prestartNodeWorker } from "./worker.ts";
 export { cliSound, cliSoundIn } from "./sound.ts";
 export { cliCamera } from "./camera.ts";
 export { serveWasiPrograms } from "./wasi.ts";
+export { nodeCommand } from "../nodecompat/node.ts";
+export { NPM_SETUP } from "../nodecompat/npm.ts";
