@@ -26,7 +26,9 @@
 // directory), DATA (2: stdin) or EOF (7: stdin ended), one per STDIN. Host
 // -> guest: STDIN (9: read stdin once), DATA (2: stdout), STDERR (8),
 // EXIT (4: u8 how (0 exit, 1 signal), u8 status, a signal's name without
-// "SIG"), ERROR (5: a message; the guest exits 127). kwcmd
+// "SIG"), ERROR (5: a message; the guest exits 127), and from version 2
+// EXEC (12: become the guest's own program of that name) and FSREQ (16: a
+// file system call, answered by FSRESP, 17; kwcmd.c lists the ops). kwcmd
 // catches no signal: when the guest process is killed the connection ends,
 // and the handler's `signal` aborts. A change goes in kwcmd.c too.
 
@@ -38,7 +40,7 @@ import { errorText } from "./output.ts";
 /** The host port kwcmd connects to (guest/src/kwcmd.c KWCMD_PORT). */
 export const CMD_PORT = 1020;
 /** The protocol version this host speaks. */
-export const CMD_VERSION = 1;
+export const CMD_VERSION = 2;
 
 const CMD_START = 1;
 const CMD_DATA = 2;
@@ -49,6 +51,9 @@ const CMD_STDERR = 8;
 const CMD_STDIN = 9;
 const CMD_ARG = 10;
 const CMD_ENV = 11;
+const CMD_EXEC = 12;
+const CMD_FSREQ = 16;
+const CMD_FSRESP = 17;
 const START_SIZE = 20;
 /** The most the host puts in one DATA or STDERR frame. */
 const MAX_WRITE = 16384;
@@ -90,6 +95,22 @@ export interface HostCommandContext {
 	readonly stderr: WritableStream<Uint8Array | string>;
 	/** Aborts when the guest process is gone before the handler returned (killed, Ctrl-C, a closed pipe, the kernel exited). */
 	readonly signal: AbortSignal;
+	/**
+	 * Run a file system call in the guest process (the ops and their
+	 * arguments are in guest/src/kwcmd.c, FSREQ): the errno (0, or a Linux
+	 * one) and the result's bytes. Rejects when the guest process is gone.
+	 * Undefined when the guest's kwcmd is older than protocol version 2.
+	 */
+	readonly fsCall?: (op: number, args: Uint8Array) => Promise<{ errno: number; data: Uint8Array }>;
+	/**
+	 * Make the guest process the guest's own program of this name (the next
+	 * on PATH), with the same arguments, environment and stdio, after what
+	 * was written to stdout and stderr. For a handler that leaves some
+	 * calls to the guest: `return c.execGuest()`. It resolves once the
+	 * process is no longer this command (`signal` aborts then too); what the
+	 * handler returns after it is not used. Undefined as for fsCall.
+	 */
+	readonly execGuest?: () => Promise<void>;
 }
 
 /** What a host command returns (see HostCommand). */
@@ -220,21 +241,60 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 		gone = true;
 		ac.abort(new Error(`${name}: the guest process is gone`));
 	});
+	// One reader for all that comes after START: stdin's DATA and EOF (one
+	// for each STDIN) and the answers to fsCall().
+	const input: Uint8Array[] = [];
 	let ended = false;
+	let wake = () => {};
+	const calls = new Map<number, { resolve: (r: { errno: number; data: Uint8Array }) => void; reject: (e: Error) => void }>();
+	let lastCall = 0;
+	const goneError = () => new Error(`${name}: the guest process is gone`);
+	void (async () => {
+		for (let f = await next(); f; f = await next()) {
+			if (f.type === CMD_EOF) ended = true;
+			else if (f.type === CMD_DATA && f.payload.length) input.push(f.payload);
+			else if (f.type === CMD_FSRESP && f.payload.length >= 9) {
+				const v = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.length);
+				const id = v.getUint32(0, true);
+				calls.get(id)?.resolve({ errno: v.getInt32(5, true), data: f.payload.subarray(9) });
+				calls.delete(id);
+			}
+			wake();
+		}
+	})().catch(() => {}).finally(() => {
+		ended = gone = true;
+		wake();
+		for (const c of calls.values()) c.reject(goneError());
+		calls.clear();
+	});
 	const stdin = new ReadableStream<Uint8Array>({
 		pull: async (c) => {
-			if (!ended) send(encodeTtyFrame(CMD_STDIN)).catch(() => {});
-			while (!ended) {
-				const f = await next();
-				if (!f || f.type === CMD_EOF) ended = true;
-				else if (f.type === CMD_DATA && f.payload.length) {
-					c.enqueue(f.payload);
-					return;
-				}
-			}
-			c.close();
+			if (!input.length && !ended) send(encodeTtyFrame(CMD_STDIN)).catch(() => {});
+			while (!input.length && !ended) await new Promise<void>((r) => (wake = r));
+			if (input.length) c.enqueue(input.shift()!);
+			else c.close();
 		},
 	}, { highWaterMark: 0 });
+	const fsCall = (op: number, args: Uint8Array) => new Promise<{ errno: number; data: Uint8Array }>((resolve, reject) => {
+		if (gone) return reject(goneError());
+		const req = new Uint8Array(6 + args.length);
+		if (req.length > 0xffff) return reject(new RangeError("fsCall: the arguments are longer than a frame"));
+		const id = (lastCall = (lastCall + 1) >>> 0);
+		const v = new DataView(req.buffer);
+		v.setUint32(0, id, true);
+		v.setUint16(4, op, true);
+		req.set(args, 6);
+		calls.set(id, { resolve, reject });
+		send(encodeTtyFrame(CMD_FSREQ, req)).catch(() => {
+			calls.delete(id);
+			reject(goneError());
+		});
+	});
+	const execGuest = async () => {
+		await drain();
+		await send(encodeTtyFrame(CMD_EXEC)).catch(() => {});
+		await conn.closed;
+	};
 	const output = (type: number) => new WritableStream<Uint8Array | string>({
 		write: (chunk) => {
 			const bytes = typeof chunk === "string" ? enc.encode(chunk) : chunk;
@@ -251,6 +311,7 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 		isTTY: { stdin: !!(ttys & 1), stdout: !!(ttys & 2), stderr: !!(ttys & 4) },
 		rows: dv.getUint16(4, true), cols: dv.getUint16(6, true),
 		stdin, stdout, stderr, signal: ac.signal,
+		...(version >= 2 ? { fsCall, execGuest } : {}),
 	};
 
 	const direct = (type: number, data: Uint8Array | string) => {

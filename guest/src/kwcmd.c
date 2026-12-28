@@ -34,7 +34,7 @@
  *   guest -> host  10 ARG    one argument; the first is NAME
  *                  11 ENV    one KEY=VALUE (one longer than a frame is
  *                            left out)
- *                  1 START   after every ARG and ENV: u16 version (1), u16
+ *                  1 START   after every ARG and ENV: u16 version (2), u16
  *                            ttys (bit 0 stdin, 1 stdout, 2 stderr is a
  *                            terminal), u16 rows, cols (of the first
  *                            terminal among stdout, stderr, stdin; else
@@ -42,6 +42,8 @@
  *                            directory
  *                  2 DATA    bytes from stdin (after STDIN)
  *                  7 EOF     stdin ended (or cannot be read)
+ *                  17 FSRESP (version 2) the answer to an FSREQ: u32 id, u8
+ *                            last (1), i32 errno (0: done), the result
  *   host -> guest  9 STDIN   read stdin once: answered by one DATA or by EOF
  *                            (stdin is read only for these, so a command
  *                            leaves alone what it does not ask for: a
@@ -56,6 +58,21 @@
  *                            name it does not know)
  *                  5 ERROR   a message for stderr; the guest exits 127
  *                            (the host has no such command)
+ *                  12 EXEC   (version 2) become the guest's own NAME: the
+ *                            next one on PATH that is no link to kwbox, with
+ *                            the same arguments, environment and stdio. The
+ *                            connection closes. None found: 127 (126 when
+ *                            one is there but does not run)
+ *                  16 FSREQ  (version 2) a file system call of this
+ *                            process: u32 id, u16 op, arguments (a string is
+ *                            u32 length and bytes); answered in order
+ *                              3 OPEN   path, i32 flags, u32 mode -> i32 fd
+ *                              4 CLOSE  i32 fd
+ *                              5 READ   i32 fd, u32 length (at most 60000
+ *                                       are read), i64 position (-1: the
+ *                                       file's own) -> the bytes, none at
+ *                                       the end
+ *                            another op: ENOSYS
  *
  * Exit: the host's status; 127 with a message when the host does not
  * provide the command (no vsock device, nothing listening, ERROR); 126 when
@@ -66,6 +83,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -83,7 +101,7 @@
 
 /* The host's port; js/core/commands.ts has it as CMD_PORT. */
 #define KWCMD_PORT	1020
-#define KWCMD_VERSION	1
+#define KWCMD_VERSION	2
 #define KWCMD_PATH	"/usr/bin/kwbox"	/* the links' target: kwbox.c */
 #define KWCMD_DIR	"/run/kw/bin"
 #define NAME_MAX_LEN	64
@@ -97,11 +115,19 @@
 #define T_STDIN		9
 #define T_ARG		10
 #define T_ENV		11
+#define T_EXEC		12
+#define T_FSREQ		16
+#define T_FSRESP	17
 #define F_CRITICAL	0x01
+
+#define FS_OPEN		3
+#define FS_CLOSE	4
+#define FS_READ		5
 
 #define HDR		4
 #define MAX_PAYLOAD	0xffff
 #define IN_MAX		16384		/* stdin per DATA frame */
+#define READ_MAX	60000		/* file bytes per FSRESP frame */
 
 static const char *name = "kwcmd";
 
@@ -314,6 +340,153 @@ static void __attribute__((noreturn)) die_by(const unsigned char *n, size_t len)
 	_exit(128);
 }
 
+static char **cmd_argv;		/* NAME and its arguments */
+
+/* EXEC: the guest's own NAME, past the links of the host's commands. */
+static void __attribute__((noreturn)) exec_next(void)
+{
+	const char *p = getenv("PATH");
+	char path[PATH_MAX];
+	int err = ENOENT;
+
+	if (!p)
+		p = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+	for (;;) {
+		size_t len = strcspn(p, ":");
+		int n = snprintf(path, sizeof(path), "%.*s/%s", len ? (int)len : 1, len ? p : ".", name);
+
+		if (n > 0 && n < (int)sizeof(path) && !is_link(path)) {
+			execv(path, cmd_argv);
+			if (errno != ENOENT && errno != ENOTDIR)
+				err = errno;
+		}
+		if (!p[len])
+			break;
+		p += len + 1;
+	}
+	if (err == ENOENT)
+		die(127, "not found in the guest");
+	die(126, "cannot run the guest's own: %s", strerror(err));
+}
+
+/* An FSREQ's arguments. Reading past the end sets bad. */
+struct args {
+	const unsigned char *p;
+	size_t left;
+	int bad;
+};
+
+static uint32_t arg32(struct args *a)
+{
+	uint32_t v;
+
+	if (a->left < 4) {
+		a->bad = 1;
+		return 0;
+	}
+	v = a->p[0] | a->p[1] << 8 | a->p[2] << 16 | (uint32_t)a->p[3] << 24;
+	a->p += 4;
+	a->left -= 4;
+	return v;
+}
+
+static int64_t arg64(struct args *a)
+{
+	uint64_t lo = arg32(a);
+
+	return lo | (uint64_t)arg32(a) << 32;
+}
+
+static void argpath(struct args *a, char path[PATH_MAX])
+{
+	uint32_t len = arg32(a);
+
+	if (a->bad || len > a->left || len >= PATH_MAX || memchr(a->p, 0, len)) {
+		a->bad = 1;
+		return;
+	}
+	memcpy(path, a->p, len);
+	path[len] = 0;
+	a->p += len;
+	a->left -= len;
+}
+
+/* One op: its result in r (READ_MAX bytes), the length in *rlen. Returns an errno. */
+static int do_fs(unsigned int op, struct args *a, unsigned char *r, size_t *rlen)
+{
+	char path[PATH_MAX];
+	uint32_t flags, len;
+	int64_t pos;
+	ssize_t n;
+	int fd;
+
+	switch (op) {
+	case FS_OPEN:
+		argpath(a, path);
+		flags = arg32(a);
+		len = arg32(a);		/* the mode */
+		if (a->bad)
+			return EINVAL;
+		do
+			fd = open(path, flags | O_CLOEXEC, len);
+		while (fd < 0 && errno == EINTR);
+		if (fd < 0)
+			return errno;
+		put32(r, fd);
+		*rlen = 4;
+		return 0;
+	case FS_CLOSE:
+		fd = arg32(a);
+		if (a->bad)
+			return EINVAL;
+		return close(fd) ? errno : 0;
+	case FS_READ:
+		fd = arg32(a);
+		len = arg32(a);
+		pos = arg64(a);
+		if (a->bad)
+			return EINVAL;
+		if (len > READ_MAX)
+			len = READ_MAX;
+		do
+			n = pos < 0 ? read(fd, r, len) : pread(fd, r, len, pos);
+		while (n < 0 && errno == EINTR);
+		if (n < 0)
+			return errno;
+		*rlen = n;
+		return 0;
+	}
+	return ENOSYS;
+}
+
+static void fs_request(const unsigned char *f, size_t len)
+{
+	static unsigned char r[9 + READ_MAX];	/* id, last, errno, the result */
+	struct args a = { f, len, 0 };
+	size_t rlen = 0;
+	uint32_t id;
+	int err;
+
+	id = arg32(&a);
+	if (a.bad || a.left < 2)
+		die(126, "a short file system request from the host");
+	a.p += 2;
+	a.left -= 2;
+	err = do_fs(f[4] | f[5] << 8, &a, r + 9, &rlen);
+	put32(r, id);
+	r[4] = 1;
+	put32(r + 5, err);
+	/* Behind a DATA frame that is still going out. */
+	while (olen) {
+		struct pollfd pf = { .fd = s, .events = POLLOUT };
+
+		flush_out();
+		if (olen)
+			poll(&pf, 1, -1);
+	}
+	send_frame(T_FSRESP, r, 9 + (err ? 0 : rlen));
+}
+
 /* Handles the whole frames in `in`. */
 static void handle_input(void)
 {
@@ -343,6 +516,11 @@ static void handle_input(void)
 			if (len >= 2 && f[HDR] == 1)
 				die_by(f + HDR + 2, len - 2);
 			_exit(len >= 2 ? f[HDR + 1] : 0);
+		case T_EXEC:
+			exec_next();
+		case T_FSREQ:
+			fs_request(f + HDR, len);
+			break;
 		case T_ERROR:
 			die(127, "%.*s", (int)len, f + HDR);
 		default:
@@ -362,6 +540,7 @@ static int run(int argc, char **argv)
 	int fd;
 	size_t cwdlen;
 
+	cmd_argv = argv;
 	fd = kw_connect(VMADDR_CID_HOST, KWCMD_PORT);
 	/* Above 0-2, also where the caller closed one of them. */
 	if (fd >= 0 && fd < 3) {

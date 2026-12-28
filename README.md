@@ -643,7 +643,9 @@ arguments, environment, working directory and stdio (web streams; stdin is
 read only as you read it) the function gets, with a `signal` that aborts when
 it is killed. What the function returns ends it: nothing or a number is
 its exit status, a string or bytes go to its stdout, `{ signal: "TERM" }`
-kills it, and a throw prints the message and exits 1.
+kills it, and a throw prints the message and exits 1. A function that does
+only some calls itself leaves the others to the guest's own program of that
+name with `return c.execGuest()`.
 
 ### Mount host files
 

@@ -2719,6 +2719,24 @@ console.log(r.stdout + r.stderr);
 				},
 				first: async (c) => `first:${new TextDecoder().decode((await c.stdin.getReader().read()).value)}`,
 				die: (c) => ({ signal: c.args[0] }),
+				cat: async (c) => {
+					if (c.args[0] !== "--host") {
+						await c.stderr.getWriter().write("to the guest\n");
+						return c.execGuest!();
+					}
+					const p = new TextEncoder().encode(c.args[1]), open = new Uint8Array(12 + p.length);
+					new DataView(open.buffer).setUint32(0, p.length, true);
+					open.set(p, 4);
+					const o = await c.fsCall!(3, open);
+					if (o.errno) return `open: ${o.errno}\n`;
+					const read = new Uint8Array(16).fill(0xff, 8);
+					read.set(o.data);
+					new DataView(read.buffer).setUint32(4, 5, true);
+					const a = await c.fsCall!(5, read), b = await c.fsCall!(5, read);
+					const closed = [await c.fsCall!(4, o.data), await c.fsCall!(4, o.data), await c.fsCall!(99, o.data)].map((r) => r.errno);
+					return `${new TextDecoder().decode(a.data)}|${new TextDecoder().decode(b.data)}|${closed}\n`;
+				},
+				nowhere: (c) => c.execGuest!(),
 				hang: (c) => new Promise<number>((r) => c.signal.addEventListener("abort", () => { seen.push("aborted"); r(0); })),
 				ask: async (c) => {
 					const w = c.stdout.getWriter();
@@ -2732,11 +2750,11 @@ console.log(r.stdout + r.stderr);
 
 		test("exec() waits for createKernel's commands: arguments, environment, cwd, stdout and the exit status; a link per command, first on PATH", async () => {
 			const r = await sh("cd /tmp && FOO=bar hello a 'b c'; echo rc=$?; command -v hello; readlink /run/kw/bin/hello; ls /run/kw/bin | tr '\\n' ' '");
-			assert.equal(r.stdout, "hello a,b c\nrc=0\n/run/kw/bin/hello\n/usr/bin/kwbox\nask big boom die first hang hello noawait upper ");
+			assert.equal(r.stdout, "hello a,b c\nrc=0\n/run/kw/bin/hello\n/usr/bin/kwbox\nask big boom cat die first hang hello noawait nowhere upper ");
 			const call = seen.pop() as Record<string, unknown>;
 			assert.ok((call.pid as number) > 1);
 			assert.deepEqual({ ...call, pid: 0 }, { args: ["a", "b c"], cwd: "/tmp", uid: 0, tty: { stdin: false, stdout: false, stderr: false }, foo: "bar", pid: 0 });
-			assert.deepEqual([...k.vm.commands.keys()], ["hello", "upper", "boom", "noawait", "big", "first", "die", "hang", "ask"]);
+			assert.deepEqual([...k.vm.commands.keys()], ["hello", "upper", "boom", "noawait", "big", "first", "die", "cat", "nowhere", "hang", "ask"]);
 		});
 
 		test("stdin to the handler and back, a returned status, a throw (stderr, exit 1), writes not awaited, 4 MiB through a pipe, a reader that leaves early", async () => {
@@ -2751,6 +2769,13 @@ console.log(r.stdout + r.stderr);
 			assert.equal((await sh("first </dev/null; echo; die TERM; echo rc=$?; die SIGUSR1; echo rc=$?; die NOPE 2>&1; echo rc=$?")).stdout,
 				'first:\nrc=143\nrc=138\ndie: unknown signal "NOPE"\nrc=1\n');
 			assert.deepEqual(await k.vm.exec("die", ["KILL"]), { stdout: "", stderr: "", exitCode: null, signal: 9 });
+		});
+
+		test("fsCall() reads the guest's files as the process; execGuest() makes it the guest's own program, same pid, stdin and signals", async () => {
+			assert.equal((await sh("cd /tmp && printf 'abcdefgh' > f1; cat --host f1; cat --host /nope; cat --host /tmp")).stdout, "abcde|fgh|0,9,38\nopen: 2\n||0,9,38\n");
+			assert.deepEqual(await sh("echo in | cat - /tmp/f1; echo; cat /nope 2>/dev/null; echo rc=$?"), { stdout: "in\nabcdefgh\nrc=1\n", stderr: "to the guest\n", exitCode: 0, signal: null });
+			assert.equal((await sh("{ sleep 5 | cat; } 2>/dev/null & cat /dev/zero >/dev/null 2>&1 & p=$!; sleep 0.5; readlink /proc/$p/exe | grep -c kwbox; kill $p; wait $p; echo rc=$?")).stdout, "0\nrc=143\n");
+			assert.deepEqual(await sh("nowhere; echo rc=$?"), { stdout: "rc=127\n", stderr: "nowhere: not found in the guest\n", exitCode: 0, signal: null });
 		});
 
 		test("a normal process: ps and /proc show it by its name and arguments; killing it aborts the handler's signal", async () => {
@@ -2786,7 +2811,7 @@ console.log(r.stdout + r.stderr);
 			await k.vm.addCommand("late", () => 8); // replaced: the link is there already
 			assert.equal((await sh("late; echo rc=$?")).stdout, "rc=8\n");
 			await k.vm.removeCommand("late");
-			assert.equal((await sh("late 2>/dev/null; echo rc=$?; ls /run/kw/bin | wc -l")).stdout, "rc=127\n9\n");
+			assert.equal((await sh("late 2>/dev/null; echo rc=$?; ls /run/kw/bin | wc -l")).stdout, "rc=127\n11\n");
 			assert.ok(!k.vm.commands.has("late"));
 			for (const bad of ["", "a/b", ".x", "-x", "kwcmd", "kwbox", "a b"])
 				await assert.rejects(k.vm.addCommand(bad, () => 0), (e: Error) => e instanceof sdk.CommandError && e.code === "EINVAL", bad);
