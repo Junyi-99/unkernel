@@ -41,6 +41,7 @@ t('rm -rf', () => { fs.rmSync(p('x'), { recursive: true }); return fs.existsSync
 t('rm force', () => fs.rmSync(p('nope'), { force: true }));
 t('rm missing', () => fs.rmSync(p('nope')));
 t('cwd', () => { process.chdir(root); return [process.cwd() === root, fs.readFileSync('b.txt', 'utf8')]; });
+t('relative path', () => [path.resolve('b.txt') === root + '/b.txt', path.posix.resolve('..') === path.dirname(root), path.relative(root, 'x')]);
 
 // modules
 fs.mkdirSync(p('node_modules/pkg/lib'), { recursive: true });

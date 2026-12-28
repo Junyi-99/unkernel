@@ -295,6 +295,8 @@ export function run(port: Port, init: InitMessage, plat: Platform): void {
 	});
 	proc[Symbol.toStringTag] = "process";
 	proc.hrtime.bigint = real.hrtime.bigint;
+	// The platform's path and url ask its process for the directory a relative path starts from: the program's, not the host's.
+	real.cwd = () => proc.cwd();
 
 	const onUncaught = (e: unknown) => {
 		if (proc.listenerCount("uncaughtException")) proc.emit("uncaughtException", e, "uncaughtException");
