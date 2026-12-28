@@ -14,8 +14,18 @@ export interface ResolverEnv {
 	stat(p: string): Kind;
 	readText(p: string): string;
 	realpath(p: string): string;
+	/** What stat(), realpath() and readText() would answer for these paths, with one wait; without it each is asked by itself. */
+	look?(wants: [path: string, want: Want][]): Seen[];
 	/** NODE_PATH (the CommonJS loader only). */
 	nodePath?: () => string | undefined;
+}
+
+/** Of a path: its kind only, a file's text too, or its real path as well. */
+export type Want = "kind" | "text" | "file";
+export interface Seen {
+	kind: Kind;
+	real?: string;
+	text?: string;
 }
 
 export interface Package {
@@ -41,6 +51,13 @@ export interface Resolver {
 	/** Answers looked up ahead of being asked for, held until forget(): what is there only, so that a file made meanwhile is found. */
 	hint(p: string, kind: "file" | "dir", real: string): void;
 	forget(): void;
+	/**
+	 * While on, resolving asks for what it is about to look at together (env.look). Off again before any of the
+	 * program's code runs: what was seen and not used is dropped, since the program may change those files.
+	 */
+	ahead(on: boolean): void;
+	/** The text of a real path seen while resolving it. */
+	seenText(real: string): string | undefined;
 }
 
 const CONDITIONS: Record<Mode, string[]> = {
@@ -55,10 +72,33 @@ export function createResolver(env: ResolverEnv): Resolver {
 	const path = env.path;
 	const kinds = new Map<string, Kind>();
 	const hints = new Map<string, [kind: "file" | "dir", real: string]>();
+	const seen = new Map<string, Seen>();
+	const texts = new Map<string, string>();
+	let isAhead = false;
 	const kind = (p: string): Kind => {
 		let k = kinds.get(p);
-		if (k === undefined) kinds.set(p, (k = hints.get(p)?.[0] ?? env.stat(p)));
+		if (k === undefined) kinds.set(p, (k = hints.get(p)?.[0] ?? (seen.has(p) ? seen.get(p)!.kind : env.stat(p))));
 		return k;
+	};
+	const known = (p: string) => kinds.has(p) || hints.has(p) || seen.has(p);
+	/** Look at these paths at once, those not known yet: the checks that follow find their answers. */
+	const look = (wants: [path: string, want: Want][]): void => {
+		if (!isAhead || !env.look) return;
+		const asked = wants.filter(([p]) => !known(p));
+		if (!asked.length || (asked.length === 1 && asked[0]![1] === "kind")) return;
+		env.look(asked).forEach((s, i) => {
+			seen.set(asked[i]![0], s);
+			if (s.real !== undefined && s.text !== undefined) texts.set(s.real, s.text);
+		});
+	};
+	/** The package.json files that scope() may look at from a directory. */
+	const scopes = (dir: string): [string, Want][] => {
+		const out: [string, Want][] = [];
+		for (let d = dir; !pkgCache.get(path.join(d, "package.json")); d = path.dirname(d)) {
+			out.push([path.join(d, "package.json"), "text"]);
+			if (d === "/") break;
+		}
+		return out;
 	};
 	const pkgCache = new Map<string, any>();
 	const readPackage = (dir: string): any => {
@@ -67,7 +107,7 @@ export function createResolver(env: ResolverEnv): Resolver {
 		let j: any = null;
 		if (kind(f) === "file") {
 			try {
-				j = JSON.parse(env.readText(f));
+				j = JSON.parse(seen.get(f)?.text ?? env.readText(f));
 			} catch {
 				throw err("ERR_INVALID_PACKAGE_CONFIG", `Invalid package config ${f}.`);
 			}
@@ -87,7 +127,7 @@ export function createResolver(env: ResolverEnv): Resolver {
 	const realpath = (p: string): string => {
 		let r = realCache.get(p);
 		if (r === undefined) {
-			r = hints.get(p)?.[1];
+			r = hints.get(p)?.[1] ?? seen.get(p)?.real;
 			if (r !== undefined) return realCache.set(p, r), r;
 			try {
 				r = env.realpath(p);
@@ -100,9 +140,17 @@ export function createResolver(env: ResolverEnv): Resolver {
 	};
 
 	const tryFile = (p: string) => (kind(p) === "file" ? p : undefined);
-	const tryExts = (p: string) => tryFile(p) ?? EXTS.map((e) => tryFile(p + e)).find(Boolean);
+	const tryExts = (p: string): string | undefined => {
+		if (/\.([cm]?js|json)$/.test(p)) look([[p, "file"], ...scopes(path.dirname(p))]);
+		else if (!known(p) || !known(`${p}.js`)) look([[p, "kind"], [`${p}.js`, "file"], [`${p}.json`, "kind"], [`${p}.node`, "kind"], ...(kinds.get(p) === "dir" ? [] : scopes(path.dirname(p)))]);
+		if (tryFile(p)) return p;
+		// The first there is: what comes after it is not looked at.
+		const ext = EXTS.find((e) => tryFile(p + e));
+		return ext && p + ext;
+	};
 	const tryDir = (dir: string): string | undefined => {
 		if (kind(dir) !== "dir") return undefined;
+		look([[path.join(dir, "package.json"), "text"], [path.join(dir, "index"), "kind"], [path.join(dir, "index.js"), "file"]]);
 		const pkg = readPackage(dir);
 		if (pkg && typeof pkg.main === "string" && pkg.main) {
 			const m = path.resolve(dir, pkg.main);
@@ -164,6 +212,7 @@ export function createResolver(env: ResolverEnv): Resolver {
 			throw err("ERR_PACKAGE_PATH_NOT_EXPORTED", sub === "." ? `No "exports" main defined in ${pkgDir}/package.json${from}` : `Package subpath '${sub}' is not defined by "exports" in ${pkgDir}/package.json${from}`);
 		}
 		const f = path.resolve(pkgDir, t);
+		look([[f, "file"], ...scopes(path.dirname(f))]);
 		if (tryFile(f)) return f;
 		if (mode === "import") throw notFound(mode, f, fromFile);
 		return "";
@@ -204,6 +253,10 @@ export function createResolver(env: ResolverEnv): Resolver {
 		}
 		const np = mode === "require" ? env.nodePath?.() : undefined;
 		if (np) dirs.push(...np.split(":").filter(Boolean));
+		// Up to the first that is known to be there, most often the one that has it; few others are there at all.
+		const there = dirs.findIndex((nm) => kinds.get(nm) === "dir");
+		look(dirs.slice(0, there < 0 ? undefined : there + 1).flatMap((nm): [string, Want][] =>
+			kinds.get(nm) === "dir" ? [[path.join(nm, name), "kind"], [path.join(nm, name, "package.json"), "text"]] : [[nm, "kind"]]));
 		for (const nm of dirs) {
 			if (kind(nm) !== "dir") continue;
 			const pkgDir = path.join(nm, name);
@@ -244,6 +297,12 @@ export function createResolver(env: ResolverEnv): Resolver {
 		looked: () => [...new Set([...[...kinds].filter(([, k]) => k).map(([p]) => p), ...realCache.keys()])],
 		hint: (p, k, real) => void hints.set(p, [k, real]),
 		forget: () => hints.clear(),
+		ahead(on) {
+			isAhead = on;
+			seen.clear();
+			texts.clear();
+		},
+		seenText: (real) => texts.get(real),
 		resolve(request, fromDir, fromFile, mode) {
 			let found: string | undefined;
 			if (request.startsWith("#")) found = resolveImports(request, fromDir, fromFile, mode);

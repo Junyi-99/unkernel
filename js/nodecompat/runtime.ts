@@ -423,17 +423,37 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	// -- modules ---------------------------------------------------------------------
 	const loader = createLoader();
 	function createLoader() {
+		const kindOf = (a: Answer) => {
+			if (a.errno) return null;
+			const mode = new DataView(a.data.buffer, a.data.byteOffset).getUint32(0, true) & 0o170000;
+			return mode === 0o040000 ? "dir" : mode === 0o100000 ? "file" : null;
+		};
+		// As readFileSync(f, "utf8"): a byte order mark stays.
+		const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
 		const resolver = createResolver({
 			path: path.posix,
-			stat(p) {
-				const a = bridge.sync(OP.STAT, new Args().str(p).u8(1).done());
-				if (a.errno) return null;
-				const mode = new DataView(a.data.buffer, a.data.byteOffset).getUint32(0, true) & 0o170000;
-				return mode === 0o040000 ? "dir" : mode === 0o100000 ? "file" : null;
-			},
+			stat: (p) => kindOf(bridge.sync(OP.STAT, new Args().str(p).u8(1).done())),
 			readText: (f) => fs.readFileSync(f, "utf8") as string,
 			// In one request; Node's realpathSync looks at each component.
 			realpath: (p) => fs.realpathSync.native(p) as string,
+			// A worker thread of the program's has no way to ask for several (workers-host.ts).
+			look: init.worker ? undefined : (wants) => {
+				const answers = bridge.many(wants.flatMap(([p, want]): [number, Uint8Array][] => {
+					const arg = new Args().str(p).done();
+					const stat: [number, Uint8Array] = [OP.STAT, new Args().str(p).u8(1).done()];
+					return want === "kind" ? [stat] : want === "text" ? [stat, [OP.READFILE, arg]] : [stat, [OP.READFILE, arg], [OP.REALPATH, arg]];
+				}));
+				let at = 0;
+				return wants.map(([, want]) => {
+					const kind = kindOf(answers[at++]!);
+					const text = want === "kind" ? undefined : answers[at++]!, real = want === "file" ? answers[at++]! : undefined;
+					return {
+						kind,
+						text: kind === "file" && text && !text.errno ? utf8.decode(text.data) : undefined,
+						real: kind === "file" && real && !real.errno ? utf8.decode(real.data) : undefined,
+					};
+				});
+			},
 			nodePath: () => env.NODE_PATH,
 		});
 		const resolveFile = (request: string, fromDir: string, fromFile: string): string => resolver.resolve(request, fromDir, fromFile, "require");
@@ -549,9 +569,14 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				: () => { throw Object.assign(new Error(`module.${k} is not supported by nodecompat yet`), { code: "ERR_UNSUPPORTED_OPERATION" }); };
 		}
 
+		const { readFileSync } = fs;
+		const sourceOf = (filename: string): string => resolver.seenText(filename) ?? (fs.readFileSync(filename, "utf8") as string);
 		function load(filename: string, parent: Module | null, isMain = false): Module {
 			const hit = cache.get(filename);
-			if (hit) return hit;
+			if (hit) {
+				resolver.ahead(false);
+				return hit;
+			}
 			const m = new Module(filename, parent);
 			if (isMain) {
 				m.id = ".";
@@ -561,7 +586,8 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			parent?.children.push(m);
 			try {
 				if (filename.endsWith(".json")) {
-					const text = (fs.readFileSync(filename, "utf8") as string).replace(/^﻿/, "");
+					const text = sourceOf(filename).replace(/^﻿/, "");
+					resolver.ahead(false);
 					try {
 						m.exports = JSON.parse(text);
 					} catch (e) {
@@ -571,9 +597,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				} else if (filename.endsWith(".node")) {
 					throw Object.assign(new Error(`Native addons cannot run on the host's engine: ${filename}`), { code: "ERR_DLOPEN_FAILED" });
 				} else {
-					let src = fs.readFileSync(filename, "utf8") as string;
+					let src = sourceOf(filename);
 					if (src.charCodeAt(0) === 0xfeff) src = src.slice(1);
 					const isEsm = esm ? esm.formatOf(filename, () => src) === "module" : filename.endsWith(".mjs") || (!filename.endsWith(".cjs") && nearestType(filename) === "module");
+					resolver.ahead(false);
 					if (isEsm) {
 						if (!plat.requireEsm) throw Object.assign(new Error(`ES modules are not supported on this platform: ${filename}`), { code: "ERR_REQUIRE_ESM" });
 						m.exports = plat.requireEsm(filename);
@@ -584,6 +611,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 					}
 				}
 			} catch (e) {
+				resolver.ahead(false);
 				cache.delete(filename);
 				throw e;
 			}
@@ -598,7 +626,16 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				const b = builtin(bare);
 				if (b !== undefined) return b;
 				if (id.startsWith("node:")) throw Object.assign(new Error(`No such built-in module: ${id}`), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
-				return load(resolveFile(id, m.path, m.filename), m).exports;
+				// Not where the program has put its own readFileSync() in place: modules are read with that, as Node does.
+				resolver.ahead(fs.readFileSync === readFileSync);
+				let file: string;
+				try {
+					file = resolveFile(id, m.path, m.filename);
+				} catch (e) {
+					resolver.ahead(false);
+					throw e;
+				}
+				return load(file, m).exports; // turns it off once it has the source
 			};
 			req.resolve = (id: string) => (ModuleApi.isBuiltin(id) ? id : resolveFile(id, m.path, m.filename));
 			req.cache = Object.create(null);
