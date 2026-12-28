@@ -130,69 +130,81 @@ function sha256(data: Uint8Array, init: number[], bytes: number): Uint8Array {
 	return words(h, bytes);
 }
 
-/** SHA-512 on pairs of 32-bit halves: [high, low] at even and odd indexes. */
+/** K512 in one array, for sha512's loop. */
+const K512W = Int32Array.from(K512.flat());
+
+/**
+ * SHA-512 on pairs of 32-bit halves: [high, low] at even and odd indexes.
+ * Its state is in local variables and its carries are taken once per sum:
+ * npm checks every package with it, some 10 MB in a small project's install.
+ */
 function sha512(data: Uint8Array, init: [number, number][], bytes: number): Uint8Array {
 	const m = pad(data, 128, 16, false);
 	const h = Int32Array.from(init.flat());
 	const w = new Int32Array(160);
-	const v = new Int32Array(16);
-	let hi = 0, lo = 0;
-	/** hi:lo += x:y */
-	const add = (x: number, y: number) => {
-		const sum = (lo >>> 0) + (y >>> 0);
-		lo = sum | 0;
-		hi = (hi + x + (sum > 0xffffffff ? 1 : 0)) | 0;
-	};
-	// The rotations and shifts of a 64-bit x:y by n < 32, and by n + 32 with the halves exchanged.
-	const rh = (x: number, y: number, n: number) => (x >>> n) | (y << (32 - n));
+	// A sum of low halves, as unsigned numbers, stays exact; what is above 32 bits is the carry.
+	const TWO32 = 0x100000000;
 	for (let at = 0; at < m.byteLength; at += 128) {
 		for (let i = 0; i < 32; i++) w[i] = m.getInt32(at + i * 4);
 		for (let i = 32; i < 160; i += 2) {
 			const xh = w[i - 30]!, xl = w[i - 29]!, yh = w[i - 4]!, yl = w[i - 3]!;
-			hi = w[i - 32]!;
-			lo = w[i - 31]!;
-			add(rh(xh, xl, 1) ^ rh(xh, xl, 8) ^ (xh >>> 7), rh(xl, xh, 1) ^ rh(xl, xh, 8) ^ rh(xl, xh, 7));
-			add(w[i - 14]!, w[i - 13]!);
-			add(rh(yh, yl, 19) ^ rh(yl, yh, 29) ^ (yh >>> 6), rh(yl, yh, 19) ^ rh(yh, yl, 29) ^ rh(yl, yh, 6));
-			w[i] = hi;
-			w[i + 1] = lo;
+			// s0: rotations by 1 and 8, a shift by 7. s1: rotations by 19 and 61, a shift by 6.
+			const lo = (((xl >>> 1) | (xh << 31)) ^ ((xl >>> 8) | (xh << 24)) ^ ((xl >>> 7) | (xh << 25))) >>> 0;
+			const lo1 = (((yl >>> 19) | (yh << 13)) ^ ((yh >>> 29) | (yl << 3)) ^ ((yl >>> 6) | (yh << 26))) >>> 0;
+			const sum = lo + lo1 + (w[i - 31]! >>> 0) + (w[i - 13]! >>> 0);
+			w[i] = (((xh >>> 1) | (xl << 31)) ^ ((xh >>> 8) | (xl << 24)) ^ (xh >>> 7))
+				+ (((yh >>> 19) | (yl << 13)) ^ ((yl >>> 29) | (yh << 3)) ^ (yh >>> 6))
+				+ w[i - 32]! + w[i - 14]! + ((sum / TWO32) | 0);
+			w[i + 1] = sum | 0;
 		}
-		v.set(h);
-		for (let i = 0; i < 80; i++) {
-			const ah = v[0]!, al = v[1]!, bh = v[2]!, bl = v[3]!, ch = v[4]!, cl = v[5]!;
-			const eh = v[8]!, el = v[9]!, fh = v[10]!, fl = v[11]!, gh = v[12]!, gl = v[13]!;
-			hi = v[14]!;
-			lo = v[15]!;
-			add(rh(eh, el, 14) ^ rh(eh, el, 18) ^ rh(el, eh, 9), rh(el, eh, 14) ^ rh(el, eh, 18) ^ rh(eh, el, 9));
-			add((eh & fh) ^ (~eh & gh), (el & fl) ^ (~el & gl));
-			add(K512[i]![0], K512[i]![1]);
-			add(w[2 * i]!, w[2 * i + 1]!);
-			const t1h = hi, t1l = lo;
-			hi = rh(ah, al, 28) ^ rh(al, ah, 2) ^ rh(al, ah, 7);
-			lo = rh(al, ah, 28) ^ rh(ah, al, 2) ^ rh(ah, al, 7);
-			add((ah & bh) ^ (ah & ch) ^ (bh & ch), (al & bl) ^ (al & cl) ^ (bl & cl));
-			const t2h = hi, t2l = lo;
-			v.copyWithin(2, 0, 14);
-			hi = v[8]!;
-			lo = v[9]!;
-			add(t1h, t1l);
-			v[8] = hi;
-			v[9] = lo;
-			hi = t1h;
-			lo = t1l;
-			add(t2h, t2l);
-			v[0] = hi;
-			v[1] = lo;
+		let ah = h[0]!, al = h[1]!, bh = h[2]!, bl = h[3]!, ch = h[4]!, cl = h[5]!, dh = h[6]!, dl = h[7]!;
+		let eh = h[8]!, el = h[9]!, fh = h[10]!, fl = h[11]!, gh = h[12]!, gl = h[13]!, kh = h[14]!, kl = h[15]!;
+		for (let i = 0; i < 160; i += 2) {
+			// S1: rotations by 14, 18 and 41. S0: by 28, 34 and 39.
+			const t1 = (kl >>> 0) + ((((el >>> 14) | (eh << 18)) ^ ((el >>> 18) | (eh << 14)) ^ ((eh >>> 9) | (el << 23))) >>> 0)
+				+ (((el & fl) ^ (~el & gl)) >>> 0) + (K512W[i + 1]! >>> 0) + (w[i + 1]! >>> 0);
+			const t1h = (kh + (((eh >>> 14) | (el << 18)) ^ ((eh >>> 18) | (el << 14)) ^ ((el >>> 9) | (eh << 23)))
+				+ ((eh & fh) ^ (~eh & gh)) + K512W[i]! + w[i]! + ((t1 / TWO32) | 0)) | 0;
+			const t1l = t1 | 0;
+			const t2 = ((((al >>> 28) | (ah << 4)) ^ ((ah >>> 2) | (al << 30)) ^ ((ah >>> 7) | (al << 25))) >>> 0)
+				+ (((al & bl) ^ (al & cl) ^ (bl & cl)) >>> 0);
+			const t2h = ((((ah >>> 28) | (al << 4)) ^ ((al >>> 2) | (ah << 30)) ^ ((al >>> 7) | (ah << 25)))
+				+ ((ah & bh) ^ (ah & ch) ^ (bh & ch)) + ((t2 / TWO32) | 0)) | 0;
+			kh = gh;
+			kl = gl;
+			gh = fh;
+			gl = fl;
+			fh = eh;
+			fl = el;
+			const e = (dl >>> 0) + (t1l >>> 0);
+			eh = (dh + t1h + ((e / TWO32) | 0)) | 0;
+			el = e | 0;
+			dh = ch;
+			dl = cl;
+			ch = bh;
+			cl = bl;
+			bh = ah;
+			bl = al;
+			const a = (t1l >>> 0) + (t2 >>> 0);
+			ah = (t1h + t2h + ((a / TWO32) | 0)) | 0;
+			al = a | 0;
 		}
-		for (let i = 0; i < 16; i += 2) {
-			hi = h[i]!;
-			lo = h[i + 1]!;
-			add(v[i]!, v[i + 1]!);
-			h[i] = hi;
-			h[i + 1] = lo;
-		}
+		add64(h, 0, ah, al);
+		add64(h, 2, bh, bl);
+		add64(h, 4, ch, cl);
+		add64(h, 6, dh, dl);
+		add64(h, 8, eh, el);
+		add64(h, 10, fh, fl);
+		add64(h, 12, gh, gl);
+		add64(h, 14, kh, kl);
 	}
 	return words(h, bytes);
+}
+/** h[i]:h[i + 1] += x:y */
+function add64(h: Int32Array, i: number, x: number, y: number): void {
+	const sum = (h[i + 1]! >>> 0) + (y >>> 0);
+	h[i] = h[i]! + x + (sum > 0xffffffff ? 1 : 0);
+	h[i + 1] = sum;
 }
 
 export interface Digest {
