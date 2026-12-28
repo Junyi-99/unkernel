@@ -30,6 +30,8 @@ package.json has one) and as the guest's `node`; diff the two outputs.
   `import()`, `require(esm)`, builtins (`fs`, `fs/promises`, `os`,
   `process`, `tty`, `module`, native ones), the error codes of failures.
   The one expected difference: `node:cluster` is refused by the guest.
+- `cjs-import.js`: `import()` in a CommonJS file, next to comments and strings that
+  look like one;
 - `cjs-resolve.js`: what `require()` finds and in which order, and that it sees
   files as they are at that moment (changed, made or removed meanwhile). The
   expected differences: `./f.txt` (Node loads an unknown extension as

@@ -159,6 +159,21 @@ function rewrite(url: string, text: string, parse: EsmDeps["parse"]): Rewritten 
 	return { imports, indirect, stars, async, body: `with(__kw_scope){return (${head}${splice(text, edits)}\n})}\n//# sourceURL=${url}` };
 }
 
+/**
+ * Whether a script may have an import() in its code. Most that are written in one are types in comments,
+ * `@type {import("x")}`, for which parsing the file would be a waste. Only what cannot be code whatever comes
+ * before is passed over: on a line that starts as a comment does, with nothing ahead of it that may end the
+ * comment, or a template or string that the line is in.
+ */
+export function mayImport(text: string): boolean {
+	for (const { index } of text.matchAll(/\bimport(?:\s|\/\*[^]*?\*\/|\/\/.*)*\(/g)) {
+		const start = Math.max(text.lastIndexOf("\n", index), text.lastIndexOf("\r", index), text.lastIndexOf("\u2028", index), text.lastIndexOf("\u2029", index)) + 1;
+		const line = text.slice(start, index);
+		if (!/^\s*(\/\/|\/\*|\*\s*@)/.test(line) || /\*\/|`|\$\{/.test(line) || /\\\r?$/.test(text.slice(Math.max(0, start - 3), start - 1))) return true;
+	}
+	return false;
+}
+
 /** A script's source with its import() led to __kw_import. */
 function importsRewritten(text: string, parse: EsmDeps["parse"]): string {
 	let tree: any;
@@ -451,7 +466,7 @@ export function createEsmEngine(deps: EsmDeps) {
 		},
 		/** A CommonJS or eval source with its import() led here; the same text if there is none, or it does not parse. */
 		rewriteImports(text: string): string {
-			if (!/\bimport\b/.test(text)) return text;
+			if (!mayImport(text)) return text;
 			const make = () => importsRewritten(text, deps.parse);
 			// A NUL first: apart from the modules' keys, which start with their URL.
 			return cache ? cache.memo(`\0${text}`, make) : make();
