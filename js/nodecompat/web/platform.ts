@@ -17,17 +17,21 @@ import { createLoop } from "./loop.ts";
 import { createGuestTls } from "./tls.ts";
 import type { Platform, Port } from "../runtime.ts";
 
-/** What bundle-lib.ts writes. */
+/** What bundle-lib.ts writes as lib.json. */
 export interface LibBundle {
-	/** lib/'s sources by module id, and the version they are. */
+	/** The sources of lib/ that programs use, by module id, and the version they are. */
 	sources: Record<string, string>;
 	version: string;
 	versions: Record<string, string>;
-	/** The guest's TLS client (kwtls.zig), base64, if it was built. */
-	kwtls?: string;
+	/** The ids of its other modules. */
+	more: string[];
 }
 
 export interface WebPlatformOptions extends LibBundle {
+	/** The sources of the modules in `more`: asked for once, by the first use of one. */
+	loadMore(): Record<string, string>;
+	/** The guest's TLS client (kwtls.zig), empty if it was not built. */
+	loadTls(): Uint8Array;
 	/** The channel to the host. */
 	port: Port;
 }
@@ -155,9 +159,12 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		if (emit("unhandledRejection", e.reason, e.promise)) e.preventDefault();
 	});
 
-	const lib = createLib({ source: (id) => o.sources[id], process: real });
+	const others = new Set(o.more);
+	let more: Record<string, string> | undefined;
+	const source = (id: string): string | undefined => o.sources[id] ?? (others.has(id) ? (more ??= o.loadMore())[id] : undefined);
+	const lib = createLib({ source, exists: (id) => id in o.sources || others.has(id), process: real });
 	const fsLib: NodeLib = {
-		source: (id) => o.sources[id]!,
+		source: (id) => source(id)!,
 		require: (id) => lib.require(id),
 		internalBinding: lib.internalBinding,
 		primordials: lib.primordials,
@@ -228,7 +235,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		http: () => ({
 			METHODS: "ACL BIND CHECKOUT CONNECT COPY DELETE GET HEAD LINK LOCK M-SEARCH MERGE MKACTIVITY MKCALENDAR MKCOL MOVE NOTIFY OPTIONS PATCH POST PROPFIND PROPPATCH PURGE PUT QUERY REBIND REPORT SEARCH SOURCE SUBSCRIBE TRACE UNBIND UNLINK UNLOCK UNSUBSCRIBE".split(" "),
 			// The table as lib has it.
-			STATUS_CODES: new Function(`return ${/const STATUS_CODES = (\{[\s\S]*?\n\});/.exec(o.sources._http_server!)![1]}`)(),
+			STATUS_CODES: new Function(`return ${/const STATUS_CODES = (\{[\s\S]*?\n\});/.exec(source("_http_server")!)![1]}`)(),
 		}),
 		// Only for the runtime's net to tell a TLSSocket: the program's tls is Platform.tls.
 		tls: () => ({ TLSSocket: class TLSSocket {} }),
@@ -372,7 +379,10 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 
 	const tls: Platform["tls"] = ({ fs, spawn, env }) => createGuestTls({
 		fs, spawn, env,
-		helper: () => (o.kwtls ? lib.require("buffer").Buffer.from(o.kwtls, "base64") : undefined),
+		helper: () => {
+			const bytes = o.loadTls();
+			return bytes.length ? lib.require("buffer").Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length) : undefined;
+		},
 		Duplex: lib.require("stream").Duplex,
 		isIP: require("net").isIP,
 	});

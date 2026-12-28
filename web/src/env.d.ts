@@ -17,9 +17,9 @@ declare const __KW_BUILD__: {
 declare const __KW_WISP__: readonly string[];
 
 declare module "virtual:unkernel-node-lib" {
-	/** Node's lib/ sources for nodecompat (web/scripts/node-lib-plugin.ts). */
-	const url: URL;
-	export default url;
+	/** Node's lib/ sources for nodecompat (web/scripts/node-lib-plugin.ts): nodeCommand()'s `lib`. */
+	const lib: { lib: URL; more: URL; tls: URL };
+	export default lib;
 }
 
 /**

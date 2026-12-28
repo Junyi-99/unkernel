@@ -172,6 +172,8 @@ const PLATFORM_MODULES: Record<string, () => unknown> = {
 export interface LibDeps {
 	/** The source of lib/<id>.js, or undefined. */
 	source(id: string): string | undefined;
+	/** Whether there is a lib/<id>.js, without getting it. */
+	exists(id: string): boolean;
 	/** Compile a function body; default: new Function. */
 	compile?(code: string, params: string[], filename: string): Function;
 	/** The program's process: lib reads env, platform and nextTick from it. */
@@ -201,7 +203,7 @@ export function createLib(d: LibDeps): Lib {
 			return {
 				internalBinding,
 				BuiltinModule: {
-					exists: (n: string) => d.source(n) !== undefined,
+					exists: d.exists,
 					canBeRequiredByUsers: (n: string) => !n.startsWith("internal/"),
 					canBeRequiredWithoutScheme: (n: string) => !n.startsWith("internal/"),
 					canBeRequiredByRealm: () => true,

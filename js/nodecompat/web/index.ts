@@ -10,12 +10,13 @@
 
 import { createNodeCommand, type WorkerHandle } from "../host.ts";
 import type { HostCommand } from "../../core/commands.ts";
+import type { LibUrls } from "./worker-web.ts";
 
 export { NPM_SETUP } from "../npm.ts";
 
 export interface WebNodeOptions {
-	/** Node's lib/ sources, as bundle-lib.ts writes them. */
-	libUrl: string | URL;
+	/** The files bundle-lib.ts writes: lib.json, lib-more.json and kwtls.bin. */
+	lib: { [file in keyof LibUrls]: string | URL };
 	/** Keep a worker ready for the next program (default true): it starts sooner, for the memory of an idle one. */
 	spare?: boolean;
 }
@@ -29,31 +30,32 @@ interface Started {
 /** The waiting worker by lib/ URL: one for the page, however many kernels it starts. */
 const spares = new Map<string, Started>();
 
-function start(libUrl: string): Started {
+function start(urls: LibUrls): Started {
 	const worker = new Worker(new URL("./worker-web.ts", import.meta.url), { type: "module", name: "unkernel-node" });
 	const s: Started = { worker, failed: false };
 	worker.addEventListener("error", () => (s.failed = true));
-	worker.postMessage({ t: "lib", url: libUrl });
+	worker.postMessage({ t: "lib", urls });
 	return s;
 }
 
-function take(libUrl: string): Worker {
-	const s = spares.get(libUrl);
-	spares.delete(libUrl);
+function take(urls: LibUrls): Worker {
+	const s = spares.get(urls.lib);
+	spares.delete(urls.lib);
 	if (s && !s.failed) return s.worker;
 	s?.worker.terminate();
-	return start(libUrl).worker;
+	return start(urls).worker;
 }
 
 export function nodeCommand(options: WebNodeOptions): HostCommand {
-	const libUrl = new URL(options.libUrl, globalThis.location?.href).href;
+	const href = (url: string | URL) => new URL(url, globalThis.location?.href).href;
+	const urls: LibUrls = { lib: href(options.lib.lib), more: href(options.lib.more), tls: href(options.lib.tls) };
 	const refill = () => {
-		if (options.spare !== false && !spares.has(libUrl)) spares.set(libUrl, start(libUrl));
+		if (options.spare !== false && !spares.has(urls.lib)) spares.set(urls.lib, start(urls));
 	};
 	refill();
 	return createNodeCommand({
 		spawn(): WorkerHandle {
-			const w = take(libUrl);
+			const w = take(urls);
 			refill();
 			let ended: ((code: number | undefined) => void) | undefined;
 			return {

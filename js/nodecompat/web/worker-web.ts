@@ -17,14 +17,35 @@ const scope = globalThis as unknown as {
 const listeners: ((m: any) => void)[] = [];
 const post = scope.postMessage.bind(scope);
 
-let libUrl = "";
+/** Where bundle-lib.ts's files are. */
+export interface LibUrls {
+	lib: string;
+	more: string;
+	tls: string;
+}
+
+let urls: LibUrls;
 let ready: Promise<WebPlatform>;
 
+// The platform takes it from the program's sight.
+const { XMLHttpRequest } = globalThis;
+/** For what a program needs in the middle of a require(). */
+function fetchSync(url: string, type: "json" | "arraybuffer"): any {
+	const r = new XMLHttpRequest();
+	r.open("GET", url, false);
+	r.responseType = type;
+	r.send();
+	if (r.status !== 200) throw new Error(`${url}: HTTP ${r.status}`);
+	return r.response;
+}
+
 async function prepare(): Promise<WebPlatform> {
-	const r = await fetch(libUrl);
-	if (!r.ok) throw new Error(`${libUrl}: HTTP ${r.status}`);
+	const r = await fetch(urls.lib);
+	if (!r.ok) throw new Error(`${urls.lib}: HTTP ${r.status}`);
 	return createWebPlatform({
 		...((await r.json()) as LibBundle),
+		loadMore: () => fetchSync(urls.more, "json"),
+		loadTls: () => new Uint8Array(fetchSync(urls.tls, "arraybuffer")),
 		port: {
 			post: (m, t) => post(m, t ?? []),
 			onMessage: (cb) => void listeners.push(cb),
@@ -43,7 +64,7 @@ async function start(init: InitMessage): Promise<void> {
 scope.addEventListener("message", (e) => {
 	const m = e.data;
 	if (m.t === "lib") {
-		libUrl = m.url;
+		urls = m.urls;
 		ready = prepare();
 		ready.catch(() => {}); // start() tells
 	} else if (m.t === "init") {
