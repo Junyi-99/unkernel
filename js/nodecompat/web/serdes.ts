@@ -171,6 +171,13 @@ export function serdesBinding(types: Record<string, Test>, toBuffer: (bytes: Uin
 			}
 			if (is("isNativeError", o)) return this.#error(o as Error);
 			if (["isPromise", "isWeakMap", "isWeakSet", "isGeneratorObject", "isMapIterator", "isSetIterator"].some((t) => is(t, o)) || o instanceof WeakRef) return this.#refuse(o);
+			// (For messaging.ts; lib/v8.js has no such methods.)
+			const { _isHostObject: isHost, _getWasmModuleId: moduleId } = this as any;
+			if (isHost?.call(this, o)) return this.#host(o);
+			if (moduleId && o instanceof WebAssembly.Module) {
+				this.#tag("w");
+				return this.#varint(moduleId.call(this, o));
+			}
 			this.#tag("o");
 			const n = this.#properties(o, Object.keys(o));
 			this.#tag("{");
@@ -438,6 +445,7 @@ export function serdesBinding(types: Record<string, Test>, toBuffer: (bytes: Uin
 					const b = this.#transferred.get(id) ?? (typeof get === "function" ? get.call(this, id) : undefined);
 					return b ? this.#viewOf(this.#made(b)) : this.#bad();
 				}
+				case "w": return this.#made((this as any)._getWasmModuleFromId?.(this.#uint()) ?? this.#bad());
 				case "r": return this.#error();
 				case "\\": {
 					const id = this.#objects.push(undefined) - 1;

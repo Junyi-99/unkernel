@@ -7,9 +7,16 @@
 // from. No Node or DOM APIs here.
 
 import { createBindings, domainToASCII } from "./bindings.ts";
+import { steppedTimers, type Loop } from "./loop.ts";
+import { compileFunction } from "./engine.ts";
+import { lazyGlobals } from "./globals.ts";
+import { createMessaging, type Messaging } from "./messaging.ts";
+import type { Native, NativeDeps } from "./native/glue.ts";
 
 /** Not one of lib's: the table of options, from C++ (bundle-lib.ts). */
 export const OPTIONS = "internal/nodecompat/options";
+/** And, as JSON, the constants in its bindings by the binding's name. */
+export const CONSTANTS = "internal/nodecompat/constants";
 
 /**
  * The URL module keeps the platform's own classes, so that they are the
@@ -172,6 +179,13 @@ const PLATFORM_MODULES: Record<string, () => unknown> = {
 	"internal/webstreams/queuingstrategies": () => platformClasses("ByteLengthQueuingStrategy", "CountQueuingStrategy"),
 };
 
+/** In Node's own URL module, whose parser is node.wasm's: a class of C++ that few programs use is not to start that for all. */
+const lazyPattern = (source: string): string => {
+	const out = source.replace("const { URLPattern } = internalBinding('url_pattern');", "").replace(/(module\.exports = \{[^}]*?)\n  URLPattern,/, "$1\n  get URLPattern() { return internalBinding('url_pattern').URLPattern; },");
+	if (out.match(/URLPattern/g)?.length !== 2) throw new Error("nodecompat: internal/url is not as expected");
+	return out;
+};
+
 export interface LibDeps {
 	/** The source of lib/<id>.js, or undefined. */
 	source(id: string): string | undefined;
@@ -181,22 +195,28 @@ export interface LibDeps {
 	compile?(code: string, params: string[], filename: string): Function;
 	/** import(), for node:test's files and reporters. ES modules are esm.ts's here, not those of lib's loader. */
 	importModule?(specifier: string, parentURL: string): Promise<unknown>;
+	/** Node's C++ (native/glue.ts), for the bindings of its names: made by the first use of one. */
+	native?: { names: readonly string[]; create(d: Pick<NativeDeps, "require" | "internalBinding" | "value">): Native };
+	/** With `native`: for the ports of worker_threads (messaging.ts). */
+	loop?: Loop;
+	/** The program's name for what threads share by name. */
+	scope?(): string;
 	/** The program's process: lib reads env, platform and nextTick from it. */
 	process: any;
+	/** Bindings of the platform's own (bindings.ts); with 'timers' and 'task_queue', those of its event loop. */
+	bindings: Record<string, object>;
 }
 
 export interface Lib {
 	require(id: string): any;
 	internalBinding(name: string): any;
 	primordials: object;
+	messaging?: Messaging;
 }
 
-/** Taken before the program can have another (platform.ts). */
-const { Function: compileFunction } = globalThis;
-
 export function createLib(d: LibDeps): Lib {
-	observeStreams();
-	const compile = d.compile ?? ((code: string, params: string[], filename: string) => compileFunction(...params, `${code}\n//# sourceURL=${filename}`));
+	if (!d.native) observeStreams();
+	const compile = d.compile ?? ((code: string, params: string[], filename: string) => compileFunction(params, code, filename));
 	const primordials: any = {};
 	const symbols = {};
 	compile(d.source("internal/per_context/primordials")!, ["exports", "primordials", "privateSymbols", "perIsolateSymbols"], "node:internal/per_context/primordials")({}, primordials, symbols, symbols);
@@ -222,7 +242,7 @@ export function createLib(d: LibDeps): Lib {
 			};
 		}
 		if (id === "internal/modules/esm/loader") return { getOrInitializeCascadedLoader: () => ({ import: d.importModule }) };
-		if (Object.hasOwn(PLATFORM_MODULES, id)) {
+		if (!d.native && Object.hasOwn(PLATFORM_MODULES, id)) {
 			m = { exports: PLATFORM_MODULES[id]!() };
 			cache.set(id, m);
 			return m.exports;
@@ -232,10 +252,13 @@ export function createLib(d: LibDeps): Lib {
 		m = { exports: {} };
 		cache.set(id, m);
 		const given: Record<string, unknown> = { exports: m.exports, require, module: m, process: d.process, internalBinding, primordials };
-		if (id === "internal/url") {
+		if (id === "internal/url" && d.native) code = lazyPattern(code);
+		else if (id === "internal/bootstrap/web/exposed-window-or-worker") code = lazyGlobals(code);
+		else if (id === "internal/url") {
 			code += PLATFORM_URL;
 			given.platformToASCII = domainToASCII;
-		}
+		} else if (id === "internal/util") code = code.replace("runInNewContext('this', undefined, { contextName: 'internal' })", "globalThis"); // for a RegExp that nobody changed: there is one realm
+		else if (id === "internal/timers") code = steppedTimers(code);
 		// A module that declares one of these itself gets no parameter of the name.
 		const params = Object.keys(given).filter((n) => !new RegExp(`^(?:const|let)\\s*(?:\\{[^}]*\\b${n}\\b[^}]*\\}|${n}\\b)\\s*=`, "m").test(code));
 		try {
@@ -246,8 +269,38 @@ export function createLib(d: LibDeps): Lib {
 		}
 		return m.exports;
 	};
-	const internalBinding = createBindings(require);
-	// As the bootstrap does: NODE_DEBUG, which util.debuglog() reads.
+	let native: Native | undefined;
+	const hooks = () => internalBinding("async_wrap").forNative;
+	/** What the bootstrap gives C++ (env_properties.h). */
+	const values: Record<string, () => unknown> = {
+		process_object: () => d.process,
+		async_hooks_callback_trampoline: () => hooks().trampoline,
+		async_hooks_init_function: () => hooks().init, async_hooks_before_function: () => hooks().before, async_hooks_after_function: () => hooks().after,
+		async_hooks_destroy_function: () => hooks().destroy, async_hooks_promise_resolve_function: () => hooks().promise_resolve,
+	};
+	const internalBinding = createBindings(require, JSON.parse(d.source(CONSTANTS)!), d.native && ((name) => {
+		if (!d.native!.names.includes(name)) return undefined;
+		native ??= d.native!.create({ require, internalBinding, value: (n) => values[n]?.() });
+		return native.binding(name);
+	}), d.bindings);
+	let messaging: Messaging | undefined;
+	if (d.native) {
+		const perContext: any = {};
+		for (const id of ["domexception", "messageport"])
+			compile(d.source(`internal/per_context/${id}`)!, ["exports", "primordials", "privateSymbols", "perIsolateSymbols"], `node:internal/per_context/${id}`)(perContext, primordials, internalBinding("util").privateSymbols, internalBinding("symbols"));
+		messaging = createMessaging({
+			require, internalBinding, types: internalBinding("types"), loop: d.loop!, nativeType: (o) => native?.typeOf(o), perContext,
+			emitWarning: (text) => d.process.emitWarning(text), scope: d.scope!,
+		});
+		Object.assign(internalBinding("messaging"), messaging.binding);
+		require("internal/worker/js_transferable").setup();
+	}
+	// As the bootstrap does (internal/bootstrap/node): NODE_DEBUG, which util.debuglog() reads, and the event loop.
 	require("internal/util/debuglog").initializeDebugEnv(d.process.env.NODE_DEBUG);
-	return { require, internalBinding, primordials };
+	internalBinding("async_wrap").setupHooks(require("internal/async_hooks").nativeHooks);
+	const { nextTick, runNextTicks } = require("internal/process/task_queues").setupTaskQueue();
+	d.process.nextTick = nextTick;
+	const { processImmediate, processTimers } = require("internal/timers").getTimerCallbacks(runNextTicks);
+	internalBinding("timers").setupTimers(processImmediate, processTimers);
+	return { require, internalBinding, primordials, messaging };
 }

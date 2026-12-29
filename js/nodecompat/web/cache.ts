@@ -25,6 +25,8 @@ export interface Rewritten {
 	body: string;
 }
 
+const { URL } = globalThis; // the program gets another (globals.ts)
+
 /** Sources up to this size are kept by their text. */
 const SMALL = 256 * 1024;
 /** What was looked up ahead is forgotten once the program has run this long without loading. */

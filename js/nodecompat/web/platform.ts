@@ -5,17 +5,25 @@
 // host's process. For a browser's worker (worker-web.ts); nothing here is
 // Node's or the DOM's.
 //
-// Not here yet: ciphers and keys, Brotli, Zstandard, TLS servers, cluster and
-// worker_threads.
+// With node.wasm, Node's own C++ for HTTP, HTTP/2, TLS and crypto
+// (native/build.ts), the runtime has a `nodeLib` and makes nearly all of the
+// program's modules from lib/. Without it there are the stand-ins below.
+//
+// Not here yet: Brotli, Zstandard, and contexts of node:vm.
 
 import { createEsmEngine } from "./esm.ts";
 import { BlockList } from "./blocklist.ts";
 import { createHashes } from "./crypto.ts";
+import { startClock } from "./bindings.ts";
 import { createLib } from "./lib.ts";
+import { createNative } from "./native/glue.ts";
+import { compileFunction, gc, hideBrowser, watchProxies } from "./engine.ts";
+import { exposeGlobals } from "./globals.ts";
 import type { NodeLib } from "../nodelib.ts";
 import { createLoop } from "./loop.ts";
 import { createGuestTls } from "./tls.ts";
-import type { Platform, Port } from "../runtime.ts";
+import { createThreads, runThread, type ThreadExit, type ThreadStart } from "./threads.ts";
+import type { InitMessage, Platform, Port } from "../runtime.ts";
 
 /** What bundle-lib.ts writes as lib.json. */
 export interface LibBundle {
@@ -25,6 +33,10 @@ export interface LibBundle {
 	versions: Record<string, string>;
 	/** The ids of its other modules. */
 	more: string[];
+	/** process.config. */
+	config: object;
+	/** What internalBinding() has from node.wasm; empty where that was not built. */
+	native: string[];
 }
 
 export interface WebPlatformOptions extends LibBundle {
@@ -32,6 +44,8 @@ export interface WebPlatformOptions extends LibBundle {
 	loadMore(): Record<string, string>;
 	/** The guest's TLS client (kwtls.zig), empty if it was not built. */
 	loadTls(): Uint8Array;
+	/** node.wasm (native/build.ts), asked for by the first use of a binding that it has. */
+	loadNative(): WebAssembly.Module;
 	/** The channel to the host. */
 	port: Port;
 }
@@ -39,8 +53,12 @@ export interface WebPlatformOptions extends LibBundle {
 export interface WebPlatform {
 	platform: Platform;
 	port: Port;
-	/** The program starts now: the platform may have been ready, and waiting, for long. */
-	begin(): void;
+	/** This is a thread of a program, which starts when its parent says how. */
+	beginThread(start: ThreadStart, run: (port: Port, init: InitMessage) => void): void;
+	/** A thread that this one started is over. */
+	threadExited(m: ThreadExit): void;
+	/** The program starts now, by this: the platform may have been ready, and waiting, for long. */
+	begin(program: () => void): void;
 }
 
 /**
@@ -58,11 +76,21 @@ const PRELOAD = [
 const FROM_LIB = new Set([
 	"assert", "assert/strict", "async_hooks", "buffer", "console", "diagnostics_channel", "events", "path", "path/posix", "path/win32",
 	"punycode", "querystring", "readline", "readline/promises", "stream", "stream/promises", "stream/web", "stream/consumers",
-	"string_decoder", "url", "util", "util/types", "sys", "v8",
+	"string_decoder", "timers", "timers/promises", "url", "util", "util/types", "sys", "v8",
 ]);
+/** And on those of node.wasm. */
+const FROM_NATIVE = ["crypto", "perf_hooks", "worker_threads"];
 
 /** The engine's own, for the code of files: the program gets another (see below). */
-const { Function: compileFunction } = globalThis;
+const { Function: EngineFunction } = globalThis;
+
+/** Where an error was made, by its stack, with that line of the file. */
+function sourcePositions(e: any, source: (file: string) => string | undefined) {
+	const m = /^\s+at (?:.* \()?file:\/\/([^:]*):(\d+):(\d+)\)?$/m.exec(typeof e?.stack === "string" ? e.stack.split("\n    at ", 2).join("\n    at ") : "");
+	if (!m) return undefined;
+	const file = decodeURIComponent(m[1]!), sourceLine = source(file)?.split("\n", Number(m[2]))[Number(m[2]) - 1];
+	return sourceLine === undefined ? undefined : { __proto__: null, sourceLine, scriptResourceName: file, lineNumber: Number(m[2]), startColumn: Number(m[3]) - 1 };
+}
 
 export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	const g = globalThis as any;
@@ -72,12 +100,16 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		for (const f of list ?? []) f(...a);
 		return !!list?.length;
 	};
-	const loop = createLoop((e) => {
-		if (!emit("uncaughtException", e)) throw e;
-	});
+	/** An error nobody caught. */
+	const uncaught = (e: unknown, fromPromise = false): void => {
+		if (real._fatalException) real._fatalException(e, fromPromise); // setupProcess()'s, where the program has Node's own process
+		else if (!emit("uncaughtException", e)) throw e;
+	};
+	const loop = createLoop(uncaught);
 	/** Where the program's process takes what lib/ warns about (runtime.ts). */
 	let takeWarning: ((...a: any[]) => void) | undefined;
-	let started = performance.now();
+	const clock = g.performance;
+	let started = clock.now();
 	let begun = false;
 	// To block for ever is how a worker stops where it stands: the host ends it on the "exit" it was sent.
 	const stop = (): never => {
@@ -88,21 +120,25 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		const ns = hrtime.bigint() - (prev ? BigInt(prev[0]) * 1000000000n + BigInt(prev[1]) : 0n);
 		return [Number(ns / 1000000000n), Number(ns % 1000000000n)];
 	};
-	hrtime.bigint = () => BigInt(Math.round(performance.now() * 1e6));
+	hrtime.bigint = () => BigInt(Math.round(clock.now() * 1e6));
 
 	// Asked now: the runtime puts the program's own navigator in place, which asks os.
 	const cores: number = g.navigator?.hardwareConcurrency ?? 1;
+	const hasNative = o.native.length > 0;
 	const real: any = {
 		// lib/ asks this process: the program's directory and environment, once the runtime has set its own.
 		get env() {
 			return g.process !== real && g.process?.env ? g.process.env : {};
 		},
 		cwd: () => (g.process !== real ? g.process?.cwd?.() : undefined) ?? "/",
-		argv: [], execArgv: [], platform: "linux", arch: "arm64", features: {}, release: { name: "node" },
+		argv: [], execArgv: [], platform: "linux", arch: "arm64", release: { name: "node" }, config: o.config,
+		features: {
+			inspector: false, debug: false, uv: true, ipv6: true, tls_alpn: hasNative, tls_sni: hasNative, tls_ocsp: hasNative, tls: hasNative,
+			openssl_is_boringssl: false, cached_builtins: true, require_module: true, quic: false, typescript: false,
+		},
 		version: o.version, versions: o.versions, exitCode: undefined,
-		nextTick: loop.nextTick,
 		hrtime,
-		uptime: () => (performance.now() - started) / 1000,
+		uptime: () => (clock.now() - started) / 1000,
 		memoryUsage: Object.assign(() => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }), { rss: () => 0 }),
 		cpuUsage: () => ({ user: 0, system: 0 }),
 		resourceUsage: () => ({}),
@@ -118,34 +154,55 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 			emit("exit", code ?? real.exitCode ?? 0);
 			stop();
 		},
+		reallyExit: stop,
+	};
+	/** The parts of 'process_methods' that are the engine's: what a browser tells of its memory, and time for that of a processor. */
+	const heapUsed = (): number[] => {
+		const m = clock.memory;
+		return m ? [m.totalJSHeapSize, m.totalJSHeapSize, m.usedJSHeapSize, 0, 0] : [0, 0, 0, 0, 0];
+	};
+	const cpu = (to: Float64Array) => void (to[0] = Math.round((clock.now() - started) * 1000));
+	const processMethods = {
+		cpuUsage: cpu, threadCpuUsage: cpu, resourceUsage: cpu,
+		memoryUsage: (to: Float64Array) => to.set(heapUsed()), rss: () => heapUsed()[0]!,
+		constrainedMemory: () => 0, availableMemory: () => clock.memory?.jsHeapSizeLimit ?? 2 ** 31,
+		getActiveResourcesInfo: () => Object.entries(loop.waiting()).flatMap(([name, n]) => new Array(n).fill(name)),
 	};
 
+	/** In a thread: tells the page that it is over. */
+	let leave: ((code: number) => never) | undefined;
 	// The program's own module, while its top-level await is not over.
 	let unsettled = false;
 	// Nothing left to wait for: as Node, "beforeExit", and "exit" if that asked for nothing more.
 	let before = false;
+	const exitCode = (): number | undefined => (fields[2] ? fields[1] : real.exitCode);
 	loop.onIdle(() => {
 		if (!begun) return;
 		if (!before) {
 			before = true;
-			emit("beforeExit", real.exitCode ?? 0);
+			real.emit("beforeExit", exitCode() ?? 0);
 			loop.portRef(false);
 		} else {
 			if (unsettled) g.process.emit("warning", Object.assign(new Error("Detected unsettled top-level await"), { name: "Warning" }));
-			emit("exit", real.exitCode ?? (unsettled ? 13 : 0));
+			fields[0] = 1; // process._exiting
+			real._exiting = true;
+			const code = exitCode() ?? (unsettled ? 13 : 0);
+			real.emit("exit", code);
+			leave?.(Number(exitCode() ?? code));
 		}
 	});
-	const port: Port = {
-		post: o.port.post,
-		onMessage: (cb) => o.port.onMessage((m) => {
+	const portOn = (to: Port): Port => ({
+		post: to.post,
+		onMessage: (cb) => to.onMessage((m) => {
 			before = false;
-			cb(m);
+			loop.enter(() => cb(m));
 		}),
 		ref: (on) => {
 			if (on) before = false;
 			loop.portRef(on);
 		},
-	};
+	});
+	const port = portOn(o.port);
 
 	// Node has none of these, and a library that sees them takes the program for a page's: axios then goes by
 	// XMLHttpRequest, on the browser's network and its CORS rules instead of the guest's.
@@ -153,54 +210,55 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	// By this lib knows an EventTarget (events.setMaxListeners of an AbortSignal); the subclasses inherit it.
 	g.EventTarget[Symbol.for("nodejs.event_target")] = true;
 	// Node's performance has this and a browser's does not; the undici that packages bundle calls it after each request.
-	g.performance.markResourceTiming ??= () => {};
-	g.setTimeout = loop.setTimeout;
-	g.setInterval = loop.setInterval;
-	g.setImmediate = loop.setImmediate;
-	g.clearTimeout = g.clearInterval = g.clearImmediate = loop.clear;
+	clock.markResourceTiming ??= () => {};
 	// What the browser reports of a throw or a rejection nobody caught.
 	g.addEventListener?.("error", (e: any) => {
-		if (emit("uncaughtException", e.error ?? e.message)) e.preventDefault();
+		e.preventDefault();
+		loop.enter(() => uncaught(e.error ?? e.message));
 	});
 	g.addEventListener?.("unhandledrejection", (e: any) => {
-		if (emit("unhandledRejection", e.reason, e.promise)) e.preventDefault();
+		e.preventDefault();
+		loop.rejected(false, e.promise, e.reason);
 	});
+	g.addEventListener?.("rejectionhandled", (e: any) => loop.rejected(true, e.promise, e.reason));
 
 	const others = new Set(o.more);
 	let more: Record<string, string> | undefined;
 	const source = (id: string): string | undefined => o.sources[id] ?? (others.has(id) ? (more ??= o.loadMore())[id] : undefined);
-	const lib = createLib({ source, exists: (id) => id in o.sources || others.has(id), process: real, importModule: (specifier, parentURL) => esm.dynamicImport(specifier, parentURL) });
-	const fsLib: NodeLib = {
+	let scope = "";
+	const lib = createLib({ loop, scope: () => scope, source, exists: (id) => id in o.sources || others.has(id), process: real, importModule: (specifier, parentURL) => esm.dynamicImport(specifier, parentURL),
+		bindings: { ...loop.bindings, process_methods: processMethods, errors: { triggerUncaughtException: uncaught } },
+		native: hasNative ? {
+			names: o.native,
+			create: (d) => createNative({
+				...d, module: o.loadNative(), later: loop.later, timer: loop.timer, uncaught, emitWarning: (...a) => real.emitWarning(...a),
+				stderr: (text) => real._rawDebug?.(text.replace(/\n$/, "")),
+				aborted(why): never {
+					uncaught(new Error(`nodecompat: node.wasm: ${why}`));
+					return stop();
+				},
+			}),
+		} : undefined,
+	});
+	// What C++ keeps of process.exitCode and process._exiting.
+	const fields = real[lib.internalBinding("util").privateSymbols.exit_info_private_symbol] = new Int32Array(3);
+	const nodeLib: NodeLib = {
 		source: (id) => source(id)!,
 		require: (id) => lib.require(id),
 		internalBinding: lib.internalBinding,
 		primordials: lib.primordials,
-		compile: (code, params, filename) => compileFunction(...params, `${code}\n//# sourceURL=${filename}`),
+		compile: (code, params, filename) => compileFunction(params, code, filename),
 	};
+	if (hasNative) {
+		hideBrowser();
+		for (const name of ["process", "global", "Buffer"]) Object.defineProperty(g, name, { value: undefined, writable: true, enumerable: name === "global", configurable: true });
+	}
 	g.Buffer = lib.require("buffer").Buffer;
-
-	const timers = {
-		setTimeout: loop.setTimeout, setInterval: loop.setInterval, setImmediate: loop.setImmediate,
-		clearTimeout: loop.clear, clearInterval: loop.clear, clearImmediate: loop.clear,
-	};
-	const later = (make: (done: (v?: unknown) => void) => unknown) => (value: unknown, signal?: AbortSignal) =>
-		new Promise((resolve, reject) => {
-			if (signal?.aborted) return reject(abortError(signal));
-			const t = make(() => resolve(value));
-			signal?.addEventListener("abort", () => {
-				loop.clear(t);
-				reject(abortError(signal));
-			}, { once: true });
-		});
-	const abortError = (s: AbortSignal) => Object.assign(new Error("The operation was aborted", { cause: s.reason }), { name: "AbortError", code: "ABORT_ERR" });
-	const timersPromises = {
-		setTimeout: (ms?: number, value?: unknown, opts?: any) => later((d) => loop.setTimeout(d, ms))(value, opts?.signal),
-		setImmediate: (value?: unknown, opts?: any) => later((d) => loop.setImmediate(d))(value, opts?.signal),
-		async *setInterval(ms?: number, value?: unknown, opts?: any) {
-			for (;;) yield await later((d) => loop.setTimeout(d, ms))(value, opts?.signal);
-		},
-		scheduler: { wait: (ms: number, opts?: any) => later((d) => loop.setTimeout(d, ms))(undefined, opts?.signal), yield: () => later((d) => loop.setImmediate(d))(undefined) },
-	};
+	Object.assign(g, (({ setTimeout, setInterval, setImmediate, clearTimeout, clearInterval, clearImmediate }) => ({ setTimeout, setInterval, setImmediate, clearTimeout, clearInterval, clearImmediate }))(lib.require("timers")));
+	if (hasNative) {
+		exposeGlobals(lib);
+		watchProxies();
+	}
 
 	const refusing = (module: string, names: string) => Object.fromEntries(names.split(" ").map((name) => [name, function () {
 		throw Object.assign(new Error(`nodecompat: ${module}.${name} is not available in the browser`), { code: "ERR_UNSUPPORTED_OPERATION" });
@@ -212,8 +270,6 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		repl: () => refusing("repl", "REPLServer Recoverable start"),
 		trace_events: () => refusing("trace_events", "createTracing getEnabledCategories"),
 		wasi: () => refusing("wasi", "WASI"),
-		timers: () => ({ ...timers, promises: timersPromises }),
-		"timers/promises": () => timersPromises,
 		perf_hooks: () => ({
 			performance: globalThis.performance, PerformanceObserver: (globalThis as any).PerformanceObserver,
 			// Nothing here can measure the delay: a histogram that stays empty.
@@ -247,7 +303,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		// What the runtime's net, dns and http (http.ts) take from the platform's.
 		net: () => {
 			const { isIP, isIPv4, isIPv6 } = lib.require("internal/net");
-			return { isIP, isIPv4, isIPv6, BlockList };
+			return { isIP, isIPv4, isIPv6, BlockList: hasNative ? lib.require("internal/blocklist").BlockList : BlockList };
 		},
 		http: () => ({
 			METHODS: "ACL BIND CHECKOUT CONNECT COPY DELETE GET HEAD LINK LOCK M-SEARCH MERGE MKACTIVITY MKCALENDAR MKCOL MOVE NOTIFY OPTIONS PATCH POST PROPFIND PROPPATCH PURGE PUT QUERY REBIND REPORT SEARCH SOURCE SUBSCRIBE TRACE UNBIND UNLINK UNLOCK UNSUBSCRIBE".split(" "),
@@ -267,7 +323,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 			const refused = refusing("crypto", "argon2 argon2Sync checkPrime checkPrimeSync createCipheriv createDecipheriv createDiffieHellman createDiffieHellmanGroup createECDH createMac createPrivateKey createPublicKey createSecretKey createSign createVerify diffieHellman generatePrime generatePrimeSync getCipherInfo getDiffieHellman hkdf hkdfSync parsePKCS12 pbkdf2 pbkdf2Sync generateKeyPair generateKeyPairSync generateKey generateKeySync privateDecrypt privateEncrypt publicDecrypt publicEncrypt scrypt scryptSync sign setEngine setFips verify encapsulate decapsulate Certificate Cipheriv Decipheriv DiffieHellman DiffieHellmanGroup ECDH KeyObject Sign Verify X509Certificate");
 			return {
 				...refused,
-				...createHashes(Buffer, lib.require("stream").Transform, loop.nextTick),
+				...createHashes(Buffer, lib.require("stream").Transform, real.nextTick),
 				getHashes: () => ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"], getCiphers: () => [], getCurves: () => [], getMacs: () => [], getFips: () => 0, constants: {},
 				timingSafeEqual: (a: ArrayBufferView, b: ArrayBufferView) => {
 					if (a.byteLength !== b.byteLength) throw Object.assign(new RangeError("Input buffers must have the same byte length"), { code: "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH" });
@@ -282,7 +338,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 				randomBytes: (n: number, cb?: Function) => {
 					const b = fill(Buffer.allocUnsafe(n));
 					if (!cb) return b;
-					loop.nextTick(cb, null, b);
+					real.nextTick(cb, null, b);
 				},
 				randomInt: (min: number, max?: number, cb?: Function) => {
 					if (typeof max === "function") [cb, max] = [max, undefined];
@@ -295,7 +351,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 						x = w[0]! * 65536 + (w[1]! & 0xffff);
 					} while (x >= limit);
 					if (!cb) return min + (x % range);
-					loop.nextTick(cb, null, min + (x % range));
+					real.nextTick(cb, null, min + (x % range));
 				},
 			};
 		},
@@ -303,6 +359,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		// what cannot be decoded. Zstd's stays (failing when used): undici binds it as it loads.
 		zlib: () => {
 			const zlib = lib.require("zlib");
+			if (hasNative) return zlib;
 			const out = Object.create(Object.getPrototypeOf(zlib), Object.getOwnPropertyDescriptors(zlib));
 			for (const name of Object.keys(out))
 				if (name === "createBrotliCompress" || name === "createBrotliDecompress") Object.defineProperty(out, name, { value: undefined, enumerable: true, configurable: true, writable: true });
@@ -327,8 +384,9 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		},
 	};
 	const cache = new Map<string, unknown>();
+	const fromLib = new Set([...FROM_LIB, ...hasNative ? FROM_NATIVE : []]);
 	const require = (name: string): any => {
-		if (FROM_LIB.has(name)) return lib.require(name);
+		if (fromLib.has(name)) return lib.require(name);
 		let m = cache.get(name);
 		if (m === undefined) {
 			const make = own[name];
@@ -374,7 +432,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	});
 	const importFrom = (file: string) => (specifier: unknown, options?: unknown) => esm.dynamicImport(specifier, `file://${encodeURI(file)}`, options);
 	const compile = (code: string, params: string[], filename: string): Function =>
-		compileFunction("__kw_import", `return function(${params.join(",")}){${esm.rewriteImports(code)}\n}\n//# sourceURL=file://${encodeURI(filename)}`)(importFrom(filename));
+		compileFunction(["__kw_import"], `return function(${params.join(",")}){${esm.rewriteImports(code)}\n}`, `file://${encodeURI(filename)}`)(importFrom(filename));
 
 	// import() in what a program compiles itself: CommonJS packages keep it from their transpiler with
 	// new Function("s", "return import(s)"). The engine's own would ask the browser for the file.
@@ -385,7 +443,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		g.__kw_import ??= importFrom(g.process.argv[1] ?? `${g.process.cwd()}/[eval]`);
 		return [...args.slice(0, -1), text];
 	};
-	g.Function = compileFunction.prototype.constructor = new Proxy(compileFunction, {
+	g.Function = EngineFunction.prototype.constructor = new Proxy(EngineFunction, {
 		apply: (f, self, args) => Reflect.apply(f, self, led(args)),
 		construct: (f, args, target) => Reflect.construct(f, led(args), target === g.Function ? f : target),
 	});
@@ -415,8 +473,10 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 			receiveMessageOnPort: () => undefined,
 		};
 	};
+	const threads = createThreads({ lib, loop, post: o.port.post, env: () => real.env });
 	const platform: Platform = {
-		noWorkers,
+		...hasNative ? { nodeLib, bare: true } : { fsLib: nodeLib },
+		...hasNative ? { threads } : { noWorkers },
 		tls,
 		require, process: real, version: o.version, versions: o.versions, compile,
 		runScript: (code) => {
@@ -425,7 +485,17 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		},
 		registerHooks: esm.registerHooks,
 		onWarning: (cb) => void (takeWarning = cb),
-		useModuleFiles: esm.useFiles, fsLib,
+		useModuleFiles(files) {
+			esm.useFiles(files);
+			lib.internalBinding("errors").getErrorSourcePositions = (e: unknown) => sourcePositions(e, files.source);
+		},
+		useOptions(binding: any) {
+			// (There are no frames of V8's to keep an async context in.)
+			const values = binding.getCLIOptionsValues();
+			lib.internalBinding("options").getCLIOptionsValues = () => ({ ...values, "--async-context-frame": false });
+			if (hasNative && values["--expose-gc"]) Object.defineProperty(g, "gc", { value: gc, writable: true, enumerable: false, configurable: true });
+			lib.require("internal/options").refreshOptions();
+		},
 		importEsm: (url) => {
 			unsettled = true;
 			return esm.importEsm(url).finally(() => (unsettled = false));
@@ -433,11 +503,33 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		requireEsm: (file) => esm.requireEsm(`file://${encodeURI(file)}`),
 	};
 	for (const id of PRELOAD) if (o.sources[id] !== undefined) lib.require(id);
+	const begin = (program: () => void): void => {
+		begun = true;
+		started = clock.now();
+		startClock();
+		loop.enter(program);
+	};
 	return {
 		platform, port,
-		begin() {
-			begun = true;
-			started = performance.now();
+		begin,
+		threadExited: threads.exited,
+		beginThread(start, run) {
+			leave = (code) => {
+				o.port.post({ t: "exit", code }, []);
+				return stop();
+			};
+			platform.env = (vars) => ({ ...start.env, ...vars });
+			begin(() => runThread({
+				lib, real, start, leave: leave!,
+				run({ init, hostPort }) {
+					hostPort.start();
+					run(portOn({
+						post: (m, t) => hostPort.postMessage(m, (t ?? []) as Transferable[]),
+						onMessage: (cb) => hostPort.addEventListener("message", (e) => cb(e.data)),
+						ref() {},
+					}), init);
+				},
+			}));
 		},
 	};
 }

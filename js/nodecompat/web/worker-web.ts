@@ -7,6 +7,7 @@
 
 import { createWebPlatform, type LibBundle, type WebPlatform } from "./platform.ts";
 import { run, type InitMessage } from "../runtime.ts";
+import type { ThreadStart } from "./threads.ts";
 
 /** The dedicated worker's global (the page's tsconfig has no webworker lib). */
 const scope = globalThis as unknown as {
@@ -22,8 +23,11 @@ export interface LibUrls {
 	lib: string;
 	more: string;
 	tls: string;
+	native: string;
 }
 
+/** node.wasm, from the worker that was first to need it. */
+let native: WebAssembly.Module | undefined;
 let urls: LibUrls;
 let ready: Promise<WebPlatform>;
 
@@ -46,6 +50,10 @@ async function prepare(): Promise<WebPlatform> {
 		...((await r.json()) as LibBundle),
 		loadMore: () => fetchSync(urls.more, "json"),
 		loadTls: () => new Uint8Array(fetchSync(urls.tls, "arraybuffer")),
+		loadNative() {
+			if (!native) post({ t: "native", module: (native = new WebAssembly.Module(fetchSync(urls.native, "arraybuffer"))) }, []); // for the next worker
+			return native;
+		},
 		port: {
 			post: (m, t) => post(m, t ?? []),
 			onMessage: (cb) => void listeners.push(cb),
@@ -54,11 +62,11 @@ async function prepare(): Promise<WebPlatform> {
 	});
 }
 
-async function start(init: InitMessage): Promise<void> {
+async function start(init: InitMessage | ThreadStart): Promise<void> {
 	// What failed while nobody waited (the network was away) gets another try.
 	const web = await ready.catch(prepare);
-	web.begin();
-	run(web.port, init, web.platform);
+	if (init.t === "thread") web.beginThread(init, (port, own) => run(port, own, web.platform));
+	else web.begin(() => run(web.port, init, web.platform));
 }
 
 scope.addEventListener("message", (e) => {
@@ -67,10 +75,13 @@ scope.addEventListener("message", (e) => {
 		urls = m.urls;
 		ready = prepare();
 		ready.catch(() => {}); // start() tells
-	} else if (m.t === "init") {
+	} else if (m.t === "native") native ??= m.module;
+	else if (m.t === "wk-exit") ready.then((web) => web.threadExited(m));
+	else if (m.t === "init" || m.t === "thread") {
 		start(m).catch((err) => {
-			post({ t: "out", fd: 2, data: new TextEncoder().encode(`nodecompat: ${err?.stack ?? err}\n`) }, []);
-			post({ t: "exit", code: 70 }, []);
+			const why = `nodecompat: ${err?.stack ?? err}`;
+			if (m.t === "init") post({ t: "out", fd: 2, data: new TextEncoder().encode(`${why}\n`) }, []);
+			post({ t: "exit", code: 70, error: why }, []);
 		});
 	} else for (const cb of listeners) cb(m);
 });

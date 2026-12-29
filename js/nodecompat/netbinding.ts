@@ -46,7 +46,7 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 	const { setImmediate } = d.builtin("timers") as typeof import("node:timers");
 	const { owner_symbol } = (d.lib.require("internal/async_hooks") as any).symbols as { owner_symbol: symbol };
 	const uv = uvErrno(d.lib);
-	const { nodeTiming } = (d.builtin("perf_hooks") as typeof import("node:perf_hooks")).performance;
+	const nodeTiming = d.lib.require("internal/perf/nodetiming") as any;
 	/**
 	 * Which turn the event loop is in. The host's messages come in one as long as
 	 * there are any, also the answers to what the program just wrote; libuv asks

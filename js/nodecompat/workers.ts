@@ -125,7 +125,7 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 		const post = port.postMessage;
 		port.postMessage = (m: any, transfer: any[] = []) => {
 			if (m.type !== "loadScript") return post.call(port, m, transfer);
-			const hostCh = new MessageChannel(), dataCh = new MessageChannel(), unused = new MessageChannel();
+			const hostCh: MessageChannel = plat.threads!.channel?.() ?? new MessageChannel(), dataCh = new MessageChannel(), unused = new MessageChannel();
 			const sab = new SharedArrayBuffer(16 + CHANNEL);
 			const cwdSeen = Atomics.load(m.cwdCounter as Uint32Array, 0);
 			const boot: WorkerBoot = {

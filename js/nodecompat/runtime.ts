@@ -78,6 +78,13 @@ export interface Platform {
 	nodeLib?: import("./nodelib.ts").NodeLib;
 	/** Node's own lib/ for nodefs.ts alone, where there is no `nodeLib` (a platform that cannot run Node's http). */
 	fsLib?: import("./nodelib.ts").NodeLib;
+	/**
+	 * Under `nodeLib` there is only the JavaScript engine, without what V8 gives Node beside it: no loaders of
+	 * ES modules, contexts, inspector or trace events.
+	 */
+	bare?: boolean;
+	/** The options of the program (options.ts), for the modules of the platform's own lib/. */
+	useOptions?: (binding: Record<string, unknown>) => void;
 	require(name: string): any;
 	/** Compile a function body (vm.compileFunction where there is one). */
 	compile?: (code: string, params: string[], filename: string) => Function;
@@ -105,7 +112,10 @@ export interface Platform {
 	/** node:tls, where the platform has none that works on the guest's sockets (web/tls.ts). */
 	tls?: (deps: { fs: any; spawn(file: string, args: string[], options: object): any; env(): Record<string, string | undefined> }) => any;
 	/** worker_threads: the platform's threads, which run this runtime (disarm.ts; the program's Workers start them, workers.ts). */
-	threads?: Pick<typeof import("./disarm.ts"), "startThread" | "invalidOptions">;
+	threads?: Pick<typeof import("./disarm.ts"), "startThread" | "invalidOptions"> & {
+		/** Where the program's MessageChannel is not one that a thread and the host can have the ends of. */
+		channel?(): MessageChannel;
+	};
 }
 
 /** Modules that are the platform's as they are: they do not touch what belongs to the guest. */
@@ -575,6 +585,9 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		},
 	});
 	const { given } = options;
+	plat.useOptions?.(options.binding());
+	/** Node's own module loaders can run here. */
+	const loaders = !!plat.nodeLib && !plat.bare && env.NODECOMPAT_LOADER !== "own";
 	const needs = plat.engine && !options.failed && !init.worker && !init.again ? engineNeeds(options, plat.engine.heapLimit) : undefined;
 	// The host ends this worker, and starts one that is as the options say.
 	if (needs) return port.post({ t: "again", needs });
@@ -784,7 +797,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			if (name === "os") return deps ? modules!.get(name) : osModule();
 			if (name === "tty") return deps ? modules!.get(name) : ttyModule();
 			if (name === "module" && !nodeLoader) return ModuleApi;
-			if ((name === "trace_events" || name === "repl") && !plat.nodeLib) return refusedModule(name);
+			if ((name === "trace_events" || name === "repl") && (!plat.nodeLib || plat.bare)) return refusedModule(name);
 			if (name === "worker_threads" && plat.noWorkers) return workerThreads ??= plat.noWorkers();
 			if (isPlatforms(name)) return plat.require(name);
 			if (exposed && name.startsWith("internal/")) return internals()?.get(name);
@@ -807,7 +820,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			workerBinding: (native) => createWorkerBinding({ plat, init, proc, cwd: getCwd, port, allowed: () => permission?.check("worker"), trace: () => tracing?.log() }, native),
 			traceBinding: (internalBinding) => trace(internalBinding).binding, exposeGc: plat.engine?.exposeGc,
 			port, inspect: inspectable,
-		}, [...plat.nodeLib && env.NODECOMPAT_LOADER !== "own" ? [loaderSpec((id) => nodeLoader!.require(id))] : [], ...MODULES.filter((m) => (!m.option || given(m.option)) && (!m.native || plat.nodeLib))]);
+		}, [...loaders ? [loaderSpec((id) => nodeLoader!.require(id))] : [], ...MODULES.filter((m) => (!m.option || given(m.option)) && (!m.native || plat.nodeLib))]);
 		internalOf = (id) => modules?.load(id);
 		if (modules && !isNode) Object.defineProperties(proc, processProperties(modules.load, modules.internalBinding));
 		/** Whether a module is the platform's own (one that has no `nodeLib` keeps its own of those made here too). */
@@ -893,9 +906,9 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		};
 		// Node's own loaders where the platform can run them; the one written here elsewhere, or with
 		// NODECOMPAT_LOADER=own in the environment (to compare the two).
-		if (plat.nodeLib && env.NODECOMPAT_LOADER !== "own") {
+		if (loaders) {
 			nodeLoader = createNodeLoader({
-				lib: plat.nodeLib, path: path.posix, arch: real.arch, stderr: writeErr, ...loadersBridge, load: modules!.load, builtin, process: proc, option: options.option,
+				lib: plat.nodeLib!, path: path.posix, arch: real.arch, stderr: writeErr, ...loadersBridge, load: modules!.load, builtin, process: proc, option: options.option,
 				missing: (name) => (/^(_stream_.+|sys|sea)$/.test(name) ? plat.require(name) : refusedModule(name)),
 			});
 			return { ...common, builtin: nodeLoader.builtin, own: undefined };
@@ -1204,7 +1217,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const main = () => {
 		prepare();
 		if (init.worker?.doEval === "data-url") own!.importMain(evalCode!);
-		else if (repl && plat.nodeLib) loader.internal("internal/main/repl");
+		else if (repl && plat.nodeLib && !plat.bare) loader.internal("internal/main/repl");
 		else if (repl) {
 			writeErr("node: no script given (the interactive REPL is not available on this platform)\n");
 			quit(9, isNode);
@@ -1221,7 +1234,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		}
 	};
 	guarded(() => {
-		if (plat.nodeLib && (given("--trace-event-categories") || init.worker?.trace)) {
+		if (plat.nodeLib && !plat.bare && (given("--trace-event-categories") || init.worker?.trace)) {
 			if (given("--trace-event-categories")) loader.internal("internal/util/debuglog").initializeDebugEnv(env.NODE_DEBUG);
 			loader.internal("internal/trace_events_async_hooks"); // asks for the binding, in any thread
 			tracing!.start();

@@ -1,167 +1,266 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// What libuv does for a Node program and a browser's worker does not: timers
-// that can be ref'd and unref'd, setImmediate and nextTick, and knowing
-// when nothing is left to wait for, so the process ends. Counted are the
-// ref'd timers and immediates, and the port (the runtime's hold() on what
-// it waits for from the guest). A promise of the browser's own (WebCrypto,
-// say) is not seen.
+// The event loop of a program in a browser's worker. Timers, immediates and
+// nextTick are Node's own (lib/internal/timers, internal/process/task_queues);
+// here is what they get from C++ and libuv, internalBinding 'timers' and
+// 'task_queue', and knowing when nothing is left to wait for, so that the
+// process ends. Counted are the ref'd timers and immediates, what the native
+// bindings have in work, and the port (the runtime's hold() on what it waits
+// for from the guest). A promise of the browser's own (WebCrypto, say) is not
+// seen.
+//
+// Every callback comes through enter(), which runs the ticks after it, as
+// C++ does (InternalCallbackScope). What JavaScript cannot do is run the
+// microtasks: they come when the browser's turn ends. So one turn runs one
+// timer or immediate, where Node runs all that are due with the microtasks
+// between them, and a tick asked for in a microtask runs in the next turn,
+// after all microtasks as in Node.
 
 export interface Loop {
-	setTimeout(fn: Function, ms?: number, ...args: unknown[]): Timer;
-	setInterval(fn: Function, ms?: number, ...args: unknown[]): Timer;
-	setImmediate(fn: Function, ...args: unknown[]): Timer;
-	clear(t: unknown): void;
-	nextTick(fn: Function, ...args: unknown[]): void;
+	/** internalBinding(name) for lib/. */
+	bindings: Record<"timers" | "task_queue" | "signal_wrap" | "performance", object>;
+	/** Run it as a callback of the event loop. */
+	enter(fn: () => void): void;
+	/** enter() in a later turn, which the program waits for if `ref`. */
+	later(fn: () => void, ref: boolean, turns?: number): void;
+	/** enter() after some milliseconds and then every `repeat`, until what this returns is called; the program does not wait for it. */
+	timer(fn: () => void, after: number, repeat: number): () => void;
+	/** So many more (or fewer) things that the program waits for. */
+	hold(n: number): void;
+	/** A promise was rejected without a handler, or got one after it was told of. */
+	rejected(handled: boolean, promise: Promise<unknown>, reason: unknown): void;
 	/** The port waits for an answer, or no longer does. */
 	portRef(on: boolean): void;
 	/** Called each time there is nothing left to wait for. */
 	onIdle(fn: () => void): void;
+	/** How many timers and immediates keep the program running. */
+	waiting(): { Timeout: number; Immediate: number };
 }
 
-export interface Timer {
-	ref(): Timer;
-	unref(): Timer;
-	hasRef(): boolean;
-	refresh(): Timer;
-	close(): Timer;
-	[Symbol.toPrimitive](): number;
-}
+const kHasTickScheduled = 0, kHasRejectionToWarn = 1;
+const kCount = 0, kRefCount = 1, kHasOutstanding = 2;
+
+/** lib/internal/timers, for step(): where Node's runs microtasks, its functions stop. */
+export const steppedTimers = (source: string): string => {
+	const out = source
+		.replace("function processImmediate(", "function* processImmediate(")
+		.replace("function processTimers(", "function* processTimers(")
+		.replace("function listOnTimeout(", "function* listOnTimeout(")
+		.replace("listOnTimeout(list, now);", "yield* listOnTimeout(list, now);")
+		.replaceAll(/^(\s+)runNextTicks\(\);$/gm, "$1yield;");
+	if (out.match(/function\* /g)?.length !== 3 || out.match(/^\s+yield;$/gm)?.length !== 3 || !out.includes("yield* listOnTimeout")) throw new Error("nodecompat: internal/timers is not as expected");
+	return out;
+};
 
 /** @param report what a callback threw: the process's uncaughtException. */
 export function createLoop(report: (e: unknown) => void): Loop {
-	// The worker's own, taken before the globals are replaced with these.
-	const native = { setTimeout: globalThis.setTimeout.bind(globalThis), clearTimeout: globalThis.clearTimeout.bind(globalThis), queueMicrotask: globalThis.queueMicrotask.bind(globalThis) };
-	let refs = 0;
-	let port = false;
+	// The worker's own, taken before the globals are replaced with Node's.
+	const native = { setTimeout: globalThis.setTimeout.bind(globalThis), clearTimeout: globalThis.clearTimeout.bind(globalThis) };
+	let port = false, inWork = 0, depth = 0;
 	let idle: (() => void) | undefined;
-	let checking = false;
 
 	// A message to ourselves: a turn of the loop without setTimeout's 4 ms.
 	const channel = new MessageChannel();
 	const turns: (() => void)[] = [];
-	channel.port1.onmessage = () => turns.shift()?.();
+	let first = 0;
+	channel.port1.onmessage = () => {
+		const f = turns[first]!;
+		turns[first++] = undefined!;
+		if (first === turns.length) turns.length = first = 0;
+		f();
+	};
 	const turn = (fn: () => void) => {
 		turns.push(fn);
 		channel.port2.postMessage(0);
 	};
 
-	const busy = () => refs > 0 || port || ticks.length > 0;
-	// Two turns apart, so that promises' reactions and what they post have run.
-	function check(): void {
-		if (checking || busy()) return;
-		checking = true;
-		turn(() => turn(() => {
-			checking = false;
-			if (!busy()) idle?.();
-		}));
-	}
-
-	const run = (fn: Function, args: unknown[]) => {
+	// -- ticks
+	let tick: (() => void) | undefined;
+	let onReject: ((type: number, promise: Promise<unknown>, reason: unknown) => void) | undefined;
+	const info = { ticks: 0, rejections: 0 };
+	let turning = false;
+	const tickInfo = Object.defineProperties({}, {
+		[kHasTickScheduled]: {
+			get: () => info.ticks,
+			set(v: number) {
+				info.ticks = v;
+				if (!v || depth || turning) return;
+				turning = true;
+				turn(() => {
+					turning = false;
+					enter(() => {});
+				});
+			},
+		},
+		[kHasRejectionToWarn]: { get: () => info.rejections, set: (v: number) => (info.rejections = v) },
+	});
+	const guarded = (fn: () => void): void => {
 		try {
-			fn(...args);
+			fn();
 		} catch (e) {
 			report(e);
 		}
 	};
-
-	let ticks: [Function, unknown[]][] = [];
-	function drain(): void {
-		for (let i = 0; i < ticks.length; i++) run(ticks[i]![0], ticks[i]![1]);
-		ticks = [];
+	const ticks = () => {
+		while (tick && (info.ticks || info.rejections)) guarded(tick);
+	};
+	function enter(fn: () => void): void {
+		if (depth) return fn();
+		depth++;
+		try {
+			ticks(); // of the microtasks before
+			guarded(fn);
+			ticks();
+		} finally {
+			depth--;
+		}
+		if (immediateInfo[kCount] && busy()) runImmediates();
 		check();
 	}
 
-	const never = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
-	let ids = 1;
-	const live = new Map<number, Handle>();
-	class Handle implements Timer {
-		#id = ids++;
-		#native: unknown;
-		#ref = true;
-		#done = false;
-		#armed = 0;
-		#fn: Function;
-		#args: unknown[];
-		#ms: number;
-		#repeat: boolean;
-		#immediate: boolean;
-		constructor(fn: Function, ms: number, args: unknown[], repeat: boolean, immediate: boolean) {
-			if (typeof fn !== "function") throw Object.assign(new TypeError('The "callback" argument must be of type function.'), { code: "ERR_INVALID_ARG_TYPE" });
-			this.#fn = fn;
-			this.#args = args;
-			this.#ms = ms >= 1 && ms <= 2147483647 ? ms : 1;
-			this.#repeat = repeat;
-			this.#immediate = immediate;
-			refs++;
-			live.set(this.#id, this);
-			this.#arm();
-		}
-		#arm(): void {
-			const fire = () => {
-				if (this.#done) return;
-				if (!this.#repeat) this.#end();
-				run(this.#fn.bind(this), this.#args);
-				if (this.#repeat && !this.#done) this.#arm();
+	// -- timers
+	const clock = globalThis.performance, started = clock.now();
+	const now = () => Math.trunc(clock.now() - started);
+	const immediateInfo = new Uint32Array(3), timeoutInfo = new Int32Array(1);
+	let processImmediate: () => Generator<void, void>, processTimers: (now: number) => Generator<void, number>;
+	/** Those due, of which a turn runs one. */
+	let due: Generator<void, number> | undefined;
+	let timerRef = false, armed = 0, handle: unknown;
+	const never = new Int32Array(new SharedArrayBuffer(4));
+	function schedule(ms: number): void {
+		const mine = ++armed;
+		native.clearTimeout(handle as number);
+		const fire = () => {
+			if (mine === armed) runTimers();
+		};
+		// A browser holds nested timers back to 4 ms, where Node's shortest is 1: those wait on shared memory instead.
+		const short = ms < 4 ? (Atomics as any).waitAsync?.(never, 0, 0, Math.max(ms, 1)) : undefined;
+		if (short?.async) short.value.then(fire);
+		else handle = native.setTimeout(fire, ms);
+	}
+	/** A step of `g`, and what it gives at its end; it is over where a callback threw. */
+	function step<T>(g: Generator<void, T>): IteratorResult<void, T> | undefined {
+		let r: IteratorResult<void, T> | undefined;
+		enter(() => { r = g.next(); });
+		return r;
+	}
+	function runTimers(): void {
+		if (due) return;
+		due = processTimers(now());
+		const next = () => {
+			const r = step(due!);
+			if (r && !r.done) return turn(next);
+			due = undefined;
+			if (!r) return turn(runTimers); // the others that are due
+			// 0: there are none; negative: none that the program waits for.
+			if (r.value) schedule(Math.max(Math.abs(r.value) - now(), 1));
+			timerRef = r.value > 0;
+			check();
+		};
+		next();
+	}
+	/** The immediates are asked to run, or do. */
+	let immediates = false;
+	function runImmediates(): void {
+		if (immediates) return;
+		immediates = true;
+		turn(() => {
+			// Those that are not ref'd do not run on their own: only while the program goes on (enter()).
+			if (!immediateInfo[kHasOutstanding] && !busy()) return void (immediates = false);
+			const g = processImmediate();
+			const next = () => {
+				const r = step(g);
+				if (r && !r.done) return turn(next);
+				immediates = false;
+				if (immediateInfo[kCount] || immediateInfo[kHasOutstanding]) runImmediates();
 				check();
 			};
-			if (this.#immediate) return turn(fire);
-			const armed = ++this.#armed;
-			// A browser holds nested timers back to 4 ms, where Node's shortest is 1: those wait on shared memory instead.
-			const short = this.#ms < 4 && never ? (Atomics as any).waitAsync(never, 0, 0, this.#ms) : undefined;
-			if (short?.async) short.value.then(() => armed === this.#armed && fire());
-			else this.#native = native.setTimeout(fire, this.#ms);
-		}
-		#end(): void {
-			if (this.#done) return;
-			this.#done = true;
-			live.delete(this.#id);
-			if (this.#ref) refs--;
-		}
-		ref(): this {
-			if (!this.#ref && !this.#done) refs++;
-			this.#ref = true;
-			return this;
-		}
-		unref(): this {
-			if (this.#ref && !this.#done) refs--;
-			this.#ref = false;
-			check();
-			return this;
-		}
-		hasRef(): boolean {
-			return this.#ref;
-		}
-		refresh(): this {
-			if (!this.#done && !this.#immediate) {
-				native.clearTimeout(this.#native as number);
-				this.#arm();
-			}
-			return this;
-		}
-		close(): this {
-			native.clearTimeout(this.#native as number);
-			this.#end();
-			check();
-			return this;
-		}
-		[Symbol.toPrimitive](): number {
-			return this.#id;
-		}
+			next();
+		});
+	}
+
+	/** How many times the loop went round, for the sockets (netbinding.ts), which wait for that to let the immediates run: those of the callback that asks are over two turns later. */
+	let loops = 0, counting = false;
+	const metrics = new Float64Array(3), bigMetrics = new BigInt64Array(3);
+	function measure(): void {
+		metrics[0] = loops;
+		bigMetrics[0] = BigInt(loops);
+		if (counting) return;
+		counting = true;
+		turn(() => turn(() => {
+			counting = false;
+			loops++;
+		}));
+	}
+
+	// -- the end
+	let checking = false;
+	const busy = () => port || inWork > 0 || info.ticks > 0 || timerRef || (due && timeoutInfo[0]! > 0) || immediateInfo[kRefCount]! > 0;
+	// Two turns apart, so that promises' reactions and what they post have run.
+	function check(): void {
+		if (checking || !idle || busy()) return;
+		checking = true;
+		turn(() => turn(() => {
+			checking = false;
+			if (!busy()) enter(idle!);
+		}));
+	}
+
+	function later(fn: () => void, ref: boolean, turns = 1): void {
+		if (ref) inWork++;
+		const run = () => {
+			if (--turns) return turn(run);
+			if (ref) inWork--;
+			enter(fn);
+		};
+		turn(run);
 	}
 
 	return {
-		setTimeout: (fn, ms = 1, ...args) => new Handle(fn, Number(ms), args, false, false),
-		setInterval: (fn, ms = 1, ...args) => new Handle(fn, Number(ms), args, true, false),
-		setImmediate: (fn, ...args) => new Handle(fn, 1, args, false, true),
-		clear(t) {
-			const h = typeof t === "number" || typeof t === "string" ? live.get(Number(t)) : t;
-			if (h instanceof Handle) h.close();
+		bindings: {
+			performance: { uvMetricsInfo: measure, uvMetricsBuffer: metrics, uvMetricsBigIntBuffer: bigMetrics, loopIdleTime: () => 0 },
+			// Signals are the guest's (processbinding.ts). This one is only closed, for a callback after all of setImmediate()'s.
+			signal_wrap: { Signal: class { close(cb: () => void) { later(cb, true, 2); } } },
+			timers: {
+				immediateInfo, timeoutInfo,
+				setupTimers(immediate: typeof processImmediate, timers: typeof processTimers) {
+					processImmediate = immediate;
+					processTimers = timers;
+				},
+				getLibuvNow: now,
+				scheduleTimer: (ms: number) => { if (!due) schedule(ms); },
+				toggleTimerRef(on: boolean) {
+					timerRef = on;
+					check();
+				},
+				toggleImmediateRef(on: boolean) {
+					if (on) runImmediates();
+					else check();
+				},
+			},
+			task_queue: {
+				tickInfo,
+				setTickCallback: (f: () => void) => (tick = f),
+				runMicrotasks() {},
+				enqueueMicrotask: globalThis.queueMicrotask.bind(globalThis),
+				setPromiseRejectCallback: (f: typeof onReject) => (onReject = f),
+				promiseRejectEvents: { kPromiseRejectWithNoHandler: 0, kPromiseHandlerAddedAfterReject: 1, kPromiseResolveAfterResolved: 2, kPromiseRejectAfterResolved: 3 },
+			},
 		},
-		nextTick(fn, ...args) {
-			if (typeof fn !== "function") throw Object.assign(new TypeError('The "callback" argument must be of type function.'), { code: "ERR_INVALID_ARG_TYPE" });
-			if (ticks.push([fn, args]) === 1) native.queueMicrotask(drain);
+		enter,
+		later,
+		hold(n) {
+			inWork += n;
+			check();
 		},
+		timer(fn, after, repeat) {
+			let id = native.setTimeout(function run() {
+				if (repeat) id = native.setTimeout(run, repeat);
+				enter(fn);
+			}, after);
+			return () => native.clearTimeout(id);
+		},
+		rejected: (handled, promise, reason) => enter(() => onReject?.(handled ? 1 : 0, promise, reason)),
 		portRef(on) {
 			port = on;
 			check();
@@ -169,5 +268,6 @@ export function createLoop(report: (e: unknown) => void): Loop {
 		onIdle(fn) {
 			idle = fn;
 		},
+		waiting: () => ({ Timeout: timeoutInfo[0]!, Immediate: immediateInfo[kRefCount]! }),
 	};
 }

@@ -22,6 +22,8 @@ export interface ModuleFiles {
 	forget(): void;
 	/** Whether a file is an ES module by its name and package, whatever it contains. */
 	isModule(file: string): boolean;
+	/** The text of a file, not kept: for the line an error is from. */
+	source(file: string): string | undefined;
 	/** Forget the text held and not taken. */
 	drop(): void;
 	/** The program's cache file, undefined if there is none to trust. */
@@ -128,6 +130,13 @@ export function createModuleFiles(d: ModuleFilesDeps): ModuleFiles & { take(file
 			return t;
 		},
 		isModule: (file) => file.endsWith(".mjs") || (file.endsWith(".js") && d.resolver.typeOf(file) === "module"),
+		source(file) {
+			try {
+				return text.decode(new Uint8Array(d.fs.readFileSync(file) as Uint8Array));
+			} catch {
+				return undefined;
+			}
+		},
 		drop: () => held.clear(),
 		read() {
 			const at = dir(), file = name();

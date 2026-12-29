@@ -17,6 +17,7 @@
 
 import { filePath, type Hooks } from "../esm.ts";
 import type { ModuleFiles } from "../modfiles.ts";
+import { compileFunction } from "./engine.ts";
 import { createCache, type Import, type Rewritten } from "./cache.ts";
 
 export interface EsmDeps {
@@ -199,7 +200,7 @@ function rewritingVersion(): string {
 }
 
 /** Taken before the program can have another (platform.ts). */
-const { Function: compileFunction } = globalThis;
+const { URL, TextDecoder, atob } = globalThis; // the program gets others (globals.ts)
 
 export function createEsmEngine(deps: EsmDeps) {
 	let hooks: Hooks | undefined;
@@ -301,7 +302,7 @@ export function createEsmEngine(deps: EsmDeps) {
 		r.indirect = new Map(made.indirect);
 		r.stars = made.stars;
 		r.async = made.async;
-		const factory = compileFunction("__kw_scope", "__kw_export", "__kw_meta", "__kw_import", made.body);
+		const factory = compileFunction(["__kw_scope", "__kw_export", "__kw_meta", "__kw_import"], made.body);
 		const meta: Record<string, unknown> = Object.create(null);
 		meta.url = url;
 		if (url.startsWith("file:")) {

@@ -17,7 +17,7 @@ const id = "virtual:unkernel-node-lib";
 const resolved = `\0${id}`;
 const devPath = "/_node/";
 /** nodeCommand()'s `lib` option: the files by what they are. */
-const FILES = { lib: "lib.json", more: "lib-more.json", tls: "kwtls.bin" };
+const FILES = { lib: "lib.json", more: "lib-more.json", tls: "kwtls.bin", native: "node.wasm" };
 type Files = Record<string, Buffer>;
 
 let bundle: Promise<Files> | undefined;

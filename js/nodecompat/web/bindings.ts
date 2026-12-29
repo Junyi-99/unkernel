@@ -7,9 +7,13 @@
 // a proxy's target) is answered with "unknown", which only util.inspect
 // shows. No Node or DOM APIs: lib.ts loads this where there are none.
 
+import { proxyDetails } from "./engine.ts";
+import { wasmWebApi } from "./globals.ts";
+import { bytesOf as plainBytes, icuBinding, invalidData } from "./icu.ts";
 import { uvBinding } from "../svc.ts";
+import { privateSymbol } from "./private.ts";
 import { serdesBinding } from "./serdes.ts";
-import { ZLIB_CONSTANTS, zlibBinding } from "./zlib.ts";
+import { zlibBinding } from "./zlib.ts";
 
 const tag = (v: unknown): string => Object.prototype.toString.call(v).slice(8, -1);
 const isObj = (v: unknown): v is object => v !== null && (typeof v === "object" || typeof v === "function");
@@ -64,7 +68,7 @@ function types(): Record<string, (v: unknown) => boolean> {
 		isArgumentsObject: byTag("Arguments"),
 		isModuleNamespaceObject: byTag("Module"),
 		isExternal: () => false,
-		isProxy: () => false,
+		isProxy: (v) => v !== null && (typeof v === "object" || typeof v === "function") && proxyDetails(v as object) !== undefined,
 		isCryptoKey: byTag("CryptoKey"),
 		isKeyObject: () => false,
 	};
@@ -386,16 +390,14 @@ function stringDecoder() {
 // -- util and the rest ---------------------------------------------------------
 
 /** Symbols by name, made when first asked for: the private ones, and internalBinding('symbols'). */
-const symbolTable = (): Record<string, symbol> =>
-	new Proxy({} as Record<string, symbol>, { get: (t, k) => (typeof k === "string" ? (t[k] ??= Symbol(k)) : undefined), has: () => true });
+const symbolTable = (make: (name: string) => symbol = Symbol): Record<string, symbol> =>
+	new Proxy({} as Record<string, symbol>, { get: (t, k) => (typeof k === "string" ? (t[k] ??= make(k)) : undefined), has: () => true });
 
 function util(isTypes: Record<string, (v: unknown) => boolean>, requireLib: (id: string) => any) {
-	const privates = symbolTable();
+	const privates = symbolTable(privateSymbol);
 	const isIndex = (k: string) => /^(?:0|[1-9]\d*)$/.test(k) && Number(k) < 2 ** 32 - 1;
 	return {
 		privateSymbols: privates,
-		perIsolateSymbols: privates,
-		constants: { kPending: 0, kFulfilled: 1, kRejected: 2, kExiting: 0, kExitCode: 1, kHasExitCode: 2, ALL_PROPERTIES: 0, ONLY_ENUMERABLE: 2, kPendingIndex: 0 },
 		shouldAbortOnUncaughtToggle: [0],
 		getOwnNonIndexProperties: (o: object, filter: number) => {
 			const keys = (Reflect.ownKeys(o) as (string | symbol)[]).filter((k) => typeof k === "symbol" || !isIndex(k));
@@ -409,7 +411,7 @@ function util(isTypes: Record<string, (v: unknown) => boolean>, requireLib: (id:
 			return tag(o);
 		},
 		getPromiseDetails: () => [0, undefined],
-		getProxyDetails: () => undefined,
+		getProxyDetails: (v: object, both = true) => (both ? proxyDetails(v) : proxyDetails(v)?.[0]),
 		getExternalValue: () => 0,
 		// util.inspect's look inside a collection or an iterator, without consuming it where it cannot be copied.
 		previewEntries: (o: any, isIterator?: boolean) => {
@@ -444,14 +446,13 @@ function util(isTypes: Record<string, (v: unknown) => boolean>, requireLib: (id:
 }
 
 /** The async context stack lib/internal/async_hooks.js keeps with C++; no hooks fire for the engine's own promises. */
-function asyncWrap() {
-	const constants = { kInit: 0, kBefore: 1, kAfter: 2, kDestroy: 3, kPromiseResolve: 4, kTotals: 5, kCheck: 6, kStackLength: 7, kUsesExecutionAsyncResource: 8, kExecutionAsyncId: 0, kTriggerAsyncId: 1, kAsyncIdCounter: 2, kDefaultTriggerAsyncId: 3 };
+function asyncWrap(constants: Record<string, number>) {
 	const fields = new Uint32Array(9);
 	const ids = new Float64Array([0, 0, 0, -1]);
 	const resources: unknown[] = [];
-	fields[constants.kCheck] = 1;
+	const forNative: Record<string, Function | undefined> = {};
+	fields[constants.kCheck!] = 1;
 	return {
-		constants,
 		async_hook_fields: fields,
 		async_id_fields: ids,
 		execution_async_resources: resources,
@@ -464,12 +465,15 @@ function asyncWrap() {
 		executionAsyncResource: (i: number) => resources[i],
 		clearAsyncIdStack: () => {
 			resources.length = 0;
-			fields[constants.kStackLength] = 0;
+			fields[constants.kStackLength!] = 0;
 		},
 		registerDestroyHook: () => {},
 		queueDestroyAsyncId: () => {},
 		setPromiseHooks: () => {},
-		setCallbackTrampoline: () => {},
+		// For C++ (native/glue.ts).
+		setupHooks: (hooks: Record<string, Function>) => void Object.assign(forNative, hooks),
+		setCallbackTrampoline: (f: Function | undefined) => void (forNative.trampoline = f),
+		forNative,
 	};
 }
 
@@ -477,7 +481,7 @@ function asyncWrap() {
 function processMethods() {
 	const words = new Uint32Array(4);
 	const big = new BigUint64Array(words.buffer, 0, 1);
-	const now = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e3)) * 1000n;
+	const now = () => BigInt(Math.round((clock.timeOrigin + clock.now()) * 1e3)) * 1000n;
 	return {
 		hrtimeBuffer: words,
 		hrtime: () => {
@@ -493,6 +497,32 @@ function processMethods() {
 	};
 }
 
+/** The clock of a worker that may have waited for its program; Node's global is in the place of the engine's later. */
+const { performance: clock, URL } = globalThis;
+let zero = 0;
+/** The program starts now. */
+export const startClock = (): void => void (zero = clock.now());
+
+/** The entries that lib/internal/perf makes itself; what V8 tells of garbage collections is not to be had. */
+function perf(constants: Record<string, number>) {
+	const types = ["GC", "HTTP", "HTTP2", "NET", "DNS", "QUIC"];
+	const observerCounts = new Uint32Array(types.length + 2), milestones = new Float64Array(16).fill(-1);
+	let observed: ((...entry: unknown[]) => void) | undefined;
+	const mark = (name: string, ns: number) => (milestones[constants[`NODE_PERFORMANCE_MILESTONE_${name}`]!] = ns);
+	mark("TIME_ORIGIN", 0);
+	mark("TIME_ORIGIN_TIMESTAMP", clock.timeOrigin * 1e3);
+	["NODE_START", "V8_START", "ENVIRONMENT", "BOOTSTRAP_COMPLETE", "LOOP_START"].forEach((name, i) => mark(name, (i + 1) * 1e5));
+	return {
+		now: () => clock.now() - zero,
+		observerCounts, milestones, markBootstrapComplete() {}, updateGarbageCollectionTracking() {},
+		setupObservers: (f: typeof observed) => void (observed = f),
+		notify(...entry: unknown[]) {
+			const type = types.indexOf(String(entry[1]).toUpperCase());
+			if (type >= 0 && observerCounts[constants[`NODE_PERFORMANCE_ENTRY_TYPE_${types[type]}`]!]) observed?.(...entry);
+		},
+	};
+}
+
 /** What lib/v8.js reads. Of the numbers there are those a browser tells of its heap, if it does; npm sizes a cache by the limit. */
 function heap() {
 	const numbers = new Float64Array(14);
@@ -504,7 +534,7 @@ function heap() {
 		kCodeAndMetadataSizeIndex: 0, kBytecodeAndMetadataSizeIndex: 1, kExternalScriptSourceSizeIndex: 2, kCPUProfilerMetaDataSizeIndex: 3,
 		kSpaceSizeIndex: 0, kSpaceUsedSizeIndex: 1, kSpaceAvailableSizeIndex: 2, kPhysicalSpaceSizeIndex: 3, detailLevel: { DETAILED: 1, BRIEF: 0 },
 		updateHeapStatisticsBuffer: () => {
-			const m = (performance as any).memory ?? { jsHeapSizeLimit: 2 ** 31, totalJSHeapSize: 0, usedJSHeapSize: 0 };
+			const m = (clock as any).memory ?? { jsHeapSizeLimit: 2 ** 31, totalJSHeapSize: 0, usedJSHeapSize: 0 };
 			numbers[0] = m.totalJSHeapSize;
 			numbers[3] = m.jsHeapSizeLimit - m.usedJSHeapSize;
 			numbers[4] = m.usedJSHeapSize;
@@ -518,20 +548,39 @@ function heap() {
 /**
  * internalBinding(name). A binding or a name that is not written here is a
  * function that throws when it is called, so loading a module that mentions
- * it works and using it says what is missing.
+ * it works and using it says what is missing. `data`: the constants in Node's (bundle-lib.ts). `native`: Node's C++ (native/glue.ts), which has the names it knows.
+ * `platforms`: those of the event loop and the process (platform.ts), each instead of or over the one here.
  */
-export function createBindings(requireLib: (id: string) => any): (name: string) => any {
+export function createBindings(requireLib: (id: string) => any, data: Record<string, any>, native?: (name: string) => object | undefined, platforms: Record<string, object> = {}): (name: string) => any {
 	const isTypes = types();
 	const u = util(isTypes, requireLib);
-	const SIGNALS = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"];
+	/** (Not carried over promises, for which there would have to be hooks in V8; lib uses async_hooks here.) */
+	let frame: unknown;
+	const encodeIntoResults = new Uint32Array(2);
+	const encodeInto = (s: string, to: Uint8Array): void => {
+		const shared = to.buffer instanceof SharedArrayBuffer;
+		const into = shared ? new Uint8Array(to.length) : to;
+		const { read, written } = utf8Encoder.encodeInto(s, into);
+		if (shared) to.set(into.subarray(0, written));
+		encodeIntoResults[0] = read;
+		encodeIntoResults[1] = written;
+	};
+	const utf8Decoders = [0, 1, 2, 3].map((n) => new TextDecoder("utf-8", { ignoreBOM: !!(n & 1), fatal: !!(n & 2) }));
+	const decodeUTF8 = (b: ArrayBufferView | ArrayBufferLike, ignoreBOM: boolean, fatal: boolean): string => {
+		if (!ArrayBuffer.isView(b) && !isTypes.isAnyArrayBuffer!(b)) throw Object.assign(new TypeError('The "list" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.'), { code: "ERR_INVALID_ARG_TYPE" });
+		try {
+			return utf8Decoders[(ignoreBOM ? 1 : 0) | (fatal ? 2 : 0)]!.decode(plainBytes(b));
+		} catch {
+			throw invalidData("utf-8");
+		}
+	};
 	const known: Record<string, any> = {
 		types: isTypes,
 		util: u,
 		symbols: symbolTable(),
-		async_wrap: asyncWrap(),
+		async_wrap: asyncWrap(data.async_wrap.constants),
 		process_methods: processMethods(),
-		performance: { now: () => performance.now(), loopIdleTime: () => 0, observerCounts: new Uint32Array(8), milestones: new Float64Array(8), notify: () => {}, markBootstrapComplete: () => {} },
-		task_queue: { enqueueMicrotask: (f: () => void) => queueMicrotask(f), setTickCallback: () => {}, runMicrotasks: () => {}, tickInfo: new Uint8Array(2), setPromiseRejectCallback: () => {}, promiseEvents: {} },
+		performance: perf(data.performance?.constants),
 		diagnostics_channel: { subscribers: new Uint32Array(1024), linkNativeChannel: () => {}, notifyChannelStateChange: () => {} },
 		buffer: buffer(),
 		string_decoder: stringDecoder(),
@@ -551,8 +600,7 @@ export function createBindings(requireLib: (id: string) => any): (name: string) 
 		// What lib/os.js reads as it loads; the program's `os` is platform.ts's and the runtime's.
 		os: { getOSInformation: () => ["Linux", "unkernel", "7.3.0", "aarch64"], getAvailableParallelism: () => 1, getHomeDirectory: () => "/", getHostname: () => "unkernel", getUptime: () => 0, getTotalMem: () => 2 ** 30, getFreeMem: () => 2 ** 29, getLoadAvg: () => {}, getCPUs: () => [], getInterfaceAddresses: () => [], getUserInfo: () => ({}), setPriority: () => 0, getPriority: () => 0 },
 		credentials: { safeGetenv: () => undefined },
-		constants: { os: { signals: Object.fromEntries(SIGNALS.map((s, i) => [s, i + 1])), errno: {}, priority: {}, dlopen: {} }, fs: {}, crypto: {}, zlib: ZLIB_CONSTANTS, trace: {} },
-		config: { hasIntl: false, hasSmallICU: false, hasInspector: false, noBrowserGlobals: false, bits: 64, hasOpenSSL: false, openSSLIsBoringSSL: false, isDebugBuild: false, hasNodeOptions: true, fipsMode: false },
+		config: { hasIntl: !!native, hasSmallICU: false, hasInspector: false, hasTracing: false, noBrowserGlobals: false, bits: 64, hasOpenSSL: !!native, openSSLIsBoringSSL: false, isDebugBuild: false, hasNodeOptions: true, fipsMode: false },
 		errors: {
 			setPrepareStackTraceCallback: () => {}, setGetSourceMapErrorMapCallback: () => {}, setSourceMapsEnabled: () => {}, setMaybeCacheGeneratedSourceMap: () => {},
 			setEnhanceStackForFatalException: () => {}, setNoSideEffects: () => {}, getErrorSourcePositions: () => undefined, noSideEffectsToString: String,
@@ -560,14 +608,24 @@ export function createBindings(requireLib: (id: string) => any): (name: string) 
 		},
 		// What internal/modules/helpers reads as it loads. There is no compile cache here.
 		modules: { compileCacheStatus: ["FAILED", "ENABLED", "ALREADY_ENABLED", "DISABLED"] },
-		messaging: { structuredClone: (v: unknown, o?: any) => structuredClone(v, o), markAsUntransferable: () => {}, broadcastChannel: undefined, DOMException: globalThis.DOMException },
+		messaging: { structuredClone: (v: unknown, o?: any) => structuredClone(v, o), markAsUntransferable: () => {}, setDeserializerCreateObjectFunction: () => {}, broadcastChannel: undefined, DOMException: globalThis.DOMException },
+		icu: icuBinding(() => requireLib("buffer").Buffer),
+		wasm_web_api: wasmWebApi(),
+		async_context_frame: { getContinuationPreservedEmbedderData: () => frame, setContinuationPreservedEmbedderData: (v: unknown) => void (frame = v) },
+		// Of the main thread; threads.ts has the rest.
+		worker: {
+			isMainThread: true, isInternalThread: false, ownsProcessState: true, threadId: 0, threadName: "", resourceLimits: new Float64Array(4), getEnvMessagePort: () => known.worker.envPort,
+			kMaxYoungGenerationSizeMb: 0, kMaxOldGenerationSizeMb: 1, kCodeRangeSizeMb: 2, kStackSizeMb: 3, kTotalResourceLimitCount: 4,
+		},
 		// Every error of the platform's libuv, as the guest names them (errname, getErrorMap).
 		uv: uvBinding(),
 		mksnapshot: { setSerializeCallback: () => {}, setDeserializeCallback: () => {}, setDeserializeMainFunction: () => {}, isBuildingSnapshotBuffer: [0] },
-		options: { getCLIOptionsValues: () => ({}), getCLIOptionsInfo: () => new Map(), table: () => requireLib("internal/nodecompat/options"), getOptionsAsFlags: () => [], getEmbedderOptions: () => ({}), getEnvOptionsInputType: () => new Map(), getNamespaceOptionsInputType: () => new Map(), envSettings: {}, types: {}, noGlobalSearchPaths: false, shouldNotRegisterESMLoader: false },
+		options: { getCLIOptionsValues: () => ({}), // before there is a program (platform.ts)
+			 getCLIOptionsInfo: () => new Map(), table: () => requireLib("internal/nodecompat/options"), getOptionsAsFlags: () => [], getEmbedderOptions: () => ({}), getEnvOptionsInputType: () => new Map(), getNamespaceOptionsInputType: () => new Map(), envSettings: {}, types: {}, noGlobalSearchPaths: false, shouldNotRegisterESMLoader: false },
 		trace_events: { trace: () => {}, isTraceCategoryEnabled: () => false, getCategoryEnabledBuffer: () => new Uint8Array(1), setTraceCategoryStateUpdateHandler: () => {}, getEnabledCategories: () => undefined, createTracing: () => undefined },
-		encoding_binding: { toASCII: (s: string) => domainToASCII(s), toUnicode: (s: string) => s, decodeLatin1: (b: ArrayBufferView) => decode.latin1!(u8(b)), hasConverter: () => false, encodeInto: () => {}, encodeUtf8String: (s: string) => utf8Encoder.encode(s), decodeUTF8: (b: ArrayBufferView, ignoreBOM: boolean, fatal: boolean) => new TextDecoder("utf-8", { ignoreBOM, fatal }).decode(u8(b).slice()) },
+		encoding_binding: { toASCII: (s: string) => domainToASCII(s), toUnicode: (s: string) => (native && s.includes("xn--") ? (native("url") as any).domainToUnicode(s) : s), decodeLatin1: (b: ArrayBufferView) => decode.latin1!(u8(b)), hasConverter: () => false, encodeIntoResults, encodeInto, encodeUtf8String: (s: string) => utf8Encoder.encode(s), decodeUTF8 },
 	};
+	for (const [name, b] of Object.entries(platforms)) known[name] = known[name] ? Object.assign(known[name], b) : b; // (tickInfo's getters stay)
 	const missing = (path: string): any =>
 		new Proxy(function () {}, {
 			get: (_, k) => (k === "prototype" ? {} : typeof k === "symbol" || k === "then" ? undefined : missing(`${path}.${k}`)),
@@ -579,8 +637,24 @@ export function createBindings(requireLib: (id: string) => any): (name: string) 
 			},
 		});
 	const cache = new Map<string, any>();
+	for (const [name, b] of Object.entries(data)) known[name] = Object.defineProperties({ ...b }, Object.getOwnPropertyDescriptors(known[name] ?? {}));
+	if (native) {
+		// Those of C++ that every program's modules mention and few use: its module starts when they do.
+		const later = (name: string) => {
+			let b: any;
+			return new Proxy({}, { get: (_, k) => (b ??= native(name)!)[k], has: (_, k) => k in (b ??= native(name)!) });
+		};
+		for (const name of ["url", "blob"]) {
+			const b = later(name);
+			cache.set(name, b);
+		}
+		const histogram = later("histogram") as any;
+		for (const name of ["Histogram", "createELDHistogram", "createSlidingWindowHistogram", "SlidingWindowHistogram"])
+			Object.defineProperty(known.performance, name, { get: () => histogram[name], enumerable: true, configurable: true });
+	}
 	return (name: string) => {
 		let b = cache.get(name);
+		if (!b && (b = native?.(name))) cache.set(name, b);
 		if (!b) {
 			const own = known[name] ?? {};
 			b = new Proxy(own, { get: (t, k) => (k in t || typeof k === "symbol" ? t[k] : missing(`internalBinding('${name}').${k}`)) });

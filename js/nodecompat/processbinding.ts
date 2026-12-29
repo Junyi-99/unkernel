@@ -74,7 +74,9 @@ export function createProcessBindings(d: ProcessDeps) {
 	const { lib, init, process, bridge } = d;
 	const uv = uvErrno(lib);
 	const call = (op: number, a = new Args()): Answer => bridge.sync(op, a.done());
-	const started = performance.now();
+	/** (Not the global, which is the program's to replace, and loaded by its first use in a browser.) */
+	const seconds = () => { const [s, ns] = d.real.hrtime(); return s + ns / 1e9; };
+	const started = seconds();
 
 	/** node::ErrnoException(): of C++ that does not go through libuv. */
 	const errnoException = (errno: number, syscall: string, path?: string): Error => {
@@ -183,7 +185,7 @@ export function createProcessBindings(d: ProcessDeps) {
 	const process_methods = {
 		...engines,
 		hrtimeBuffer: native.hrtimeBuffer,
-		uptime: () => (performance.now() - started) / 1000,
+		uptime: () => seconds() - started,
 		_getActiveRequests: () => requests().map((name) => ({ [name]: true })),
 		_getActiveHandles: () => active().map((h) => (h as any)[owner_symbol] ?? h),
 		getActiveResourcesInfo(): string[] {
