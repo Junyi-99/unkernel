@@ -359,7 +359,15 @@ export class WorkerKernel implements KernelHandle {
 			});
 		}
 		this.#mounts = new MountTable(this.#vsock, opts.log);
-		this.#commands = new CommandTable(this.#vsock, opts.log);
+		this.#commands = new CommandTable(this.#vsock, opts.log, () => {
+			const ip = this.#shmInPlace, shm = this.#shm;
+			if (!ip || !shm || this.#result) return undefined;
+			return { memory: ip.memory, table: ip.table, place: async (id, proof) => {
+				if ((await shm.openId(id)).size < 16 + proof.length) return undefined;
+				const has = ip.read(id, 16, proof.length);
+				return proof.every((b, i) => b === has[i]) ? ip.place(id) : undefined;
+			} };
+		});
 		if (opts.gpu) {
 			const gpu = opts.gpu;
 			this.#gpu = gpu;

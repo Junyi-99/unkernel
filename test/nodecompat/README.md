@@ -236,6 +236,22 @@ node js/nodecompat/web/native/build.ts path/to/node-source vendor/nodecompat/nod
   does not find a message with a `SharedArrayBuffer` or a port in it, nor one of more
   than 64 MB (1 MB at the first call): these come only between its turns.
 
+### Synchronous file calls in browsers
+
+A call like `fs.readFileSync()` goes from the program's worker over the page's
+thread and the kernel's worker to the guest process, and back. Where the host
+allows it (`nodeCommand({ direct })`) and the guest has more than one CPU and
+`/dev/kwshm` (the SDK's `shm` option), one call after another goes through
+memory that the program's worker and the guest process share instead, with
+nobody to wake (`direct.ts` has the protocol). The first calls, those after a
+pause of 0.5 ms and those after something else was sent go the old way.
+
+**The worker then has all of the guest's memory, its kernel's too**, and a
+program can get at what its worker has. The page allows it to root and to the
+images' user, who has `sudo` without a password. Allow it to nobody else. It is
+off by default, never on for worker threads, and not there on the CLI, where a
+program is kept from what is the runtime's.
+
 ### Modules, `vm` and the REPL in browsers
 
 With `node.wasm` they are Node's own (`lib/internal/modules`, `lib/vm.js`,

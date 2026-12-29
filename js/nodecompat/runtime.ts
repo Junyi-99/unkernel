@@ -29,6 +29,7 @@ import { runTask } from "./taskrun.ts";
 import { EV, FSOP, SIGNALS } from "./svc.ts";
 import { createProcessBindings, PROCOP, setupProcess, type ProcessDeps } from "./processbinding.ts";
 import { SpinWait } from "../core/spin.ts";
+import { DirectCalls, isDirect, SYNC_FLAG, type DirectMemory } from "./direct.ts";
 import { createStdio } from "./stdio.ts";
 import { guestInterfaces } from "./udpbinding.ts";
 import { createPermission, guardFs, guardKeyStore, setupPermission } from "./permission.ts";
@@ -50,6 +51,8 @@ export interface InitMessage {
 	rows: number; cols: number;
 	/** The channel for blocking calls: 16 bytes of Int32 control, then the data. */
 	sab: SharedArrayBuffer;
+	/** The memory shared with the guest, where the program may have it (direct.ts). */
+	direct?: DirectMemory;
 	/** The guest's kwcmd has the process and socket service (svc.ts). */
 	svc?: boolean;
 	/** The host allows the program the V8 inspector (node.ts), and serves its port (inspect-host.ts). */
@@ -179,6 +182,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			requests.flush();
 			// A process may do anything to the files.
 			if ((m as any).t === "svc") nodeLoader?.forget();
+			inOrder = false;
 			hostPort.post(m, t);
 		},
 	};
@@ -196,6 +200,20 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		const was = refs > 0;
 		refs += d;
 		if (was !== refs > 0) port.ref(refs > 0);
+	};
+
+	/** Straight to the guest process (direct.ts), once a program has made DIRECT_AFTER synchronous calls: the area costs a few round trips. */
+	const DIRECT_AFTER = 32;
+	const mayDirect = !!init.direct && !init.worker;
+	let direct: DirectCalls | undefined, syncCalls = 0;
+	/** Nothing was posted since the last request the guest answered: a direct call does not overtake anything. */
+	let inOrder = false;
+	const openDirect = (): void => {
+		const { errno, data } = blocking({ t: "direct", id: nextId++ });
+		if (errno) return;
+		try {
+			direct = new DirectCalls(init.direct!, data);
+		} catch { /* not in reach: the other way goes on */ }
 	};
 
 	const answerWait = new SpinWait();
@@ -247,14 +265,25 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 					failed(e);
 				},
 			});
+			inOrder = false;
 			requests.add({ id, op, args });
 		},
 		async: (op: number, args: Uint8Array): Promise<Answer> => new Promise((resolve, reject) => bridge.ask(op, args, resolve, reject)),
 	};
 	const loadersBridge = {
-		sync: (op: number, args: Uint8Array): Answer => blocking({ t: "fs", id: nextId++, op, args, sync: true } as any),
+		sync(op: number, args: Uint8Array): Answer {
+			if (!mayDirect || !isDirect(op)) return blocking({ t: "fs", id: nextId++, op, args, sync: true } as any);
+			if (!direct && ++syncCalls === DIRECT_AFTER) openDirect();
+			// Not before what was posted earlier: that goes by other threads.
+			const a = direct && inOrder ? direct.call(op, args) : undefined;
+			if (a) return a;
+			const other = blocking({ t: "fs", id: nextId++, op: direct ? op | SYNC_FLAG : op, args, sync: true } as any);
+			inOrder = true;
+			return other;
+		},
 		many(requests: [number, Uint8Array][]): Answer[] {
 			const { errno, data } = blocking({ t: "fsmany", id: nextId++, requests } as any);
+			inOrder = true;
 			if (errno) return requests.map(() => ({ errno, data }));
 			const view = new DataView(data.buffer, data.byteOffset, data.length);
 			let at = 0;

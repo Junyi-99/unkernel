@@ -17,6 +17,7 @@
 import type { HostCommand, HostCommandContext } from "../core/commands.ts";
 import { createInspector, type Inspector, type InspectTarget } from "./inspect-host.ts";
 import type { EngineNeeds } from "./flags.ts";
+import { AREA_OP, dropPin, encodePlace } from "./direct.ts";
 import { gather } from "./protocol.ts";
 import type { InitMessage } from "./runtime.ts";
 import { EV, u32 } from "./svc.ts";
@@ -38,11 +39,18 @@ export interface NodeCommandOptions {
 	spawn(needs?: EngineNeeds): WorkerHandle;
 	/** Whether the engine has an option of that name. */
 	isEngineOption?(name: string): Promise<boolean>;
+	/**
+	 * Whether this program's worker may make its synchronous file system calls in memory it shares with
+	 * the guest (direct.ts): several times as fast. **The worker then has all of the guest's memory, the
+	 * kernel's too, and the program can get at what its worker has**: only for users that may become root anyway.
+	 */
+	direct?(program: HostCommandContext): boolean;
 }
 
 /** Bytes of one answer the worker's blocking channel holds; a bigger answer takes a second buffer. */
 const CHANNEL = 1 << 20;
 const EIO = 5;
+const ENODEV = 19;
 /** The most output one request takes to the guest. */
 const MAX_OUTPUT = 60000;
 
@@ -56,6 +64,9 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 	const sab = new SharedArrayBuffer(16 + CHANNEL);
 	const ctl = new Int32Array(sab, 0, 4);
 	const stash = new Map<number, Uint8Array>();
+	/** The area the program's worker uses in place (direct.ts). */
+	let directPin: { slot: number; token: number } | undefined;
+	const mayDirect = !!ctx.shared && !!opts.direct?.(ctx);
 	let w = opts.spawn();
 	const out = ctx.stdout.getWriter();
 	const err = ctx.stderr.getWriter();
@@ -72,6 +83,8 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 			done = true;
 			inspector?.release();
 			w.terminate();
+			// Late: the thread may still be at its last copy.
+			if (directPin) setTimeout(dropPin, 500, ctx.shared!.table, directPin);
 			out.releaseLock();
 			err.releaseLock();
 			stdin.cancel().catch(() => {});
@@ -173,6 +186,20 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 					else request(m.id, m.op, m.args);
 					break;
 				}
+				case "direct": {
+					const none = (errno: number) => answer(m.id, errno, new Uint8Array(0));
+					if (!mayDirect) return none(ENODEV);
+					const shared = ctx.shared!;
+					const proof = crypto.getRandomValues(new Uint8Array(16));
+					fsCall(AREA_OP, proof).then(async (a) => {
+						if (a.errno) return none(a.errno);
+						const place = await shared.place(u32(a.data), proof);
+						if (!place?.writable) return none(ENODEV);
+						directPin = place;
+						answer(m.id, 0, encodePlace(place));
+					}).catch(() => none(EIO));
+					break;
+				}
 				case "fsbatch":
 					for (const r of m.requests) request(r.id, r.op, r.args);
 					break;
@@ -255,7 +282,7 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 		});
 		const init: InitMessage = {
 			t: "init", argv: [...ctx.args], argv0: ctx.argv0, env: { ...ctx.env }, cwd: ctx.cwd, pid: ctx.pid, uid: ctx.uid, gid: ctx.gid,
-			isTTY: { ...ctx.isTTY }, stdioTypes: ctx.stdioTypes, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, ids: ids.buffer, inspect: !!w.inspect,
+			isTTY: { ...ctx.isTTY }, stdioTypes: ctx.stdioTypes, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, direct: mayDirect ? { memory: ctx.shared!.memory, table: ctx.shared!.table } : undefined, ids: ids.buffer, inspect: !!w.inspect,
 			scope: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""),
 		};
 		attach(w);

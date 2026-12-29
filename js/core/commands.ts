@@ -36,6 +36,7 @@
 
 import { guestRun, KWBOX, noKwbox } from "./mounts.ts";
 import { PtyError, TTY_FLAG_CRITICAL, TTY_SIGNALS, TtyFrameParser, encodeTtyFrame, type ExecResult } from "./tty.ts";
+import type { ShmPlace } from "./shm.ts";
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import { errorText } from "./output.ts";
 
@@ -119,6 +120,12 @@ export interface HostCommandContext {
 	 */
 	readonly fsCall?: (op: number, args: Uint8Array) => Promise<{ errno: number; data: Uint8Array }>;
 	/**
+	 * @internal The kernel's memory and the table of exports in use (shm.ts), where a handler's own
+	 * thread may use a guest export in place; `place` gives one's pages. **All of the guest's memory**:
+	 * not for code that must not have that. Undefined without the shm option, or with one CPU.
+	 */
+	readonly shared?: SharedMemory;
+	/**
 	 * Make the guest process the guest's own program of this name (the next
 	 * on PATH), with the same arguments, environment and stdio, after what
 	 * was written to stdout and stderr. For a handler that leaves some
@@ -170,6 +177,14 @@ export type CommandErrorCode =
 	/** The guest failed otherwise (the message has its words). */
 	| "EREMOTE";
 
+/** See HostCommandContext.shared. */
+export interface SharedMemory {
+	readonly memory: SharedArrayBuffer;
+	readonly table: SharedArrayBuffer;
+	/** Undefined too where the export does not have `proof` at byte 16: any guest process can name an id. */
+	place(id: number, proof: Uint8Array): Promise<ShmPlace | undefined>;
+}
+
 export class CommandError extends Error {
 	readonly code: CommandErrorCode;
 	constructor(code: CommandErrorCode, message: string, cause?: unknown) {
@@ -216,7 +231,7 @@ function join(frames: Uint8Array[], bytes: number): Uint8Array {
 }
 
 /** One guest process running a command: read START, call the handler, relay, send EXIT. */
-async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCommand>, log: (msg: string) => void): Promise<void> {
+async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCommand>, log: (msg: string) => void, shared?: SharedMemory): Promise<void> {
 	const reader = conn.readable.getReader();
 	const writer = conn.writable.getWriter();
 	const parser = new TtyFrameParser();
@@ -383,7 +398,7 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 		stdioTypes: types.includes(undefined) ? undefined : types as [StdioType, StdioType, StdioType],
 		isTTY: { stdin: !!(ttys & 1), stdout: !!(ttys & 2), stderr: !!(ttys & 4) },
 		rows: dv.getUint16(4, true), cols: dv.getUint16(6, true),
-		stdin, stdout, stderr, signal: ac.signal, fsCall, execGuest, svc,
+		stdin, stdout, stderr, signal: ac.signal, fsCall, execGuest, svc, shared,
 	};
 
 	const direct = (type: number, data: Uint8Array | string) => {
@@ -435,6 +450,7 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 /** @internal The host commands of one instance (KernelInstance and WorkerKernel each have one). */
 export class CommandTable {
 	#vsock: Vsock | undefined;
+	#shared: (() => SharedMemory | undefined) | undefined;
 	#log: (msg: string) => void;
 	#commands = new Map<string, HostCommand>();
 	#listener: VsockListener | undefined;
@@ -444,7 +460,8 @@ export class CommandTable {
 	#boot: Promise<void> | undefined;
 	#down = false;
 
-	constructor(vsock: Vsock | undefined, log: (msg: string) => void) {
+	constructor(vsock: Vsock | undefined, log: (msg: string) => void, shared?: () => SharedMemory | undefined) {
+		this.#shared = shared;
 		this.#vsock = vsock;
 		this.#log = log;
 	}
@@ -499,7 +516,7 @@ export class CommandTable {
 		if (this.#listener) return;
 		try {
 			this.#listener = vsock.listen(CMD_PORT, (conn) => {
-				serve(conn, this.#commands, this.#log).catch((e) => {
+				serve(conn, this.#commands, this.#log, this.#shared?.()).catch((e) => {
 					this.#log(`[host] host command: ${errorText(e)}`);
 					conn.reset();
 				});

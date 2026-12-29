@@ -502,7 +502,7 @@ export class ShmDevice {
 // In place across threads (worker mode with a shared memory; see the top).
 
 /** Slots in the table: exports the owner has opened at once (more: those read by message). */
-const SHARE_SLOTS = 4096;
+export const SHARE_SLOTS = 4096;
 /** How long a retiring export waits for the owner's pin (it pins only for a synchronous run of its own). */
 const PIN_WAIT_MS = 1000;
 
@@ -538,6 +538,8 @@ export class ShmShareServer {
 			this.#token = (this.#token % 0x7fffffff) + 1;
 			Atomics.store(this.#tok, slot, this.#token);
 			this.#slots.set(id, slot);
+			// One left by a holder that never let go (PIN_WAIT_MS): its own unpin finds another's token then.
+			Atomics.store(this.#pin, slot, 0);
 		}
 		return { slot, token: Atomics.load(this.#tok, slot), size: r.size, writable: r.writable, runOff: r.runOff, runAddr: r.runAddr, runLen: r.runLen };
 	}
@@ -547,13 +549,14 @@ export class ShmShareServer {
 		const slot = this.#slots.get(id);
 		if (slot === undefined) return;
 		this.#slots.delete(id);
-		Atomics.store(this.#tok, slot, 0);
-		if (Atomics.load(this.#pin, slot)) {
+		const token = Atomics.exchange(this.#tok, slot, 0);
+		// (Another token than ours was: not a holder of these pages.)
+		if (Atomics.load(this.#pin, slot) === token) {
 			this.stats.waits++;
 			const end = performance.now() + PIN_WAIT_MS;
-			for (let left = PIN_WAIT_MS; Atomics.load(this.#pin, slot) && left > 0; left = end - performance.now())
-				Atomics.wait(this.#pin, slot, 1, left);
-			if (Atomics.load(this.#pin, slot)) {
+			for (let left = PIN_WAIT_MS; Atomics.load(this.#pin, slot) === token && left > 0; left = end - performance.now())
+				Atomics.wait(this.#pin, slot, token, left);
+			if (Atomics.load(this.#pin, slot) === token) {
 				this.stats.timeouts++;
 				this.#log(`[host] shm: export ${id} retired while the owner still had it pinned after ${PIN_WAIT_MS} ms`);
 			}
@@ -574,11 +577,16 @@ export class ShmInPlace {
 	#tok: Int32Array;
 	#pin: Int32Array;
 	#places = new Map<number, ShmPlace>();
-	/** Slots views() pinned in this task, unpinned by a microtask. */
-	#held = new Set<number>();
+	/** Slots views() pinned in this task (and their tokens), unpinned by a microtask. */
+	#held = new Map<number, number>();
 	#closed = false;
 
+	readonly memory: SharedArrayBuffer;
+	readonly table: SharedArrayBuffer;
+
 	constructor(memory: SharedArrayBuffer, table: SharedArrayBuffer) {
+		this.memory = memory;
+		this.table = table;
 		this.#mem = new Uint8Array(memory);
 		this.#tok = new Int32Array(table, 0, SHARE_SLOTS);
 		this.#pin = new Int32Array(table, SHARE_SLOTS * 4, SHARE_SLOTS);
@@ -594,6 +602,14 @@ export class ShmInPlace {
 		this.#places.delete(id);
 	}
 
+	/**
+	 * What another thread needs to use export `id` in place itself, by the same rules: pin, check the
+	 * token, touch, unpin, and notify if the token went meanwhile. Only one thread may use an export so.
+	 */
+	place(id: number): ShmPlace | undefined {
+		return this.ready(id) ? this.#places.get(id) : undefined;
+	}
+
 	/** Whether export `id` has a current place here (a later call may still find it gone). */
 	ready(id: number): boolean {
 		const p = this.#places.get(id);
@@ -603,12 +619,12 @@ export class ShmInPlace {
 	read(id: number, offset: number, length: number, out?: Uint8Array): Uint8Array {
 		const p = this.#place(id, offset, length, "read");
 		const held = this.#held.has(p.slot);
-		if (!held) Atomics.store(this.#pin, p.slot, 1);
+		if (!held) this.#take(id, p, "read");
 		try {
 			this.#current(id, p, "read");
 			return copyOut(this.#mem, p, offset, length, out, "read");
 		} finally {
-			if (!held) this.#unpin(p.slot);
+			if (!held) this.#unpin(p.slot, p.token);
 		}
 	}
 
@@ -616,21 +632,21 @@ export class ShmInPlace {
 		const p = this.#place(id, offset, data.length, "write");
 		if (!p.writable) throw new ShmError("EACCES", `write: export ${id} is read-only for the host`);
 		const held = this.#held.has(p.slot);
-		if (!held) Atomics.store(this.#pin, p.slot, 1);
+		if (!held) this.#take(id, p, "write");
 		try {
 			this.#current(id, p, "write");
 			eachRun(p, offset, data.length, (a, pos, n) => this.#mem.set(data.subarray(pos, pos + n), a));
 		} finally {
-			if (!held) this.#unpin(p.slot);
+			if (!held) this.#unpin(p.slot, p.token);
 		}
 	}
 
 	views(id: number, offset: number, length: number): Uint8Array[] {
 		const p = this.#place(id, offset, length, "views");
 		if (!this.#held.has(p.slot)) {
-			Atomics.store(this.#pin, p.slot, 1);
+			this.#take(id, p, "views");
 			if (!this.#held.size) queueMicrotask(() => this.#release());
-			this.#held.add(p.slot);
+			this.#held.set(p.slot, p.token);
 		}
 		this.#current(id, p, "views");
 		const out: Uint8Array[] = [];
@@ -659,13 +675,18 @@ export class ShmInPlace {
 		throw new ShmError("EAGAIN", `${what}: export ${id}'s page list changed or went away`);
 	}
 
-	#unpin(slot: number): void {
-		Atomics.store(this.#pin, slot, 0);
-		Atomics.notify(this.#pin, slot);
+	/** Pin with the token: a slot goes to another export after its own, whose pin is not to be touched. */
+	#take(id: number, p: ShmPlace, what: string): void {
+		if (Atomics.compareExchange(this.#pin, p.slot, 0, p.token) !== 0)
+			throw new ShmError("EAGAIN", `${what}: export ${id} is in use by another thread, or gone`);
+	}
+
+	#unpin(slot: number, token: number): void {
+		if (Atomics.compareExchange(this.#pin, slot, token, 0) === token) Atomics.notify(this.#pin, slot);
 	}
 
 	#release(): void {
-		for (const s of this.#held) this.#unpin(s);
+		for (const [s, token] of this.#held) this.#unpin(s, token);
 		this.#held.clear();
 	}
 }

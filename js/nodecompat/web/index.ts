@@ -8,7 +8,7 @@
 // for each. So one worker is kept waiting with that done. It runs one program
 // and ends with it, as any other: nothing of a program is left for the next.
 
-import { createNodeCommand, type WorkerHandle } from "../host.ts";
+import { createNodeCommand, type NodeCommandOptions, type WorkerHandle } from "../host.ts";
 import type { HostCommand } from "../../core/commands.ts";
 import { serveWorkers } from "../workers-host.ts";
 import type { NewThread, StopThread, ThreadExit } from "./threads.ts";
@@ -21,6 +21,8 @@ export interface WebNodeOptions {
 	lib: { [file in keyof LibUrls]: string | URL };
 	/** Keep a worker ready for the next program (default true): it starts sooner, for the memory of an idle one. */
 	spare?: boolean;
+	/** Programs that may share memory with the guest, for faster synchronous file system calls; none without. **Read NodeCommandOptions.direct (host.ts) first.** */
+	direct?: NodeCommandOptions["direct"];
 }
 
 interface Started {
@@ -98,6 +100,7 @@ export function nodeCommand(options: WebNodeOptions): HostCommand {
 	};
 	refill();
 	return createNodeCommand({
+		direct: options.direct,
 		spawn(): WorkerHandle {
 			const w = take(urls);
 			refill();

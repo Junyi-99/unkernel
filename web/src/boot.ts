@@ -2107,7 +2107,11 @@ export function start(): void {
 			const added = vm;
 			Promise.all([import("../../js/nodecompat/web/index.ts"), import("virtual:unkernel-node-lib")])
 				.then(async ([{ nodeCommand, NPM_SETUP }, lib]) => {
-					await added.addCommand("node", nodeCommand({ lib: lib.default }));
+					await added.addCommand("node", nodeCommand({
+						lib: lib.default,
+						// Root, and the images' user, who has sudo without a password: nobody gets more than they have.
+						direct: (program) => program.uid === 0 || program.uid === 1000,
+					}));
 					const r = await added.exec("sh", ["-c", NPM_SETUP], { user: "root" });
 					if (r.exitCode) throw new Error(`could not add the guest's npm (exit ${r.exitCode})`);
 				})

@@ -130,6 +130,13 @@
  * A caught signal is a channel (op 66): an SVCEVT DATA, u8 0, u8 the number,
  * for each one that came.
  *
+ * Synchronous calls can come through memory both sides see instead (the
+ * protocol: js/nodecompat/direct.ts): FSREQ op 70 AREA (16 bytes -> u32
+ * id) exports it with /dev/kwshm, and bit 0x8000 of an FSREQ's op says that
+ * the program is blocked on this call, so the next one may well come at once
+ * and be there: this process then looks for it a little before it sleeps
+ * (area_look()).
+ *
  * Datagram sockets are channels too, for js/nodecompat/udpbinding.ts: FSREQ
  * ops 40 UDPBIND, 41 UDPFD, 42 UDPCTL (and 43 IFADDRS), listed at do_fs(),
  * then SVCREQ ops
@@ -161,8 +168,10 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -172,11 +181,13 @@
 #include <grp.h>
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/signalfd.h>
 #include <sys/uio.h>
@@ -641,6 +652,7 @@ static sigset_t base_mask;	/* the signal mask children get */
 static sigset_t par_mask;	/* this process's (SIGCHLD is blocked once there are async children) */
 static int sigfd = -1;
 static int jobfd[2] = { -1, -1 };	/* the requests done by threads: see fs_start() */
+static int areadev = -1;	/* /dev/kwshm, whose closing (exit, exec) takes back the export: see op_area() */
 
 /* A string argument, allocated. */
 static char *rdstr_n(struct rd *r, size_t *len)
@@ -776,7 +788,7 @@ static pid_t do_spawn(const struct spawnreq *q, int par[3])
 	for (uint32_t m = 0; m < q->maps; m++) {
 		int from = q->map[m].from;
 
-		if (from < 0 || from == s || from == sigfd || from == jobfd[0] || from == jobfd[1] || fcntl(from, F_GETFD) < 0)
+		if (from < 0 || from == s || from == sigfd || from == jobfd[0] || from == jobfd[1] || from == areadev || fcntl(from, F_GETFD) < 0)
 			return -EBADF;
 		if ((int)q->map[m].to >= above)
 			above = q->map[m].to + 1;
@@ -1172,6 +1184,7 @@ static int op_udpbind(struct rd *r);
 static int op_udpfd(struct rd *r, struct buf *b);
 static int op_udpctl(struct rd *r, struct buf *b);
 static int op_ifaddrs(struct buf *b);
+static int op_area(struct rd *r, struct buf *b);
 
 /* The ops, numbered as js/nodecompat/protocol.ts. The answer's errno is
  * patched in at b->p[0..4]; `r` is past id and op. */
@@ -1391,6 +1404,9 @@ static int do_fs(unsigned int op, struct rd *r, struct buf *b)
 	case 4: {	/* CLOSE: i32 fd */
 		int fd = rd32(r);
 
+		/* Not the program's: with it the area would go. */
+		if (fd >= 0 && fd == areadev)
+			return EBADF;
 		return r->bad ? EINVAL : close(fd) ? errno : 0;
 	}
 	case 5: {	/* READ: i32 fd, u32 len, i64 pos (-1: the file's offset) -> bytes */
@@ -1750,6 +1766,8 @@ static int do_fs(unsigned int op, struct rd *r, struct buf *b)
 		return 0;
 	case 68:	/* OUT: see op_out() */
 		return op_out(r);
+	case 70:	/* AREA: see op_area() */
+		return op_area(r, b);
 	case 29:	/* LOOKUP: str host, u8 family -> (u8 family, u8 n, address)* */
 		return op_lookup(r, b);
 	case 26: {	/* CHDIR: str path (this process: what getcwd() says to the host's later relative opens) */
@@ -1807,6 +1825,9 @@ static void fs_answer(uint32_t id, unsigned int e, struct buf b)
 		free(b.p);
 }
 
+#define FS_SYNC	0x8000	/* in the op: the program is blocked on this call */
+static int look_due;	/* such a call was answered: look at the area once the answer is out */
+
 /*
  * What may wait for another process (the other end of a FIFO, a name server)
  * runs on a thread of its own, as on libuv's: here it would hold up all other
@@ -1816,6 +1837,7 @@ static void fs_answer(uint32_t id, unsigned int e, struct buf b)
 struct job {
 	uint32_t id;
 	unsigned int op, e;
+	int sync;
 	struct buf b;
 	size_t len;
 	unsigned char args[];
@@ -1837,6 +1859,7 @@ static void jobs_done(void)
 
 	while (read(jobfd[0], &j, sizeof(j)) == sizeof(j)) {
 		fs_answer(j->id, j->e, j->b);
+		look_due |= j->sync;
 		free(j);
 	}
 }
@@ -1883,7 +1906,7 @@ static int fs_may_wait(unsigned int op, struct rd r)
 }
 
 /* 0 if the request runs on a thread now. */
-static int fs_start(uint32_t id, unsigned int op, const unsigned char *args, size_t len)
+static int fs_start(uint32_t id, unsigned int op, int sync, const unsigned char *args, size_t len)
 {
 	struct job *j;
 	pthread_attr_t a;
@@ -1901,6 +1924,7 @@ static int fs_start(uint32_t id, unsigned int op, const unsigned char *args, siz
 		return ENOMEM;
 	j->id = id;
 	j->op = op;
+	j->sync = sync;
 	j->len = len;
 	memcpy(j->args, args, len);
 	pthread_attr_init(&a);
@@ -1917,12 +1941,15 @@ static int fs_start(uint32_t id, unsigned int op, const unsigned char *args, siz
 	return e;
 }
 
+static void area_sync(void);
+
 static void fs_request(const unsigned char *f, size_t len)
 {
 	static int started;
 	struct buf b = { 0 };
 	uint32_t id;
 	unsigned int op, e;
+	int sync;
 
 	if (len < 6)
 		return;
@@ -1944,12 +1971,312 @@ static void fs_request(const unsigned char *f, size_t len)
 	}
 	id = f[0] | f[1] << 8 | f[2] << 16 | (uint32_t)f[3] << 24;
 	op = f[4] | f[5] << 8;
+	sync = !!(op & FS_SYNC);
+	op &= ~FS_SYNC;
+	if (sync)
+		area_sync();
 	f += 6;
 	len -= 6;
-	if (fs_may_wait(op, (struct rd){ f, len, 0 }) && !fs_start(id, op, f, len))
+	if (fs_may_wait(op, (struct rd){ f, len, 0 }) && !fs_start(id, op, sync, f, len))
 		return;
 	e = fs_run(op, f, len, &b);
 	fs_answer(id, e, b);
+	look_due |= sync;
+}
+
+/* ---- Synchronous calls through shared memory (js/nodecompat/direct.ts) ---- */
+
+/* From the kernel's include/uapi/linux/kwshm.h, as in kwshm.c. */
+struct kwshm_export {
+	int32_t fd;
+	uint32_t flags;
+	uint64_t offset;
+	uint64_t length;
+	uint64_t size;
+	uint32_t id;
+	uint32_t pages;
+};
+#define KWSHM_IOC_EXPORT	_IOWR(0xBB, 0x00, struct kwshm_export)
+
+#define AREA_SIZE	(256 * 1024)
+#define AREA_DATA	64
+#define AREA_ROOM	(AREA_SIZE - AREA_DATA)
+#define OTHER_WAY	(-1)
+
+enum { ASLEEP, LOOKING, ASKED, TAKEN, ANSWERED, LEFT };
+
+struct area {
+	_Atomic uint32_t state, op, length, err;
+	unsigned char proof[16], pad[AREA_DATA - 32], data[AREA_ROOM];
+};
+_Static_assert(sizeof(struct area) == AREA_SIZE, "struct area");
+
+/*
+ * How long to look after an answer, and what counts as a short gap between an
+ * answer and the next call (as js/core/spin.ts: only after a short gap, and
+ * not after two looks in a row that found nothing). A call that came by the
+ * socket had the socket's way in its gap.
+ */
+#define LOOK_US		500
+/*
+ * The clock is a system call (there is no vDSO), the state word a load: this
+ * many looks at the word for one at the clock.
+ */
+#define LOOK_SPINS	256
+/*
+ * How often the other input is looked at (poll()) and the CPU offered to
+ * others (sched_yield()): often while nothing comes, as the program may have
+ * sent something by the socket instead; seldom while calls come.
+ */
+#define PEEK_IDLE_US	50
+#define PEEK_BUSY_US	1000
+
+static struct area *area;
+static unsigned char *area_args;	/* the arguments of a call, out of the program's reach */
+static uint32_t area_id;
+static int looking;			/* the state word is ours to look at */
+static int look_misses = 2;
+static int64_t look_last;		/* when the last answer went out, either way */
+
+static int64_t mono_us(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+/* /dev/kwshm, or a node made from /proc/misc when /dev has no devtmpfs (as kwshm.c). */
+static int open_kwshm(void)
+{
+	char buf[4096], node[40], *p;
+	unsigned int minor;
+	int fd = open("/dev/kwshm", O_RDWR | O_CLOEXEC), n, e;
+
+	if (fd >= 0 || errno != ENOENT)
+		return fd;
+	fd = open("/proc/misc", O_RDONLY | O_CLOEXEC);
+	n = fd < 0 ? -1 : read(fd, buf, sizeof(buf) - 1);
+	if (fd >= 0)
+		close(fd);
+	buf[n > 0 ? n : 0] = 0;
+	p = strstr(buf, " kwshm\n");
+	while (p && p > buf && p[-1] != '\n')
+		p--;
+	if (!p || sscanf(p, "%u kwshm", &minor) != 1) {
+		errno = ENODEV;
+		return -1;
+	}
+	snprintf(node, sizeof(node), "/tmp/.kwshm-%d", getpid());
+	unlink(node);
+	if (mknod(node, S_IFCHR | 0600, makedev(10, minor)))
+		return -1;
+	fd = open(node, O_RDWR | O_CLOEXEC);
+	e = errno;
+	unlink(node);
+	errno = e;
+	return fd;
+}
+
+/*
+ * AREA (op 70): 16 bytes, which go to the area so that the host knows it for
+ * this process's -> u32 the export's id, the same each time. The
+ * export and the mapping keep the memory, so the memfd itself is closed; both
+ * end with this process or its exec.
+ */
+static int op_area(struct rd *r, struct buf *b)
+{
+	struct kwshm_export x = { .fd = -1 };
+	void *map = MAP_FAILED;
+	int e;
+
+	if (r->left != sizeof(area->proof))
+		return EINVAL;
+	if (area) {
+		memcpy(area->proof, r->p, sizeof(area->proof));
+		return bput32(b, area_id) ? ENOMEM : 0;
+	}
+	/* With one CPU, looking would only keep it from whoever is to ask. */
+	if (sysconf(_SC_NPROCESSORS_ONLN) < 2)
+		return ENODEV;
+	areadev = open_kwshm();
+	if (areadev < 0)
+		return errno;
+	x.fd = memfd_create("kwcmd", MFD_CLOEXEC);
+	if (x.fd < 0 || ftruncate(x.fd, AREA_SIZE))
+		goto fail;
+	map = mmap(NULL, AREA_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, x.fd, 0);
+	if (map == MAP_FAILED)
+		goto fail;
+	area_args = malloc(AREA_ROOM);
+	if (!area_args || bgrow(b, 4)) {
+		errno = ENOMEM;
+		goto fail;
+	}
+	if (ioctl(areadev, KWSHM_IOC_EXPORT, &x))
+		goto fail;
+	close(x.fd);
+	area = map;
+	memcpy(area->proof, r->p, sizeof(area->proof));
+	area_id = x.id;
+	bput32(b, area_id);
+	return 0;
+fail:
+	e = errno;
+	free(area_args);
+	area_args = NULL;
+	if (map != MAP_FAILED)
+		munmap(map, AREA_SIZE);
+	if (x.fd >= 0)
+		close(x.fd);
+	close(areadev);
+	areadev = -1;
+	return e;
+}
+
+/*
+ * Whether a call is to go the other way: it is no plain file system call, it
+ * may wait for another process, or its answer may not fit. Besides READ,
+ * READFILE and READDIR the answers are at most a path (PATH_MAX).
+ */
+static int area_refuses(unsigned int op, struct rd r)
+{
+	char path[PATH_MAX];
+	struct rd q = r;
+	struct stat st;
+
+	switch (op) {
+	case 5:		/* READ: not run and then refused, it moves the file's offset */
+		rd32(&q);
+		if (rd32(&q) > AREA_ROOM)
+			return 1;
+		break;
+	case 21:	/* READFILE: a device or a pipe gives its bytes once. A file that says less than it has (/proc) is seen after. */
+		return !rdstr(&q, path) && !stat(path, &st) && !S_ISDIR(st.st_mode) &&
+		       (!S_ISREG(st.st_mode) || st.st_size > AREA_ROOM);
+	case 1 ... 4:
+	case 6 ... 20:
+	case 22 ... 26:
+	case 32 ... 38:
+		break;
+	default:
+		return 1;
+	}
+	return fs_may_wait(op, r);
+}
+
+/* The call in the area, which is TAKEN. */
+static void area_serve(void)
+{
+	static struct buf b;	/* kept: a large one is an mmap() and its page faults each time */
+	unsigned int op = atomic_load_explicit(&area->op, memory_order_relaxed);
+	size_t len = atomic_load_explicit(&area->length, memory_order_relaxed), n = 0;
+	int e = OTHER_WAY;
+
+	if (len <= AREA_ROOM) {
+		memcpy(area_args, area->data, len);
+		if (!area_refuses(op, (struct rd){ area_args, len, 0 })) {
+			b.len = 0;
+			e = fs_run(op, area_args, len, &b);
+			if (!b.p)
+				e = ENOMEM;
+			else if (!e)
+				n = b.len - 4;
+			/* Only READFILE and READDIR get here with too much, and can be run again. */
+			if (n > AREA_ROOM) {
+				e = OTHER_WAY;
+				n = 0;
+			}
+		}
+	}
+	if (n)
+		memcpy(area->data, b.p + 4, n);
+	atomic_store_explicit(&area->length, n, memory_order_relaxed);
+	atomic_store_explicit(&area->err, e, memory_order_relaxed);
+	atomic_store(&area->state, ANSWERED);
+	if (b.cap > 1 << 20) {
+		free(b.p);
+		b = (struct buf){ 0 };
+	}
+}
+
+/* A blocked program's call came by the socket. */
+static void area_sync(void)
+{
+	if (area && mono_us() - look_last < LOOK_US)
+		look_misses = 0;
+}
+
+/* The answer to one is out: look for the next, if that has paid. */
+static void area_start(void)
+{
+	uint32_t was = ASLEEP;
+
+	look_due = 0;
+	if (!area)
+		return;
+	look_last = mono_us();
+	if (look_misses >= 2)
+		return;
+	/* Not ASLEEP: it is LOOKING still, or an answer the program has yet to read; one we LEFT is the program's. */
+	looking = atomic_compare_exchange_strong(&area->state, &was, LOOKING) || (was >= LOOKING && was <= ANSWERED);
+}
+
+/* Stop looking: 0 if there is a call to serve first. */
+static int area_stop(void)
+{
+	uint32_t was = LOOKING;
+
+	if (!atomic_compare_exchange_strong(&area->state, &was, ASLEEP) && was == ANSWERED)
+		if (!atomic_compare_exchange_strong(&area->state, &was, LEFT) && was == LOOKING)
+			atomic_compare_exchange_strong(&area->state, &was, ASLEEP);
+	return was != ASKED;
+}
+
+/*
+ * Serve the calls in the area until none came for LOOK_US (0, not looking any
+ * more), or until there is other input (poll()'s result for `p`; to be called
+ * again). Nothing served here changes what `p` was made from.
+ */
+static int area_look(struct pollfd *p, int n)
+{
+	static int64_t peeked;
+
+	for (;;) {
+		uint32_t st = LOOKING;
+		int64_t now;
+
+		for (int i = 0; i < LOOK_SPINS; i++) {
+			st = atomic_load(&area->state);
+			if (st != LOOKING && st != ANSWERED)
+				break;
+		}
+		if (st == ASKED && atomic_compare_exchange_strong(&area->state, &st, TAKEN)) {
+			area_serve();
+			look_misses = 0;
+			now = look_last = mono_us();
+		} else if (st != LOOKING && st != ANSWERED) {
+			/* The program took its call back, and asks by the socket. */
+			looking = 0;
+			return 0;
+		} else {
+			now = mono_us();
+			if (now - look_last >= LOOK_US && area_stop()) {
+				look_misses++;
+				looking = 0;
+				return 0;
+			}
+		}
+		if (now - peeked >= (now - look_last >= PEEK_IDLE_US ? PEEK_IDLE_US : PEEK_BUSY_US)) {
+			int r;
+
+			sched_yield();
+			peeked = now;
+			r = poll(p, n, 0);
+			if (r)
+				return r;
+		}
+	}
 }
 
 /* ---- Process and socket service: channels ---- */
@@ -3923,7 +4250,7 @@ static int run(int argc, char **argv)
 		/* stdin is read once per STDIN, so the host's reading paces it. */
 		static struct pollfd p[4 + 3 * MAXCH];
 		static struct pe pe[3 * MAXCH];
-		int nc;
+		int nc, ready;
 
 		/* STDIN after the end: EOF again. */
 		if (resend_eof && BACKLOG() < 65536) {
@@ -3935,7 +4262,10 @@ static int run(int argc, char **argv)
 		p[2] = (struct pollfd){ .fd = sigfd, .events = POLLIN };
 		p[3] = (struct pollfd){ .fd = jobfd[0], .events = POLLIN };
 		nc = chan_poll(p + 4, pe);
-		if (poll(p, 4 + nc, -1) < 0) {
+		ready = looking ? area_look(p, 4 + nc) : 0;
+		if (!ready)
+			ready = poll(p, 4 + nc, -1);
+		if (ready < 0) {
 			if (errno == EINTR)
 				continue;
 			lost();
@@ -3990,6 +4320,8 @@ static int run(int argc, char **argv)
 			}
 		}
 		flush_out();
+		if (look_due && !BACKLOG())
+			area_start();
 	}
 }
 
