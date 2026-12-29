@@ -184,8 +184,8 @@
 //                                      image root instead of the overlay root; /data stays
 //                                      mounted (Settings' Safe mode button; .agents/data-disk.md)
 //   ?nodecompat=1                      experimental: the guest's `node` runs on the browser's
-//                                      JavaScript engine (js/nodecompat/web); without
-//                                      ciphers, TLS servers or worker_threads
+//                                      JavaScript engine (js/nodecompat/web); http2,
+//                                      worker_threads and more need its node.wasm in the build
 //   ?worker=1                          run the kernel in a Web Worker (the SDK's
 //                                      createKernel({ worker: true })), so it never blocks the
 //                                      page. The data disk and the Wisp network are built in the

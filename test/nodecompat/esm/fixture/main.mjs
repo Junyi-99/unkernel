@@ -74,7 +74,7 @@ await t("dyn json no attr", () => import("./data.json"));
 await t("dyn bad builtin", () => import("node:nope"));
 await t("dyn named missing", async () => { const m = await import("./lib.mjs"); return m.nothing; });
 await t("syntax error", async () => { const m = await import("./syntax-error-" + "none.mjs"); return m; });
-await t("dyn refused", () => import("node:cluster").then(() => "loaded"));  // the guest refuses it (ERR_UNSUPPORTED_BUILTIN)
+await t("dyn cluster", () => import("node:cluster").then(() => "loaded"));
 await t("dyn worker_threads", () => import("node:worker_threads").then((m) => typeof m.Worker));
 const rq = createRequire(import.meta.url);
 log("require in esm", rq("./cjs.cjs") === cjs, rq("./lib.mjs").answer, rq("cjs-pkg").version);

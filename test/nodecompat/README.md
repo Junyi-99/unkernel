@@ -29,14 +29,11 @@ package.json has one) and as the guest's `node`; diff the two outputs.
   attributes, typeless `.js` sniffed as ESM, `import.meta`, top-level await,
   `import()`, `require(esm)`, builtins (`fs`, `fs/promises`, `os`,
   `process`, `tty`, `module`, native ones), the error codes of failures.
-  The one expected difference: `node:cluster` is refused by the guest.
 - `cjs-import.js`: `import()` in a CommonJS file, next to comments and strings that
   look like one. The expected difference in a browser: `in an eval`, whose code
   the runtime does not see;
 - `cjs-resolve.js`: what `require()` finds and in which order, and that it sees
-  files as they are at that moment (changed, made or removed meanwhile). The
-  expected differences: `./f.txt` (Node loads an unknown extension as
-  JavaScript) and Node's own warnings.
+  files as they are at that moment (changed, made or removed meanwhile).
 - `esm-cjs-main.js`: a CommonJS program using `import()` and `require(esm)`;
   `esm-exit.mjs throw|exit|code|reject|missing|beforeExit`: exit codes and
   events of an ES module main.
@@ -45,7 +42,8 @@ package.json has one) and as the guest's `node`; diff the two outputs.
   BroadcastChannel, SharedArrayBuffer and Atomics, `error` and `exit`
   events and codes, stdout/stderr/stdin streams, nested workers, the guest's
   file system from a worker while the parent blocks in `Atomics.wait`,
-  `receiveMessageOnPort()` in such a parent, terminate, the main thread outliving its workers. `worker-esm.mjs`: the
+  `receiveMessageOnPort()` in such a parent, terminate, the main thread outliving its workers.
+  Its `limit of memory` is not for a browser, where it ends the page. `worker-esm.mjs`: the
   same from ES modules (an ESM worker, a CommonJS one given by URL).
 - `worker-net.js`: processes and sockets of worker threads: children and a
   server in several at once, and what a terminated one leaves open.
