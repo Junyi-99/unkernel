@@ -857,7 +857,7 @@ try {
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
 	if (flag("node-compat")) {
-		const r = await vm.exec("sudo", ["sh", "-c", NPM_SETUP]);
+		const r = await vm.exec("sh", ["-c", NPM_SETUP], { user: "root" });
 		if (r.exitCode) log(`[host] --node-compat: could not set up the guest's npm (exit ${r.exitCode})`);
 	}
 	vmReady(vm);

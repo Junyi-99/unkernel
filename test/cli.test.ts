@@ -120,6 +120,12 @@ describe("cli --run", { skip: noKernel, concurrency: 1 }, () => {
 		assert.match(missing.stderr, /--run: .*\/no\/such\/dir/);
 	});
 
+	test("--node-compat: the guest's node is the host's engine over the guest's files", async () => {
+		const r = await run(["--node-compat", "--run", "echo hi > /tmp/f; node -p 'require(\"fs\").readFileSync(\"/tmp/f\", \"utf8\").trim() + process.versions.v8'; node -e 'process.exit(7)'"]);
+		assert.equal(r.code, 7, r.stderr);
+		assert.equal(r.stdout, `hi${process.versions.v8}\n`);
+	});
+
 	test("on Alpine: as the image's user, or --user's", { skip: noAlpine }, async () => {
 		const r = await run(["--run", "id -un; cat /etc/alpine-release"], "", "alpine");
 		assert.equal(r.code, 0, r.stderr);

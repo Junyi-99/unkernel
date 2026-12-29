@@ -2108,7 +2108,7 @@ export function start(): void {
 			Promise.all([import("../../js/nodecompat/web/index.ts"), import("virtual:unkernel-node-lib")])
 				.then(async ([{ nodeCommand, NPM_SETUP }, lib]) => {
 					await added.addCommand("node", nodeCommand({ lib: lib.default }));
-					const r = await added.exec("sudo", ["sh", "-c", NPM_SETUP]);
+					const r = await added.exec("sh", ["-c", NPM_SETUP], { user: "root" });
 					if (r.exitCode) throw new Error(`could not add the guest's npm (exit ${r.exitCode})`);
 				})
 				.then(() => ui.hostLog("[host] the guest's node runs on this browser's engine (experimental)"))
