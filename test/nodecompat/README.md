@@ -108,6 +108,9 @@ them).
 - `internals.js`: `--expose-internals`, V8's options (`flags.ts` says which
   count, and what they do to other programs), vm modules, heap snapshots
   (says ok or throws, not diffed).
+- `inspector.js`: that the inspector is refused; with `NODECOMPAT_INSPECTOR=1` for
+  the host, profiles, coverage, the REPL's previews, and that a paused program and
+  its port end with its process (says ok or FAIL, not diffed).
 - `net-tls.js`: https and tls with a certificate (`CERT_DIR` holds
   `key.pem` and `cert.pem`; skipped without), and with `EXTERNAL=1` fetch,
   `https.get` and `dns.lookup` against example.com.
@@ -127,30 +130,45 @@ have no power instead of being hidden:
   descriptors, `process.binding`, the platform's `Worker` (whose threads could
   have other options). Threads of the program get the same start, and one with
   other options ends at once.
+- `codecache.ts`: V8 loads a code cache (`cachedData` of `node:vm`) without
+  checking it, so one that somebody made up is as good as a native module. The
+  engine gets only what it has made itself, in the same thread and from the same
+  source; any other counts as rejected, and the source is compiled. For the same
+  reason `NODE_COMPILE_CACHE` keeps only the JavaScript made of TypeScript.
 - `host.ts`, `workers-host.ts` and `flags.ts` check what a worker sends: the
   program can have made it up.
 
 This is as good as V8 and Node are: the memory is one process's. A bug in V8, or
 a native object of Node's called in a way that lib/ never does (a failed CHECK),
 can end the host's process, and so can a program that uses all of its memory.
+A thread with `resourceLimits` ends alone when it reaches its own limit, as far as
+that goes: V8 marks without small steps while there is one (`node.ts`), as it
+aborts if the limit is reached in one of those.
 A program sees some of the host: its processors, the memory and time the whole
-process uses, Node's version and path. For code that is hostile rather than
-untidy, run the host's process itself in a sandbox.
+process uses, Node's version and path. `Buffer.allocUnsafe()` shows it what the process has freed,
+unless the host's process runs with `--zero-fill-buffers`. For code that is
+hostile rather than untidy, run the host's process itself in a sandbox.
 
 Node's permission model is not a sandbox against hostile code either, by its own
 documentation; it is one of three layers here.
 
 Differences from Node that the diffs show or hide:
 
+- The inspector (`inspector`, `--inspect*`, `node inspect`) and what is made with
+  it (`--cpu-prof`, `--heap-prof`, coverage, the REPL's previews) are not there,
+  as in a Node built without it: `process.features.inspector` is false, the
+  module's functions throw `ERR_INSPECTOR_NOT_AVAILABLE`, the options end the
+  program with status 9. `NODECOMPAT_INSPECTOR=1` in the environment of the
+  host's process (not the guest's) allows it, for programs you trust: **with it
+  a program can get at the host.** A debugger reads the scopes of every function
+  in the program's thread, also those of the runtime, which hold what the rest
+  of this section takes away. The port is the guest's, the files too.
 - Options of V8's that it calls unfinished or for tests, `--allow-natives-syntax`
   too, are taken without effect, as is `v8.setFlagsFromString()` but for
   `--expose-gc`.
 - `WebSocket` and `EventSource` cannot connect: the platform's would, from the host.
 - `enableTrace` of TLS prints nothing: OpenSSL would, on the host's stderr.
 - `breakOnSigint` of vm and the REPL does not stop code that runs.
-- The REPL shows no previews: they need the inspector, which could read the
-  runtime's own variables.
-
 - Startup snapshots (`--build-snapshot`, `--snapshot-blob`) are refused with
   exit code 9, and `v8.setHeapSnapshotNearHeapLimit()` throws. There is no
   `ShadowRealm`: its module loader would read the host's files.

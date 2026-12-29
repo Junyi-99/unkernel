@@ -61,8 +61,6 @@ export const v8: ModuleSpec = {
 				},
 			};
 		}
-		// Where coverage is written is the host's: none.
-		if (name === "profiler") return { setCoverageDirectory() {}, setSourceMapCacheGetter() {}, takeCoverage() {}, stopCoverage() {} };
 		return undefined;
 	},
 };

@@ -7,7 +7,6 @@
 //   node test/nodecompat/host/requests.cjs --generate DIR       only write that program
 //   node test/nodecompat/host/requests.cjs [-v] PROGRAM ARG...  that program (options of node's before it); -v lists the requests;
 //                                                               variables for it alone are in GUEST_ENV, as JSON
-const { Worker } = require("node:worker_threads");
 const fs = require("node:fs"), path = require("node:path"), os = require("node:os");
 
 const OPS = { 1: "stat", 2: "fstat", 3: "open", 4: "close", 5: "read", 6: "write", 7: "readdir", 8: "mkdir", 9: "rmdir", 10: "unlink", 11: "rename", 12: "readlink", 13: "symlink", 14: "realpath", 15: "chmod", 19: "access", 20: "mkdtemp", 21: "readfile", 22: "writefile" };
@@ -63,10 +62,10 @@ function answer(op, args) {
 	}
 }
 
-function run(argv, { verbose = false, quiet = false } = {}) {
+async function run(argv, { verbose = false, quiet = false } = {}) {
 	const count = { waits: 0, requests: 0, async: 0, code: undefined, ms: 0, stdout: "", stderr: "" };
 	const sab = new SharedArrayBuffer(16 + (1 << 20)), ctl = new Int32Array(sab, 0, 4), stash = new Map();
-	const w = new Worker(path.join(__dirname, "../../../js/nodecompat/worker-node.ts"), { execArgv: ["--expose-internals"] });
+	const { start } = await import("../../../js/nodecompat/node.ts"), w = start().worker;
 	const say = (kind, all) => {
 		if (!verbose) return;
 		console.error(kind, all.map(([op, a]) => { const n = Buffer.from(a).readUInt32LE(0); return `${OPS[op] ?? op}${n && n < a.length ? ` ${Buffer.from(a).toString("utf8", 4, 4 + n)}` : ""}`; }).join(" | "));
@@ -77,7 +76,7 @@ function run(argv, { verbose = false, quiet = false } = {}) {
 		if (data.length <= 1 << 20) new Uint8Array(sab, 16).set(data);
 		else stash.set(id, data);
 		ctl[3] = +(data.length > 1 << 20);
-		Atomics.store(ctl, 0, 1);
+		Atomics.store(ctl, 0, id);
 		Atomics.notify(ctl, 0);
 	};
 	const later = (r) => { count.async++; say("async", [[r.op, r.args]]); const [errno, data] = answer(r.op, r.args); w.postMessage({ t: "fsres", id: r.id, errno, data: new Uint8Array(data) }); };

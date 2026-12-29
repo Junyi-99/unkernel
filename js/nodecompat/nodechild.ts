@@ -8,14 +8,14 @@
 // the platform's own.
 
 import { createChildBinding, type ChildBindingDeps } from "./childbinding.ts";
-import type { NodeLib } from "./nodelib.ts";
+import { matches, type NodeLib } from "./nodelib.ts";
 import { uvBinding } from "./svc.ts";
 
 /** The modules compiled from source here. */
 export const CHILD_COMPILED = /^(child_process|internal\/child_process|internal\/child_process\/serialization|internal\/socket_list)$/;
 
-export const isOwnChild = (id: string): boolean => id.startsWith("internal/") && CHILD_COMPILED.test(id);
-export const hasChildBinding = (name: string): boolean => /^(process_wrap|pipe_wrap|spawn_sync)$/.test(name);
+export const isOwnChild = (id: string): boolean => id.startsWith("internal/") && matches(CHILD_COMPILED, id);
+export const hasChildBinding = (name: string): boolean => matches(/^(process_wrap|pipe_wrap|spawn_sync)$/, name);
 
 export function createNodeChildProcess(lib: NodeLib, d: ChildBindingDeps & { timers: unknown; internal?(id: string): unknown }) {
 	const b = createChildBinding(d);
@@ -30,11 +30,11 @@ export function createNodeChildProcess(lib: NodeLib, d: ChildBindingDeps & { tim
 		timers: d.timers,
 	};
 	const require = (id: string): any => {
-		id = id.replace(/^node:/, "");
+		if (id.startsWith("node:")) id = id.slice(5);
 		if (Object.hasOwn(replaced, id)) return replaced[id];
 		// With --permission a child gets the program's options.
 		if (d.internal && (id === "internal/process/permission" || id === "internal/options")) return d.internal(id);
-		if (!CHILD_COMPILED.test(id)) return lib.require(id);
+		if (!matches(CHILD_COMPILED, id)) return lib.require(id);
 		let m = cache.get(id);
 		if (m) return m.exports;
 		m = { exports: {} };

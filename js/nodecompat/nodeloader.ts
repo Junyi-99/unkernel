@@ -46,9 +46,21 @@ const FIRST = [
 	"internal/modules/esm/utils", "internal/modules/esm/get_format", "internal/source_map/source_map_cache", "internal/process/execution", "internal/vm",
 	"internal/main/run_main_module",
 ];
-/** One step for each. */
+/** One step for each, with the platform's modules that it requires. */
 export function compileAhead(lib: NodeLib): (() => void)[] {
-	return [() => lib.ahead!(...realmSource(lib)), ...FIRST.map((id) => () => lib.ahead!(lib.source(id), PARAMS, `node:${id}`))];
+	const theirs = (id: string) => {
+		// (internal/deps are big, and few programs need one.)
+		for (const [, name] of lib.source(id).matchAll(/require\('(internal\/(?!deps\/)[^']+)'\)/g)) {
+			if (FIRST.includes(name!) || LOADER_COMPILED.test(name!)) continue;
+			try {
+				lib.require(name!);
+			} catch { /* one behind a flag of Node's */ }
+		}
+	};
+	return [() => lib.ahead!(...realmSource(lib)), ...FIRST.map((id) => () => {
+		lib.ahead!(lib.source(id), PARAMS, `node:${id}`);
+		theirs(id);
+	})];
 }
 /** What nodemods.ts takes from here for the others. */
 export const loaderSpec = (load: (id: string) => any): ModuleSpec => ({
@@ -78,15 +90,14 @@ export function createNodeLoader(d: NodeLoaderDeps) {
 	const files = createModulesBinding({ lib, look, path: d.path });
 	const cached = createCompileCache({
 		lib, process, path: d.path, sync: d.sync, many: d.many, arch: d.arch, stderr: d.stderr,
-		esm: () => ({ registerModule: require("internal/modules/esm/utils").registerModule, loader: require("internal/modules/esm/loader").getOrInitializeCascadedLoader }),
 	});
 
 	const cache = new Map<string, { exports: any }>();
 	const own = new Map<string, unknown>();
 	const bindings: Record<string, unknown> = {
 		modules: { ...files.modules, ...cached.modules },
-		contextify: { ...cached.contextify, ...withoutProto(d) },
-		module_wrap: cached.module_wrap,
+		contextify: { ...lib.internalBinding("contextify") as object, ...withoutProto(d) },
+		module_wrap: lib.internalBinding("module_wrap"),
 		fs: files.fs,
 		credentials: { ...lib.internalBinding("credentials") as object, safeGetenv: (name: string) => process.env[name] },
 	};

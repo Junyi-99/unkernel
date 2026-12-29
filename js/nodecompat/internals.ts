@@ -18,7 +18,7 @@
 // the public modules do; any other is refused, so that none of this leads to
 // the host.
 
-import type { NodeLib } from "./nodelib.ts";
+import { matches, type NodeLib } from "./nodelib.ts";
 
 /** A loader that has its own copies of some modules and bindings. */
 export interface LibOwner {
@@ -43,6 +43,8 @@ export interface InternalsDeps {
 	createBlobFromFilePath: unknown;
 	/** The program runs under Node's permission model. */
 	permission: boolean;
+	/** The program may use the inspector (host.ts). */
+	inspect: boolean;
 	/** The modules of --require are being loaded. */
 	preloading(): boolean;
 }
@@ -117,6 +119,7 @@ export function createInternals(d: InternalsDeps) {
 		},
 		// Without --permission a program may do all.
 		...d.permission ? {} : { permission: (own) => own ?? { has: () => true, drop() {} } },
+		...d.inspect ? {} : { config: () => ({ ...(lib.internalBinding("config") as object), hasInspector: false }) },
 		// Data in memory; the one that reads a file is nodefs.ts's.
 		blob: () => {
 			const { createBlobFromFilePath: _, ...rest } = lib.internalBinding("blob") as any;
@@ -175,7 +178,7 @@ export function createInternals(d: InternalsDeps) {
 		}
 		const owner = d.owners.find((o) => o.owns(id));
 		if (owner) return owner.get(id);
-		if (PLATFORM.test(id)) return lib.source(id) === undefined ? undefined : lib.require(id);
+		if (matches(PLATFORM, id)) return lib.source(id) === undefined ? undefined : lib.require(id);
 		let m: { exports: any; isPreloading?: boolean } | undefined = cache.get(id);
 		if (m) return m.exports;
 		const source = lib.source(id);
@@ -193,7 +196,7 @@ export function createInternals(d: InternalsDeps) {
 	}
 	/** require() of a module that is compiled here. */
 	function requireFor(id: string): any {
-		id = id.replace(/^node:/, "");
+		if (id.startsWith("node:")) id = id.slice(5);
 		const m = id.startsWith("internal/") ? internal(id) : d.builtin(id) ?? (id.startsWith("_") ? lib.require(id) : undefined);
 		if (m === undefined) throw new TypeError(`Missing internal module '${id}'`);
 		return m;

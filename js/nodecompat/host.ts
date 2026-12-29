@@ -15,6 +15,7 @@
 // in; an asynchronous one is answered by a message.
 
 import type { HostCommand, HostCommandContext } from "../core/commands.ts";
+import { createInspector, type Inspector, type InspectTarget } from "./inspect-host.ts";
 import type { EngineNeeds } from "./flags.ts";
 import { gather } from "./protocol.ts";
 import type { InitMessage } from "./runtime.ts";
@@ -27,6 +28,8 @@ export interface WorkerHandle {
 	onExit(cb: (code: number | undefined) => void): void;
 	onError(cb: (err: Error) => void): void;
 	terminate(): void;
+	/** The V8 inspector of its threads, where the platform reaches it from here and the program may use it (node.ts, inspect-node.ts). */
+	inspect?: InspectTarget;
 }
 
 export interface NodeCommandOptions {
@@ -57,6 +60,8 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 	const err = ctx.stderr.getWriter();
 	const stdin = ctx.stdin.getReader();
 	let code: number | undefined;
+	/** The program's inspector: there once it asked for one. */
+	let inspector: Inspector | undefined;
 
 	return new Promise<number>((resolve) => {
 		let done = false;
@@ -64,6 +69,7 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 			if (done) return;
 			flushOutput();
 			done = true;
+			inspector?.release();
 			w.terminate();
 			out.releaseLock();
 			err.releaseLock();
@@ -104,8 +110,10 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 				end(1);
 			});
 			mine.onExit((c) => {
+				if (mine !== w) return;
+				const last = () => end(code ?? c ?? 0);
 				// Messages the worker posted before it ended are delivered first, but a turn later.
-				if (mine === w) setTimeout(() => end(code ?? c ?? 0), 0);
+				setTimeout(() => (inspector ? void inspector.ended().then(last) : last()), 0);
 			});
 			mine.onMessage((m) => {
 				if (mine !== w) return;
@@ -222,13 +230,23 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 				case "exit":
 					code = m.code;
 					break;
+				case "inspect":
+					if (!w.inspect) break;
+					inspector ??= createInspector({
+						target: w.inspect, version: String(m.version),
+						send: (data) => void ctx.svc!.send(data).catch(swallow),
+						stderr: (text) => void err.write(text).catch(swallow),
+						post: (r) => { if (!done) w.post(r); },
+					});
+					inspector.message(m);
+					break;
 			}
 		};
 
-		ctx.svc?.onEvent((data) => w.post({ t: "svcev", data }));
+		ctx.svc?.onEvent((data) => { if (!inspector?.event(data)) w.post({ t: "svcev", data }); });
 		const init: InitMessage = {
 			t: "init", argv: [...ctx.args], argv0: ctx.argv0, env: { ...ctx.env }, cwd: ctx.cwd, pid: ctx.pid, uid: ctx.uid, gid: ctx.gid,
-			isTTY: { ...ctx.isTTY }, stdioTypes: ctx.stdioTypes, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, ids: new SharedArrayBuffer(8),
+			isTTY: { ...ctx.isTTY }, stdioTypes: ctx.stdioTypes, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, ids: new SharedArrayBuffer(8), inspect: !!w.inspect,
 			scope: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""),
 		};
 		attach(w);

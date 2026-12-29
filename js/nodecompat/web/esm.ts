@@ -198,6 +198,9 @@ function rewritingVersion(): string {
 	return (h >>> 0).toString(16);
 }
 
+/** Taken before the program can have another (platform.ts). */
+const { Function: compileFunction } = globalThis;
+
 export function createEsmEngine(deps: EsmDeps) {
 	let hooks: Hooks | undefined;
 	const records = new Map<string, Record_>();
@@ -298,7 +301,7 @@ export function createEsmEngine(deps: EsmDeps) {
 		r.indirect = new Map(made.indirect);
 		r.stars = made.stars;
 		r.async = made.async;
-		const factory = new Function("__kw_scope", "__kw_export", "__kw_meta", "__kw_import", made.body);
+		const factory = compileFunction("__kw_scope", "__kw_export", "__kw_meta", "__kw_import", made.body);
 		const meta: Record<string, unknown> = Object.create(null);
 		meta.url = url;
 		if (url.startsWith("file:")) {

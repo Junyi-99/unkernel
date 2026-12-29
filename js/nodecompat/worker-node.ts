@@ -5,9 +5,7 @@
 // buffer, crypto, zlib, ...).
 
 import * as host from "./disarm.ts"; // first
-import { CHILD_COMPILED } from "./nodechild.ts";
-import { FS_COMPILED } from "./nodefs.ts";
-import { LIB_HTTP, type NodeLib } from "./nodelib.ts";
+import type { NodeLib } from "./nodelib.ts";
 import { compileAhead } from "./nodeloader.ts";
 import { run, type InitMessage, type Port } from "./runtime.ts";
 import type { MessagePort } from "node:worker_threads";
@@ -65,18 +63,18 @@ function asPort(p: MessagePort): Port {
 }
 
 // Node's own lib/ for nodelib.ts: its sources and internal modules, which node.ts makes reachable with
-// --expose-internals. Loaded here, before the runtime registers its ESM hooks, which would take these
-// requires for the guest's.
-/** While the platform loads something for itself: the hooks, which answer with the guest's modules, stand aside. */
-let forPlatform = false;
-function platformRequire(id: string): unknown {
-	const was = forPlatform;
-	forPlatform = true;
-	try {
-		return require(id);
-	} finally {
-		forPlatform = was;
-	}
+// --expose-internals.
+/**
+ * They are loaded when asked for, which can be while the program runs, so not by the platform's require(): that asks the
+ * hooks, tells diagnostics channels, and calls methods the program can have changed. This is what it ends with itself.
+ */
+function platformInternals(): (id: string) => unknown {
+	const { loadBuiltinModule } = require("internal/modules/helpers") as { loadBuiltinModule(id: string): { exports: unknown } | undefined };
+	return (id) => {
+		const m = loadBuiltinModule(id);
+		if (!m) throw Object.assign(new Error(`Cannot find module '${id}'`), { code: "MODULE_NOT_FOUND" });
+		return m.exports;
+	};
 }
 
 function loadNodeLib(): NodeLib | undefined {
@@ -85,28 +83,23 @@ function loadNodeLib(): NodeLib | undefined {
 	try {
 		const { internalBinding, primordials } = require("internal/test/binding");
 		const natives = internalBinding("builtins").natives as Record<string, string>;
-		const internals = new Map<string, unknown>();
-		for (const id of [...LIB_HTTP, ...Object.keys(natives).filter((n) => FS_COMPILED.test(n) || CHILD_COMPILED.test(n))]) {
-			for (const [, name] of natives[id]!.matchAll(/require\('(internal\/[^']+)'\)/g)) {
-				// internal/blob would read the platform's files: nodefs.ts has its own.
-				if (/^internal\/(deps\/(?!minimatch)|blob$)/.test(name!) || FS_COMPILED.test(name!) || CHILD_COMPILED.test(name!) || internals.has(name!)) continue;
-				try {
-					internals.set(name!, require(name!));
-				} catch { /* one behind a flag of Node's: what needs it fails when it does */ }
-			}
-		}
-		// child_process checks its cwd with the platform's own (it only validates).
-		try {
-			internals.set("internal/fs/utils", require("internal/fs/utils"));
-		} catch { /* as above */ }
+		const { compileFunction } = internalBinding("builtins") as { compileFunction(id: string): Function };
+		const internals = new Map<string, unknown>(), load = platformInternals();
 		// The platform's says that there is a permission model (disarm.ts). The program's own, if it asks for one, is nodemods.ts's.
 		internals.set("internal/process/permission", { isEnabled: () => false, has: () => true, drop() {}, availableFlags: () => [] });
+		/** What Node itself does, which has V8's code for its lib/ at hand: a new function at each call. */
+		const compile = (code: string, params: string[], filename: string): Function => {
+			const id = filename.slice("node:".length);
+			if (code !== natives[id]) return vm.compileFunction(code, params, { filename });
+			const fn = compileFunction(id);
+			// These take other parameters than a module does.
+			return id.startsWith("internal/main/") || id.startsWith("internal/bootstrap/") ? (_exports: unknown, require: unknown, _module: unknown, ...rest: unknown[]) => fn(rest[0], require, rest[1], rest[2]) : fn;
+		};
 		return {
 			source: (id) => natives[id]!,
 			require: (id) => {
 				if (!id.startsWith("internal/")) return host.builtin(`node:${id}`);
-				// Those of modules few programs use (nodemods.ts) are loaded when asked for.
-				if (!internals.has(id)) internals.set(id, platformRequire(id));
+				if (!internals.has(id)) internals.set(id, load(id));
 				return internals.get(id);
 			},
 			internalBinding,
@@ -114,9 +107,9 @@ function loadNodeLib(): NodeLib | undefined {
 			compile(code, params, filename) {
 				const fn = ahead.get(filename);
 				ahead.delete(filename);
-				return fn ?? vm.compileFunction(code, params, { filename });
+				return fn ?? compile(code, params, filename);
 			},
-			ahead: (code, params, filename) => void ahead.set(filename, vm.compileFunction(code, params, { filename })),
+			ahead: (code, params, filename) => void ahead.set(filename, compile(code, params, filename)),
 		};
 	} catch {
 		return undefined; // without --expose-internals: the runtime uses its own modules
@@ -159,8 +152,8 @@ function start(p: Port, init: InitMessage): void {
 			registerHooks(h) {
 				hooked = true;
 				registerHooks({
-					resolve: (s: any, c: any, next: any) => (forPlatform ? next(s, c) : h.resolve(s, c, next)),
-					load: (u: any, c: any, next: any) => (forPlatform ? next(u, c) : h.load(u, c, next)),
+					resolve: (s: any, c: any, next: any) => h.resolve(s, c, next),
+					load: (u: any, c: any, next: any) => h.load(u, c, next),
 				} as any);
 			},
 			importEsm: (url) => import(url),

@@ -16,7 +16,7 @@ import type { Answer, Bridge } from "./guestfs.ts";
 import type { NodeLib } from "./nodelib.ts";
 import type { Scope } from "./permission.ts";
 import type { InitMessage } from "./runtime.ts";
-import { ERRNAMES, EV, FSOP, i32, SIGNALS, u32, type ChanHandler, type Svc } from "./svc.ts";
+import { ERRNAMES, EV, FSOP, i32, signalName, SIGNALS, u32, type ChanHandler, type Svc } from "./svc.ts";
 import { guestInterfaces } from "./udpbinding.ts";
 
 /** kwcmd.c's do_fs() has the arguments. */
@@ -47,6 +47,8 @@ export interface ProcessDeps {
 	writeErr(text: string): void;
 	/** End with this code: the 'exit' event is over. */
 	quit(code: number): void;
+	/** Before a signal of its own that most likely ends it: profiles are written then. */
+	killed(signal: number): void;
 	/** --trace-exit. `by`: the function whose caller is told. */
 	traceExit(code: number, by: Function): void;
 	/** An option of Node's, as the program was started with it (options.ts). */
@@ -190,14 +192,17 @@ export function createProcessBindings(d: ProcessDeps) {
 			if (mine >= 0) theirs.splice(mine, 1);
 			return [...requests(), ...active().map((h) => h.resource), ...theirs];
 		},
-		_kill: (pid: number, sig: number) => uv(d.svc().kill(pid, sig)),
+		_kill(pid: number, sig: number): number {
+			if (pid === init.pid && sig && !process.listenerCount(signalName(sig))) d.killed(sig);
+			return uv(d.svc().kill(pid, sig));
+		},
 		// At once, and by nothing that async_hooks would tell of.
 		_rawDebug: (text: string) => void d.fs().writeSync(2, `${text}\n`),
 		_debugProcess(pid: number): void {
 			const errno = d.svc().kill(pid, SIGNALS.SIGUSR1!);
 			if (errno) throw errnoException(errno, "kill");
 		},
-		_debugEnd() {},
+		_debugEnd: () => void d.internal("internal/nodecompat/inspector")?.end(),
 		abort(): void {
 			d.svc().kill(init.pid, SIGNALS.SIGABRT!);
 			d.quit(134);
@@ -459,9 +464,9 @@ export function setupProcess(d: ProcessDeps, b: ProcessBindings, mainThread: () 
 		title = String(v);
 		retitle();
 	});
-	let debugPort = 0;
-	accessor("debugPort", () => debugPort || (d.option("--inspect-port") as { port: number } | undefined)?.port || 9229, (v) => {
-		const port = Number(v) || 0;
+	let debugPort: number | undefined;
+	accessor("debugPort", () => debugPort ?? (d.option("--inspect-port") as { port: number } | undefined)?.port ?? 9229, (v) => {
+		const port = Number(v) | 0;
 		if ((port !== 0 && port < 1024) || port > 65535) throw new RangeError("process.debugPort must be 0 or in range 1024 to 65535");
 		debugPort = port;
 	});

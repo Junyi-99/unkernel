@@ -25,7 +25,7 @@ export const repl: ModuleSpec = {
 		},
 		"internal/modules/run_main": () => ({ runEntryPointWithESMLoader: (run: () => unknown) => run() }),
 		// evalScript(name, code, breakFirstLine, print): for -i -e.
-		"internal/process/execution": () => ({ evalScript: (_name: string, code: string, _break: boolean, print: boolean) => d.evalString(code, print) }),
+		"internal/process/execution": () => ({ tryGetCwd: d.cwd, evalScript: (_name: string, code: string, _break: boolean, print: boolean) => d.evalString(code, print) }),
 		// The list of built-in modules: the program's, not the platform's (whose module for it cannot be required).
 		"internal/bootstrap/realm": () => {
 			const { isBuiltin } = d.builtin("module");

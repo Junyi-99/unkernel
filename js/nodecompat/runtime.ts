@@ -18,6 +18,7 @@ import { createNodeModules, SCHEME_ONLY } from "./nodemods.ts";
 import { createFs, type Answer } from "./guestfs.ts";
 import { createNodeFs } from "./nodefs.ts";
 import { createGuestNet, GUEST_MODULES } from "./guestnet.ts";
+import { inspectorProcess, wanted, type InspectorBinding } from "./inspectorbinding.ts";
 import { parseOptions } from "./options.ts";
 import { gather, Args, ERRNO, OP } from "./protocol.ts";
 import { BUILTIN_KEY, CJS_KEY, createEsm, fileUrl, type Hooks } from "./esm.ts";
@@ -25,7 +26,7 @@ import { createModuleFiles, type ModuleFiles } from "./modfiles.ts";
 import { createNodeLoader, loaderSpec, type NodeLoader } from "./nodeloader.ts";
 import { createResolver } from "./resolve.ts";
 import { runTask } from "./taskrun.ts";
-import { EV, FSOP } from "./svc.ts";
+import { EV, FSOP, SIGNALS } from "./svc.ts";
 import { createProcessBindings, PROCOP, setupProcess, type ProcessDeps } from "./processbinding.ts";
 import { createStdio } from "./stdio.ts";
 import { guestInterfaces } from "./udpbinding.ts";
@@ -50,6 +51,8 @@ export interface InitMessage {
 	sab: SharedArrayBuffer;
 	/** The guest's kwcmd has the process and socket service (svc.ts). */
 	svc?: boolean;
+	/** The host allows the program the V8 inspector (node.ts), and serves its port (inspect-host.ts). */
+	inspect?: boolean;
 	/** The second worker of a program whose options need one of their own (flags.ts). */
 	again?: boolean;
 	/** Numbers for the whole program, its worker threads included: the last channel of the service, the last thread. */
@@ -113,9 +116,10 @@ const PASSTHROUGH = new Set([
 ]);
 /** Modules that would reach the platform's own machine instead of the guest: refused until they are implemented against the guest. */
 const REFUSED = new Set([
-	"cluster", "dgram", "http2", "inspector", "repl", "trace_events",
+	"cluster", "dgram", "http2", "inspector", "inspector/promises", "repl", "trace_events",
 	"wasi", "worker_threads", "domain",
 ]);
+const NO_INSPECTOR = "Inspector is not available (nodecompat: the host allows it with NODECOMPAT_INSPECTOR=1)";
 /** Properties of process that are there when an option has a value. */
 const OPTION_PROPERTIES = [
 	["noDeprecation", "--deprecation", false], ["traceDeprecation", "--trace-deprecation", true],
@@ -332,27 +336,22 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	// -- process -------------------------------------------------------------
 	// Its class has this name, which errors and util.inspect() show.
 	const proc: any = new (class process extends EventEmitter {})();
-	let exiting = false;
-	function finish(code: number): void {
-		if (isNode) return quit(code);
-		if (exiting) return;
-		exiting = proc._exiting = true;
+	/** What --inspect, --cpu-prof, --heap-prof and NODE_V8_COVERAGE do. */
+	let inspector: InspectorBinding | undefined;
+	/** The program has the inspector module, its port and `node inspect`. */
+	const inspectable = !!init.inspect && !!plat.nodeLib;
+	/** "exit", for a process that is not Node's own. What a listener throws is the caller's to deal with. */
+	const emitExit = (code: number): void => {
+		proc._exiting = true;
 		if (code) proc.exitCode = code; // else it stays undefined, if it is
-		try {
-			proc.emit("exit", code);
-		} catch (e) {
-			printError(e);
-			proc.exitCode = 1;
-		}
-		nodeLoader?.end();
-		tracing?.end();
-		port.post({ t: "exit", code: (proc.exitCode ?? code) & 0xff });
-	}
+		proc.emit("exit", code);
+	};
 	const writeErr = (s: string): void => void (isNode ? stdio!.write(2, enc.encode(s)) : init.worker ? simple!.stderr.write(s) : port.post({ t: "out", fd: 2, data: enc.encode(s) }));
-	/** The end of a program with Node's own process: what it does before is over. */
+	/** The end of a program: what it does before is over. A browser's worker stops here, so nothing may be left to write. */
 	let ended = false;
 	const quit = (code: number, real_ = true): void => {
 		if (!ended) {
+			inspector?.finish();
 			nodeLoader?.end();
 			tracing?.end();
 			port.post({ t: "exit", code: code & 0xff });
@@ -364,7 +363,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	let tracing: Tracing | undefined;
 	/** --trace-exit: who ended the program, or the thread. */
 	const traceExit: (code: unknown, by?: Function) => void = (code, by = traceExit) => {
-		if (!given("--trace-exit") || exiting) return;
+		if (!given("--trace-exit") || ended || (!isNode && proc._exiting)) return;
 		const o = { stack: "" };
 		Error.captureStackTrace(o, by);
 		const { stack } = o;
@@ -387,7 +386,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		env, pid: init.pid, ppid: 1, exitCode: undefined, domain: null,
 		// How the platform's Node was built, but for the machine.
 		config: { ...real.config, variables: { ...real.config?.variables, host_arch: "arm64", target_arch: "arm64" } },
-		features: Object.defineProperties({}, Object.getOwnPropertyDescriptors(real.features ?? {})),
+		features: Object.defineProperties({}, { ...Object.getOwnPropertyDescriptors(real.features ?? {}), inspector: { value: inspectable, enumerable: true, configurable: true, writable: true } }),
 		stdin: simple?.stdin, stdout: simple?.stdout, stderr: simple?.stderr,
 		cwd: () => getCwd(),
 		chdir(d: string) {
@@ -405,8 +404,9 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			traceExit(code ?? proc.exitCode ?? 0);
 			proc.off("exit", unsettled);
 			if (code !== undefined) proc.exitCode = code;
-			finish(code ?? proc.exitCode ?? 0);
-			real.exit(code ?? proc.exitCode ?? 0);
+			if (!proc._exiting) emitExit(proc.exitCode ?? 0);
+			quit(proc.exitCode ?? 0, false);
+			real.exit(proc.exitCode ?? 0);
 		},
 		reallyExit(code: number) { real.exit(code); },
 		abort() {
@@ -449,7 +449,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		},
 	});
 	proc[Symbol.toStringTag] = "process";
-	if (init.worker) workerProcess(proc, real, (plat.nodeLib ?? plat.fsLib)!, { exit: (code) => (traceExit(code ?? proc.exitCode ?? 0), proc.off("exit", unsettled)), ended: () => tracing?.end() });
+	if (init.worker) workerProcess(proc, real, (plat.nodeLib ?? plat.fsLib)!, { exit: (code) => (traceExit(code ?? proc.exitCode ?? 0), proc.off("exit", unsettled)), ended() { inspector?.finish(); tracing?.end(); } });
 	proc.hrtime.bigint = real.hrtime.bigint;
 	// The platform's path and url ask its process for the directory a relative path starts from: the program's, not the host's.
 	real.cwd = () => proc.cwd();
@@ -486,8 +486,13 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	};
 	const die = (e: unknown, code: number) => {
 		abortOn(e);
-		finish(code);
+		if (!proc._exiting) {
+			try {
+				emitExit(code);
+			} catch { /* as Node: this error is not told */ }
+		}
 		printError(e);
+		quit(proc.exitCode ?? code, false);
 		real.exit(proc.exitCode ?? code);
 	};
 	/** An error nobody caught, in the order of Node's (lib/internal/process/execution.js, and what C++ does after it). */
@@ -501,6 +506,9 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				handled = true;
 			} else handled = proc.emit("uncaughtException", e, origin);
 		} catch (thrown) {
+			// Its listener failed: no more of the program's runs.
+			proc._exiting = true;
+			proc.exitCode = 7;
 			return die(thrown, 7);
 		}
 		if (!handled) die(e, 1);
@@ -515,7 +523,15 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	}
 	if (!init.worker) {
 		real.on("exit", (code) => {
-			if (!isNode) return finish(proc.exitCode ?? code);
+			if (!isNode) {
+				if (ended) return;
+				try {
+					emitExit(proc.exitCode ?? code);
+				} catch (e) {
+					onUncaught(e);
+				}
+				return quit(proc.exitCode ?? code, false);
+			}
 			if (waits) code = proc.exitCode ?? 13;
 			proc.emit("exit", code);
 			quit(proc.exitCode ?? code, false);
@@ -550,7 +566,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	// -- the command line ------------------------------------------------------------
 	// A worker's come from its parent; its script or code is in `argv` alone.
 	const options = parseOptions(init.worker ? init.worker.execArgv : init.argv, {
-		lib: plat.nodeLib ?? plat.fsLib, env, argv0: init.argv0, worker: !!init.worker,
+		lib: plat.nodeLib ?? plat.fsLib, env, argv0: init.argv0, worker: !!init.worker, inspect: inspectable,
 		// Only V8's own help knows, which the host asks (node.ts). For an option Node has none of, which is rare.
 		isEngines: plat.engine && ((name) => blocking({ t: "v8option", id: nextId++, name } as any).errno === 0),
 		readFile(f) {
@@ -581,12 +597,14 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	proc.execArgv = options.execArgv;
 	for (const [k, name, value] of OPTION_PROPERTIES) if (given(name) === value) proc[k] = true;
 	if (given("--warnings") !== false && init.env.NODE_NO_WARNINGS !== "1") proc.on("warning", (w: unknown) => loader.internal("internal/process/warning")?.onWarning(w));
+	/** SIGUSR1 opens the port, as long as the program does not take it itself. */
+	const opensPort = inspectable && !init.worker && !given("--disable-sigusr1");
 	if (given("--tls-cipher-list") !== undefined && plat.nodeLib) plat.require("crypto").constants.defaultCipherList = given("--tls-cipher-list");
 	/** loader.internal(), which making the loader may come to use already (process.cwd() is made with it). */
 	let internalOf: (id: string) => any;
 	const deps: ProcessDeps | undefined = plat.nodeLib && init.svc ? {
 		lib: plat.nodeLib, init, process: proc, real, bridge, svc: () => guest.svc(), fs: () => fs as any, internal: (id) => internalOf(id),
-		cwd: () => cwd, setCwd: (dir) => void (cwd = dir), allow: (scope, resource) => permission?.check(scope, resource), writeErr, quit, traceExit, option: given, hold,
+		cwd: () => cwd, setCwd: (dir) => void (cwd = dir), allow: (scope, resource) => permission?.check(scope, resource), writeErr, quit, traceExit, killed: (signal) => void ((signal === SIGNALS.SIGUSR1 && opensPort) || inspector?.finish()), option: given, hold,
 		waiting: function* () { for (const { op } of pending.values()) yield op; },
 	} : undefined;
 	const bindings = deps && createProcessBindings(deps);
@@ -607,9 +625,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 
 	// -- permissions (permission.ts) ---------------------------------------------------
 	/** The program: a file, not code of the command line's or stdin's. */
-	/** What Node runs instead of a script: internal/main's. */
+	/** What Node runs instead of a script: internal/main's, or `node inspect`. */
 	const runner = init.worker ? undefined : given("--test") ? "test_runner" : given("--watch") ? "watch_mode" : undefined;
-	const script = evalCode === undefined && !runner && args[0] && args[0] !== "-" ? path.posix.resolve(cwd, args.shift()!) : undefined;
+	const inspecting = args[0] === "inspect" && evalCode === undefined && !init.worker;
+	const script = evalCode === undefined && !runner && args[0] && args[0] !== "-" && !inspecting ? path.posix.resolve(cwd, args.shift()!) : undefined;
 	const permission = fsLib && (given("--permission") || given("--permission-audit")) ? createPermission({
 		options, path: path.posix, cwd: getCwd, script, diagnostics: plat.require("diagnostics_channel"),
 		isDirectory(p) {
@@ -622,8 +641,8 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	if (plat.nodeLib) guardKeyStore(plat.nodeLib, permission);
 
 	if (env.NODE_DEBUG && plat.nodeLib) {
-		// What util.debuglog() and Node's own modules write goes to the program's stderr, as of its process.
-		Object.defineProperties(real, { stderr: { get: () => proc.stderr, configurable: true }, pid: { value: init.pid } });
+		// What util.debuglog() and Node's own modules write goes to the program's stderr (above), as of its process.
+		Object.defineProperty(real, "pid", { value: init.pid });
 		(plat.nodeLib.require("internal/util/debuglog") as any).initializeDebugEnv(env.NODE_DEBUG);
 	}
 
@@ -765,7 +784,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			if (name === "os") return deps ? modules!.get(name) : osModule();
 			if (name === "tty") return deps ? modules!.get(name) : ttyModule();
 			if (name === "module" && !nodeLoader) return ModuleApi;
-			if (name === "trace_events" && !plat.nodeLib) return refusedModule(name);
+			if ((name === "trace_events" || name === "repl") && !plat.nodeLib) return refusedModule(name);
 			if (name === "worker_threads" && plat.noWorkers) return workerThreads ??= plat.noWorkers();
 			if (isPlatforms(name)) return plat.require(name);
 			if (exposed && name.startsWith("internal/")) return internals()?.get(name);
@@ -787,6 +806,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			atStart: { arch: "arm64", platform: "linux", version: plat.version }, others: [...nodeFs ? [nodeFs.owner] : [], guest.childOwner],
 			workerBinding: (native) => createWorkerBinding({ plat, init, proc, cwd: getCwd, port, allowed: () => permission?.check("worker"), trace: () => tracing?.log() }, native),
 			traceBinding: (internalBinding) => trace(internalBinding).binding, exposeGc: plat.engine?.exposeGc,
+			port, inspect: inspectable,
 		}, [...plat.nodeLib && env.NODECOMPAT_LOADER !== "own" ? [loaderSpec((id) => nodeLoader!.require(id))] : [], ...MODULES.filter((m) => (!m.option || given(m.option)) && (!m.native || plat.nodeLib))]);
 		internalOf = (id) => modules?.load(id);
 		if (modules && !isNode) Object.defineProperties(proc, processProperties(modules.load, modules.internalBinding));
@@ -795,7 +815,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		// Node's internal modules and bindings for the program itself.
 		let madeInternals: ReturnType<typeof createInternals> | undefined;
 		const internals = () => madeInternals ??= modules && createInternals({
-			lib: moduleLib, builtin, names: () => (nodeLoader ? nodeLoader.require("module").builtinModules : builtinNames), builtinModule: nodeLoader?.builtinModule, process: proc, preloading: () => nodeLoader?.preloading() ?? preloading, permission: !!given("--permission"), createBlobFromFilePath: nodeFs?.createBlobFromFilePath,
+			lib: moduleLib, builtin, names: () => (nodeLoader ? nodeLoader.require("module").builtinModules : builtinNames), builtinModule: nodeLoader?.builtinModule, process: proc, inspect: inspectable, preloading: () => nodeLoader?.preloading() ?? preloading, permission: !!given("--permission"), createBlobFromFilePath: nodeFs?.createBlobFromFilePath,
 			// (http2 has a binding of files of its own, with more to it.)
 			owners: [...nodeFs ? [nodeFs.owner] : [], ...nodeLoader ? [nodeLoader.owner] : [], modules.owner, guest.childOwner],
 		});
@@ -815,14 +835,21 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		function refusedModule(name: string): any {
 			let m = refusedCache.get(name);
 			if (m) return m;
-			const fail = () => { throw Object.assign(new Error(`Node's '${name}' module is not supported by nodecompat yet (it would reach the host, not the guest)`), { code: "ERR_UNSUPPORTED_BUILTIN" }); };
+			const inspects = name.startsWith("inspector");
+			const why = plat.nodeLib ? "supported by nodecompat yet (it would reach the host, not the guest)" : "available on this platform";
+			const fail = () => { throw inspects ? Object.assign(new Error(NO_INSPECTOR), { code: "ERR_INSPECTOR_NOT_AVAILABLE" }) : Object.assign(new Error(`Node's '${name}' module is not ${why}`), { code: "ERR_UNSUPPORTED_BUILTIN" }); };
 			m = {};
 			let real: any = {};
 			try {
 				real = plat.require(name);
 			} catch { /* not on this platform: an empty module */ }
-			const scope = name === "wasi" ? "wasi" : name.startsWith("inspector") ? "inspector" : undefined;
+			const scope = name === "wasi" ? "wasi" : inspects ? "inspector" : undefined;
 			for (const k of Object.keys(real)) m[k] = typeof real[k] === "function" ? Object.defineProperty(function (this: unknown) { return scope && permission?.check(scope), fail(); }, "name", { value: k }) : real[k];
+			if (inspects) {
+				// Whether a debugger is there is asked by programs that need none. The engine's console and the like are not given.
+				m.url = () => undefined;
+				for (const k of Object.keys(real)) if (typeof real[k] !== "function") m[k] = Object.fromEntries(Object.keys(real[k]).map((f) => [f, fail]));
+			}
 			if (name === "cluster") Object.assign(m, { isPrimary: true, isMaster: true, isWorker: false, workers: {} });
 			refusedCache.set(name, m);
 			return m;
@@ -857,6 +884,8 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			const c = modules?.load("internal/console/global");
 			if (!c) return undefined;
 			c[modules!.load("internal/console/constructor").kBindStreamsLazy](proc);
+			// The engine's inspector hears it too, where there is one for the program.
+			if (inspectable) modules!.load("internal/util/inspector").wrapConsole(c);
 			// What only the engine's has (createTask, profile, ...).
 			for (const [k, v] of Object.entries(console)) if (typeof v === "function") c[k] ??= v;
 			return c;
@@ -1105,6 +1134,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		};
 	}
 
+	if (inspectable && !isNode) {
+		inspectorProcess(proc, { option: options.option, load: () => loader.internal("internal/nodecompat/inspector"), kill: (pid, sig) => void guest.kill(pid, sig) });
+	}
+
 	// -- go ----------------------------------------------------------------------------
 	if (env.NODE_UNKERNEL_IPC) {
 		const ipc = env.NODE_UNKERNEL_IPC;
@@ -1128,10 +1161,17 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	};
 	const NODE = proc.execPath;
 	if (options.message) writeErr(options.message);
-	if (options.failed) return void finish(options.failed);
+	if (options.failed) return quit(options.failed, isNode);
+	if (!inspectable && !init.worker && !given("--version")) {
+		const asked = inspecting ? "node inspect" : ["--inspect-brk", "--inspect-wait", "--inspect-brk-node", "--inspect", "--cpu-prof", "--heap-prof"].find((name) => given(name));
+		if (asked) {
+			writeErr(`${NODE}: ${asked}: ${NO_INSPECTOR}\n`);
+			return quit(9, isNode);
+		}
+	}
 	if (given("--version") && !init.worker) {
 		proc.stdout.write(`${plat.version}\n`);
-		return void finish(0);
+		return quit(0, isNode);
 	}
 	if (given("--run") !== undefined && !init.worker) {
 		const dashes = init.argv.indexOf("--");
@@ -1164,19 +1204,20 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const main = () => {
 		prepare();
 		if (init.worker?.doEval === "data-url") own!.importMain(evalCode!);
-		else if (repl && fsLib) loader.internal("internal/main/repl");
+		else if (repl && plat.nodeLib) loader.internal("internal/main/repl");
+		else if (repl) {
+			writeErr("node: no script given (the interactive REPL is not available on this platform)\n");
+			quit(9, isNode);
+		}
 		else if (evalCode !== undefined) {
 			if (init.worker) own!.evalString(evalCode, false, "[worker eval]");
 			else own!.evalOption(evalCode, !!given("--print"));
 		} else if (script !== undefined) own!.runMain(script);
-		else if (args.length || !init.isTTY.stdin) {
+		else {
 			// `node -`, or `node` with a stdin that is not a terminal: the script is stdin's, run like -e.
 			const chunks: Uint8Array[] = [];
 			proc.stdin.on("data", (c: Uint8Array) => chunks.push(c));
 			proc.stdin.once("end", () => guarded(() => own!.evalString(Buf.concat(chunks).toString("utf8"), !!given("--print"), "[stdin]")));
-		} else {
-			writeErr("node: no script given (the interactive REPL needs Node's own lib/, which this platform has not)\n");
-			finish(9);
 		}
 	};
 	guarded(() => {
@@ -1189,11 +1230,18 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		else if (given("--allow-fs-read") || given("--allow-fs-write")) {
 			throw new ((fsLib!.require("internal/errors") as any).codes.ERR_MISSING_OPTION)("--permission");
 		}
+		if (inspectable && wanted(given, env)) (inspector = loader.internal("internal/nodecompat/inspector") as InspectorBinding).start();
+		if (opensPort) {
+			const { binding } = loader.internal("internal/nodecompat/inspector") as InspectorBinding;
+			const id = guest.svc().alloc({ event(kind) { if (kind === EV.DATA && !proc.listenerCount("SIGUSR1") && !binding.isEnabled()) binding.open(); } });
+			void bridge.async(PROCOP.SIGNAL, new Args().u32(id).u32(SIGNALS.SIGUSR1!).done());
+		}
+		if (!inspectable && env.NODE_V8_COVERAGE && !init.worker) proc.emitWarning("The inspector is disabled, coverage could not be collected", "Warning"); // as Node does
 		if (internalMain) return internalMain();
 		if (nodeLoader) prepare();
 		// Node's own scripts for each way to start, which see to --require, --import and the rest.
 		if (nodeLoader && init.worker) return nodeLoader.startWorker(init.worker.doEval as Exclude<WorkerInit["doEval"], "internal">, script ?? evalCode!);
-		if (nodeLoader) return void loader.internal(`internal/main/${given("--help") ? "print_help" : runner ?? (repl ? "repl" : given("--check") ? "check_syntax" : evalCode !== undefined ? "eval_string" : script !== undefined ? "run_main_module" : "eval_stdin")}`);
+		if (nodeLoader) return void loader.internal(`internal/main/${given("--help") ? "print_help" : inspecting ? "inspect" : runner ?? (repl ? "repl" : given("--check") ? "check_syntax" : evalCode !== undefined ? "eval_string" : script !== undefined ? "run_main_module" : "eval_stdin")}`);
 		if (runner) return own!.main(runner);
 		preload();
 		const imports: string[] = given("--import") ?? [];

@@ -5,7 +5,7 @@
 // host's process. For a browser's worker (worker-web.ts); nothing here is
 // Node's or the DOM's.
 //
-// Not here yet: ciphers and keys, Brotli, Zstandard, TLS servers and
+// Not here yet: ciphers and keys, Brotli, Zstandard, TLS servers, cluster and
 // worker_threads.
 
 import { createEsmEngine } from "./esm.ts";
@@ -58,8 +58,11 @@ const PRELOAD = [
 const FROM_LIB = new Set([
 	"assert", "assert/strict", "async_hooks", "buffer", "console", "diagnostics_channel", "events", "path", "path/posix", "path/win32",
 	"punycode", "querystring", "readline", "readline/promises", "stream", "stream/promises", "stream/web", "stream/consumers",
-	"string_decoder", "url", "util", "util/types", "sys",
+	"string_decoder", "url", "util", "util/types", "sys", "v8",
 ]);
+
+/** The engine's own, for the code of files: the program gets another (see below). */
+const { Function: compileFunction } = globalThis;
 
 export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	const g = globalThis as any;
@@ -72,6 +75,8 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	const loop = createLoop((e) => {
 		if (!emit("uncaughtException", e)) throw e;
 	});
+	/** Where the program's process takes what lib/ warns about (runtime.ts). */
+	let takeWarning: ((...a: any[]) => void) | undefined;
 	let started = performance.now();
 	let begun = false;
 	// To block for ever is how a worker stops where it stands: the host ends it on the "exit" it was sent.
@@ -85,6 +90,8 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	};
 	hrtime.bigint = () => BigInt(Math.round(performance.now() * 1e6));
 
+	// Asked now: the runtime puts the program's own navigator in place, which asks os.
+	const cores: number = g.navigator?.hardwareConcurrency ?? 1;
 	const real: any = {
 		// lib/ asks this process: the program's directory and environment, once the runtime has set its own.
 		get env() {
@@ -99,7 +106,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		memoryUsage: Object.assign(() => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }), { rss: () => 0 }),
 		cpuUsage: () => ({ user: 0, system: 0 }),
 		resourceUsage: () => ({}),
-		emitWarning: (w: unknown) => emit("warning", typeof w === "string" ? new Error(w) : w),
+		emitWarning: (...a: unknown[]) => takeWarning?.(...a),
 		on(name: string, f: (...a: any[]) => void) {
 			handlers.set(name, [...(handlers.get(name) ?? []), f]);
 			return real;
@@ -124,7 +131,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 			emit("beforeExit", real.exitCode ?? 0);
 			loop.portRef(false);
 		} else {
-			if (unsettled) emit("warning", new Error("Detected unsettled top-level await"));
+			if (unsettled) g.process.emit("warning", Object.assign(new Error("Detected unsettled top-level await"), { name: "Warning" }));
 			emit("exit", real.exitCode ?? (unsettled ? 13 : 0));
 		}
 	});
@@ -162,13 +169,13 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	const others = new Set(o.more);
 	let more: Record<string, string> | undefined;
 	const source = (id: string): string | undefined => o.sources[id] ?? (others.has(id) ? (more ??= o.loadMore())[id] : undefined);
-	const lib = createLib({ source, exists: (id) => id in o.sources || others.has(id), process: real });
+	const lib = createLib({ source, exists: (id) => id in o.sources || others.has(id), process: real, importModule: (specifier, parentURL) => esm.dynamicImport(specifier, parentURL) });
 	const fsLib: NodeLib = {
 		source: (id) => source(id)!,
 		require: (id) => lib.require(id),
 		internalBinding: lib.internalBinding,
 		primordials: lib.primordials,
-		compile: (code, params, filename) => new Function(...params, `${code}\n//# sourceURL=${filename}`),
+		compile: (code, params, filename) => compileFunction(...params, `${code}\n//# sourceURL=${filename}`),
 	};
 	g.Buffer = lib.require("buffer").Buffer;
 
@@ -195,7 +202,16 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		scheduler: { wait: (ms: number, opts?: any) => later((d) => loop.setTimeout(d, ms))(undefined, opts?.signal), yield: () => later((d) => loop.setImmediate(d))(undefined) },
 	};
 
+	const refusing = (module: string, names: string) => Object.fromEntries(names.split(" ").map((name) => [name, function () {
+		throw Object.assign(new Error(`nodecompat: ${module}.${name} is not available in the browser`), { code: "ERR_UNSUPPORTED_OPERATION" });
+	}]));
 	const own: Record<string, () => unknown> = {
+		// What the runtime refuses, by its names.
+		cluster: () => refusing("cluster", "Worker disconnect fork setupMaster setupPrimary"),
+		inspector: () => refusing("inspector", "Session close open url waitForDebugger"),
+		repl: () => refusing("repl", "REPLServer Recoverable start"),
+		trace_events: () => refusing("trace_events", "createTracing getEnabledCategories"),
+		wasi: () => refusing("wasi", "WASI"),
 		timers: () => ({ ...timers, promises: timersPromises }),
 		"timers/promises": () => timersPromises,
 		perf_hooks: () => ({
@@ -205,13 +221,14 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		}),
 		os: () => ({
 			constants: lib.internalBinding("constants").os,
-			cpus: () => Array.from({ length: g.navigator?.hardwareConcurrency ?? 1 }, () => ({ model: "unkernel", speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } })),
-			availableParallelism: () => g.navigator?.hardwareConcurrency ?? 1,
+			cpus: () => Array.from({ length: cores }, () => ({ model: "unkernel", speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } })),
+			availableParallelism: () => cores,
 			release: () => "7.3.0", version: () => "unkernel", uptime: () => real.uptime(), loadavg: () => [0, 0, 0],
 			totalmem: () => 1 << 30, freemem: () => 1 << 29, networkInterfaces: () => ({}), getPriority: () => 0, setPriority: () => {},
 		}),
 		tty: () => ({ ReadStream: class ReadStream {}, WriteStream: class WriteStream {} }),
 		vm: () => ({
+			...refusing("vm", "createContext runInContext runInNewContext measureMemory"), // there is one context in a worker
 			runInThisContext: (code: string) => (0, eval)(code),
 			isContext: () => false,
 			compileFunction: (code: string, params: string[] = []) => new Function(...params, code),
@@ -247,9 +264,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 				return view;
 			};
 			// The rest of node:crypto: named, so that an ES module importing one links, and refusing when called.
-			const refused = Object.fromEntries("argon2 argon2Sync checkPrime checkPrimeSync createCipheriv createDecipheriv createDiffieHellman createDiffieHellmanGroup createECDH createMac createPrivateKey createPublicKey createSecretKey createSign createVerify diffieHellman generatePrime generatePrimeSync getCipherInfo getDiffieHellman hkdf hkdfSync parsePKCS12 pbkdf2 pbkdf2Sync generateKeyPair generateKeyPairSync generateKey generateKeySync privateDecrypt privateEncrypt publicDecrypt publicEncrypt scrypt scryptSync sign setEngine setFips verify encapsulate decapsulate Certificate Cipheriv Decipheriv DiffieHellman DiffieHellmanGroup ECDH KeyObject Sign Verify X509Certificate".split(" ").map((name) => [name, function () {
-				throw Object.assign(new Error(`nodecompat: crypto.${name} is not available in the browser`), { code: "ERR_UNSUPPORTED_OPERATION" });
-			}]));
+			const refused = refusing("crypto", "argon2 argon2Sync checkPrime checkPrimeSync createCipheriv createDecipheriv createDiffieHellman createDiffieHellmanGroup createECDH createMac createPrivateKey createPublicKey createSecretKey createSign createVerify diffieHellman generatePrime generatePrimeSync getCipherInfo getDiffieHellman hkdf hkdfSync parsePKCS12 pbkdf2 pbkdf2Sync generateKeyPair generateKeyPairSync generateKey generateKeySync privateDecrypt privateEncrypt publicDecrypt publicEncrypt scrypt scryptSync sign setEngine setFips verify encapsulate decapsulate Certificate Cipheriv Decipheriv DiffieHellman DiffieHellmanGroup ECDH KeyObject Sign Verify X509Certificate");
 			return {
 				...refused,
 				...createHashes(Buffer, lib.require("stream").Transform, loop.nextTick),
@@ -292,22 +307,6 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 			for (const name of Object.keys(out))
 				if (name === "createBrotliCompress" || name === "createBrotliDecompress") Object.defineProperty(out, name, { value: undefined, enumerable: true, configurable: true, writable: true });
 			return out;
-		},
-		// What a browser tells of its heap, if it does; npm sizes a cache by the limit.
-		v8: () => {
-			const memory = () => g.performance?.memory ?? { jsHeapSizeLimit: 2 ** 31, totalJSHeapSize: 0, usedJSHeapSize: 0 };
-			return {
-				getHeapStatistics: () => {
-					const m = memory();
-					return { heap_size_limit: m.jsHeapSizeLimit, total_heap_size: m.totalJSHeapSize, used_heap_size: m.usedJSHeapSize, total_available_size: m.jsHeapSizeLimit - m.usedJSHeapSize, malloced_memory: 0, external_memory: 0 };
-				},
-				getHeapSpaceStatistics: () => [],
-				getHeapSnapshot: () => {
-					throw Object.assign(new Error("nodecompat: v8.getHeapSnapshot is not available in the browser"), { code: "ERR_UNSUPPORTED_OPERATION" });
-				},
-				setFlagsFromString: () => {},
-				cachedDataVersionTag: () => 0,
-			};
 		},
 		// Packages read HTTP/2's constants without using it (npm's agent): no HTTP/2 itself.
 		http2: () => {
@@ -375,7 +374,21 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	});
 	const importFrom = (file: string) => (specifier: unknown, options?: unknown) => esm.dynamicImport(specifier, `file://${encodeURI(file)}`, options);
 	const compile = (code: string, params: string[], filename: string): Function =>
-		new Function("__kw_import", `return function(${params.join(",")}){${esm.rewriteImports(code)}\n}\n//# sourceURL=file://${encodeURI(filename)}`)(importFrom(filename));
+		compileFunction("__kw_import", `return function(${params.join(",")}){${esm.rewriteImports(code)}\n}\n//# sourceURL=file://${encodeURI(filename)}`)(importFrom(filename));
+
+	// import() in what a program compiles itself: CommonJS packages keep it from their transpiler with
+	// new Function("s", "return import(s)"). The engine's own would ask the browser for the file.
+	const led = (args: unknown[]): unknown[] => {
+		const body = args.at(-1);
+		const text = typeof body === "string" ? esm.rewriteImports(body) : body;
+		if (text === body) return args;
+		g.__kw_import ??= importFrom(g.process.argv[1] ?? `${g.process.cwd()}/[eval]`);
+		return [...args.slice(0, -1), text];
+	};
+	g.Function = compileFunction.prototype.constructor = new Proxy(compileFunction, {
+		apply: (f, self, args) => Reflect.apply(f, self, led(args)),
+		construct: (f, args, target) => Reflect.construct(f, led(args), target === g.Function ? f : target),
+	});
 
 	const tls: Platform["tls"] = ({ fs, spawn, env }) => createGuestTls({
 		fs, spawn, env,
@@ -411,6 +424,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 			return (0, eval)(esm.rewriteImports(code));
 		},
 		registerHooks: esm.registerHooks,
+		onWarning: (cb) => void (takeWarning = cb),
 		useModuleFiles: esm.useFiles, fsLib,
 		importEsm: (url) => {
 			unsettled = true;

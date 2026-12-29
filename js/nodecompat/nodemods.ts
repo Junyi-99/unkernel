@@ -9,6 +9,7 @@
 
 import type { LibOwner } from "./internals.ts";
 import type { NodeLib } from "./nodelib.ts";
+import type { Port } from "./runtime.ts";
 import type { Permission } from "./permission.ts";
 import type { Svc } from "./svc.ts";
 
@@ -25,6 +26,10 @@ export interface ModuleDeps {
 	option(name: string): any;
 	/** internalBinding("options") with those of the program: internal/options, compiled here, answers from it. */
 	optionsBinding(): unknown;
+	/** The runtime's port to the host. */
+	port: Port;
+	/** The program may use the inspector (host.ts), which the host reaches too (inspect-host.ts). */
+	inspect: boolean;
 	/** Load the modules of --require. */
 	preload(): void;
 	/** Run code as -e does. */

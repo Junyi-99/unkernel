@@ -8,11 +8,13 @@
 // them. It takes the power out of them, before anything of the program runs:
 //
 // - The thread has Node's permission model on (node.ts), so that C++ refuses
-//   files, processes, native modules, the inspector, WASI and reports.
+//   files, processes, native modules, the inspector (unless the host allows
+//   it), WASI and reports.
 // - That does not cover the network, signals, V8's flags, descriptors that are
 //   open already and what tells about the machine. Of each native binding
 //   only what is listed here still works, for good: what lib/ takes from it
 //   later is the same function that refuses.
+// - V8 trusts a code cache, whoever wrote it: codecache.ts sees to those.
 // - A thread the program starts needs the platform's Worker, and one that is
 //   made with other options has no such limits. The class is known to this
 //   file alone: startThread() starts threads that are as this one is.
@@ -22,13 +24,15 @@
 // inherit. It runs before the script of a thread, whatever the message that
 // names the script says. The platform's loader cannot read a file after it.
 
+import { guardCodeCache } from "./codecache.ts";
+
 const real = process;
 const { createRequire } = real.getBuiltinModule("node:module");
 const require = createRequire(import.meta.url);
 // (It warns that it is for tests.)
 const { emitWarning } = real;
 real.emitWarning = () => {};
-const { internalBinding } = require("internal/test/binding") as { internalBinding(name: string): any };
+const { internalBinding, primordials } = require("internal/test/binding") as { internalBinding(name: string): any; primordials: any };
 real.emitWarning = emitWarning;
 
 const ALL = true;
@@ -132,14 +136,19 @@ const nativeEnv = real.env;
 const EXEC_ARGV = Object.freeze([...real.execArgv]);
 
 // A thread with other options than these was not made by us (its environment can have had more, NODE_OPTIONS), and runs nothing.
+/** The host lets the program have the inspector (node.ts). NODE_OPTIONS would not be among these. */
+const INSPECT = EXEC_ARGV.includes("--allow-inspector");
 const may = (scope: string, reference?: string) => internalBinding("permission").has(scope, reference);
-if (!(real as any).permission || may("child") || may("addon") || may("wasi") || may("inspector") || may("fs.read", "/") || may("fs.write", "/")) {
+if (!(real as any).permission || may("child") || may("addon") || may("wasi") || may("inspector") !== INSPECT || may("fs.read", "/") || may("fs.write", "/")) {
 	(real as any).reallyExit(70);
 	throw new Error("not a thread of nodecompat's");
 }
 
 for (const name of names()) {
-	const kept = KEPT[name], except = EXCEPT[name];
+	let kept = KEPT[name];
+	const except = EXCEPT[name];
+	// Sessions with this thread. The port and the main thread's are the host's all the same (inspectorbinding.ts).
+	if (name === "inspector" && INSPECT) kept = [...kept as readonly string[], "Connection", "waitForDebugger", "callAndPauseOnStart"];
 	if (kept === ALL && !except) continue;
 	let binding: any;
 	try {
@@ -166,6 +175,7 @@ put(internalBinding("signal_wrap").Signal.prototype, "start", refusal("Signal.st
 		return apply(native, this, [context, timeout, displayErrors, false, breakOnFirstLine]);
 	});
 }
+guardCodeCache({ internalBinding, primordials, require, put });
 // It writes to the host's stderr.
 put(internalBinding("tls_wrap").TLSWrap.prototype, "enableTrace", () => {});
 

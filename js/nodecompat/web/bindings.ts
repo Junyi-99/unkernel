@@ -8,6 +8,7 @@
 // shows. No Node or DOM APIs: lib.ts loads this where there are none.
 
 import { uvBinding } from "../svc.ts";
+import { serdesBinding } from "./serdes.ts";
 import { ZLIB_CONSTANTS, zlibBinding } from "./zlib.ts";
 
 const tag = (v: unknown): string => Object.prototype.toString.call(v).slice(8, -1);
@@ -492,6 +493,28 @@ function processMethods() {
 	};
 }
 
+/** What lib/v8.js reads. Of the numbers there are those a browser tells of its heap, if it does; npm sizes a cache by the limit. */
+function heap() {
+	const numbers = new Float64Array(14);
+	return {
+		heapStatisticsBuffer: numbers, heapCodeStatisticsBuffer: new Float64Array(4), heapSpaceStatisticsBuffer: new Float64Array(4), kHeapSpaces: [],
+		kTotalHeapSizeIndex: 0, kTotalHeapSizeExecutableIndex: 1, kTotalPhysicalSizeIndex: 2, kTotalAvailableSize: 3, kUsedHeapSizeIndex: 4, kHeapSizeLimitIndex: 5,
+		kMallocedMemoryIndex: 6, kPeakMallocedMemoryIndex: 7, kDoesZapGarbageIndex: 8, kNumberOfNativeContextsIndex: 9, kNumberOfDetachedContextsIndex: 10,
+		kTotalGlobalHandlesSizeIndex: 11, kUsedGlobalHandlesSizeIndex: 12, kExternalMemoryIndex: 13,
+		kCodeAndMetadataSizeIndex: 0, kBytecodeAndMetadataSizeIndex: 1, kExternalScriptSourceSizeIndex: 2, kCPUProfilerMetaDataSizeIndex: 3,
+		kSpaceSizeIndex: 0, kSpaceUsedSizeIndex: 1, kSpaceAvailableSizeIndex: 2, kPhysicalSpaceSizeIndex: 3, detailLevel: { DETAILED: 1, BRIEF: 0 },
+		updateHeapStatisticsBuffer: () => {
+			const m = (performance as any).memory ?? { jsHeapSizeLimit: 2 ** 31, totalJSHeapSize: 0, usedJSHeapSize: 0 };
+			numbers[0] = m.totalJSHeapSize;
+			numbers[3] = m.jsHeapSizeLimit - m.usedJSHeapSize;
+			numbers[4] = m.usedJSHeapSize;
+			numbers[5] = m.jsHeapSizeLimit;
+		},
+		cachedDataVersionTag: () => 0, setFlagsFromString: () => {},
+		isStringOneByteRepresentation: (s: string) => !/[^\0-\xff]/.test(s),
+	};
+}
+
 /**
  * internalBinding(name). A binding or a name that is not written here is a
  * function that throws when it is called, so loading a module that mentions
@@ -513,6 +536,8 @@ export function createBindings(requireLib: (id: string) => any): (name: string) 
 		buffer: buffer(),
 		string_decoder: stringDecoder(),
 		zlib: zlibBinding(),
+		serdes: serdesBinding(isTypes, (b) => requireLib("buffer").Buffer.from(b.buffer, b.byteOffset, b.length)),
+		v8: heap(),
 		// url.format(new URL(...), options).
 		url: {
 			format: (href: string, fragment: boolean, _unicode: boolean, search: boolean, auth: boolean) => {
@@ -533,6 +558,8 @@ export function createBindings(requireLib: (id: string) => any): (name: string) 
 			setEnhanceStackForFatalException: () => {}, setNoSideEffects: () => {}, getErrorSourcePositions: () => undefined, noSideEffectsToString: String,
 			triggerUncaughtException: (e: unknown) => { throw e; }, exitCodes: { kNoFailure: 0, kGenericUserError: 1 }, kNoOverride: 0,
 		},
+		// What internal/modules/helpers reads as it loads. There is no compile cache here.
+		modules: { compileCacheStatus: ["FAILED", "ENABLED", "ALREADY_ENABLED", "DISABLED"] },
 		messaging: { structuredClone: (v: unknown, o?: any) => structuredClone(v, o), markAsUntransferable: () => {}, broadcastChannel: undefined, DOMException: globalThis.DOMException },
 		// Every error of the platform's libuv, as the guest names them (errname, getErrorMap).
 		uv: uvBinding(),

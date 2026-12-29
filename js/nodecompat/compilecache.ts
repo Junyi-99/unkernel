@@ -4,9 +4,12 @@
 // enableCompileCache() of node:module): what src/compile_cache.cc does, in
 // the guest's files. The platform's own would keep it in the host's.
 //
+// It has the JavaScript made of TypeScript. V8's own cache of what it has
+// compiled is never in it: V8 trusts that blindly, and a guest can write
+// these files (codecache.ts). A module without one is compiled as usual.
+//
 // The files are as Node's: five numbers (a magic one, the length of the code
-// and of what is cached, the checksums of both), then V8's code cache or the
-// JavaScript made of TypeScript.
+// and of what is cached, the checksums of both), then the JavaScript.
 
 import type { NodeLib } from "./nodelib.ts";
 import { Args, ERRNO, OP, WRITE_CHUNK } from "./protocol.ts";
@@ -21,8 +24,6 @@ export interface CompileCacheDeps {
 	sync(op: number, args: Uint8Array): Answer;
 	many(requests: [number, Uint8Array][]): Answer[];
 	stderr(text: string): void;
-	/** What import() and import.meta do in a module of the loader's (lib/internal/modules/esm/utils.js). */
-	esm(): { registerModule(wrap: unknown, registry: object): void; loader(): any };
 }
 
 interface Entry {
@@ -127,15 +128,6 @@ export function createCompileCache(d: CompileCacheDeps) {
 		}
 		return entry;
 	}
-	/** The engine has compiled it: with what was cached, or without. */
-	function compiled(e: Entry, accepted: boolean, make: () => Uint8Array | undefined): void {
-		const what = `V8 code cache for ${TYPES[e.type]} ${e.name} was`;
-		if (accepted) return log(`${what} accepted, keeping the in-memory entry\n`);
-		log(`${what} ${e.data ? "rejected, updating" : "not initialized, initializing"} the in-memory entry\n`);
-		e.data = make();
-		e.stored = false;
-	}
-
 	/** Write what is new. */
 	function persist(): void {
 		if (dir === undefined) return;
@@ -199,55 +191,6 @@ export function createCompileCache(d: CompileCacheDeps) {
 		},
 	};
 
-	/** contextify, whose function for the CommonJS loader uses the cache in Node. */
-	const native = lib.internalBinding("contextify") as any;
-	const { vm_dynamic_import_default_internal, source_text_module_default_hdo } = lib.internalBinding("symbols") as Record<string, symbol>;
-	const PARAMS = ["exports", "require", "module", "__filename", "__dirname"];
-	const contextify = {
-		...native,
-		compileFunctionForCJSLoader(source: string, name: string, isSea: boolean, detect: boolean) {
-			if (dir === undefined) return native.compileFunctionForCJSLoader(source, name, isSea, detect);
-			const entry = entryOf(source, name, 0);
-			let r: any;
-			try {
-				r = native.compileFunction(source, name, 0, 0, entry.data, !entry.data, undefined, [], PARAMS, vm_dynamic_import_default_internal);
-			} catch {
-				// It is no CommonJS: this one tells what it is, or what is wrong.
-				return native.compileFunctionForCJSLoader(source, name, isSea, detect);
-			}
-			const { cachedDataRejected: rejected = false } = r;
-			if (rejected) r = native.compileFunction(source, name, 0, 0, undefined, true, undefined, [], PARAMS, vm_dynamic_import_default_internal);
-			compiled(entry, !!entry.data && !rejected, () => r.cachedData);
-			return { canParseAsESM: false, cachedDataRejected: rejected, sourceMapURL: r.sourceMapURL, sourceURL: r.sourceURL, function: r.function };
-		},
-	};
-
-	/** module_wrap, whose modules use it. */
-	const theirs = lib.internalBinding("module_wrap") as any;
-	const Native = theirs.ModuleWrap;
-	const ModuleWrap: any = function (...a: any[]) {
-		// A module of the loader's, not one of node:vm's.
-		if (dir === undefined || a[5] !== source_text_module_default_hdo) return Reflect.construct(Native, a, new.target === ModuleWrap ? Native : new.target);
-		const [url, , source] = a, entry = entryOf(source, url, 1);
-		let wrap: any;
-		if (entry.data) {
-			try {
-				wrap = new Native(url, undefined, source, 0, 0, entry.data);
-				const { registerModule, loader } = d.esm();
-				registerModule(wrap, {
-					initializeImportMeta: (meta: object, w: any) => loader().importMetaInitialize(meta, { url: w.url, isMain: w.isMain }),
-					importModuleDynamically: (specifier: string, w: any, attributes: object, phase: number) => loader().import(specifier, w.url, attributes, phase),
-				});
-			} catch { /* V8 does not take it */ }
-		}
-		const accepted = !!wrap;
-		wrap ??= new Native(...a);
-		compiled(entry, accepted, () => wrap.createCachedData());
-		return wrap;
-	};
-	ModuleWrap.prototype = Native.prototype;
-	Object.setPrototypeOf(ModuleWrap, Native);
-
 	if (process.env.NODE_COMPILE_CACHE) enable(process.env.NODE_COMPILE_CACHE, process.env.NODE_COMPILE_CACHE_PORTABLE === "1");
-	return { modules, contextify, module_wrap: { ...theirs, ModuleWrap }, persist };
+	return { modules, persist };
 }

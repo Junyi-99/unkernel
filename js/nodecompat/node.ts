@@ -9,15 +9,21 @@ import { fileURLToPath } from "node:url";
 import { getHeapStatistics, setFlagsFromString } from "node:v8";
 import { checkedNeeds, type EngineNeeds } from "./flags.ts";
 import { createNodeCommand, type WorkerHandle } from "./host.ts";
+import { inspectWorker } from "./inspect-node.ts";
 import { serveWorkers } from "./workers-host.ts";
 import type { HostCommand } from "../core/commands.ts";
 
 const entry = fileURLToPath(new URL("./worker-node.ts", import.meta.url));
 /**
+ * Whether programs have the inspector: by the host's environment, which no guest reaches. Not by default: with it a
+ * program reads the variables of the runtime's functions in its thread, and gets at the host by what they hold.
+ */
+const INSPECT = process.env.NODECOMPAT_INSPECTOR === "1";
+/**
  * The worker of a program is confined (disarm.ts): Node's permission model lets it read the runtime's files, which it
  * does when it starts, and start threads, which inherit this. --require loads the runtime.
  */
-const CONFINED = ["--permission", `--allow-fs-read=${fileURLToPath(new URL("..", import.meta.url))}`, "--allow-worker", "--disable-warning=PERM0006", "--require", entry];
+const CONFINED = [...INSPECT ? ["--allow-inspector", "--disable-warning=PERM0004"] : [], "--permission", `--allow-fs-read=${fileURLToPath(new URL("..", import.meta.url))}`, "--allow-worker", "--disable-warning=PERM0006", "--require", entry];
 
 export interface NodeOptions {
 	/** Keep a worker ready for the next program (default true): it starts sooner, for the memory of an idle one. */
@@ -52,7 +58,21 @@ function hold(flags: EngineNeeds["flags"]): () => void {
 	};
 }
 
-function start(needs?: EngineNeeds): Started {
+/**
+ * Threads that have a limit of memory of their own. V8 ends the whole process, not the thread, if the limit is reached
+ * while it marks in steps between two callbacks. So it does all of that at once while there is such a thread, which
+ * makes the pauses of the others longer.
+ */
+let limited = 0;
+function holdLimited(): () => void {
+	if (!limited++) setFlagsFromString("--no-incremental-marking");
+	return () => {
+		if (!--limited) setFlagsFromString("--incremental-marking");
+	};
+}
+
+/** A worker for one program. (test/nodecompat/host/requests.cjs uses this too.) */
+export function start(needs?: EngineNeeds): Started {
 	// --expose-internals: for Node's own lib/ on the guest's network (nodelib.ts); the program's own
 	// requires do not see it, they are resolved by the runtime. The program's workers inherit it.
 	// The platform's streams check this option themselves, whatever the program's are (options.ts).
@@ -90,7 +110,7 @@ export function nodeCommand(options: NodeOptions = {}): HostCommand {
 	return createNodeCommand({
 		isEngineOption,
 		spawn(asked): WorkerHandle {
-			const needs = asked && checkedNeeds(asked, getHeapStatistics().heap_size_limit / 2 ** 20);
+			const needs = asked && checkedNeeds(asked, getHeapStatistics().heap_size_limit / 2 ** 20, INSPECT);
 			const release = needs && hold(needs.flags);
 			let w: Worker;
 			try {
@@ -117,7 +137,8 @@ export function nodeCommand(options: NodeOptions = {}): HostCommand {
 				onExit: (cb) => w.on("exit", cb),
 				onError: (cb) => w.on("error", cb),
 				terminate: () => void w.terminate(),
-			});
+				inspect: INSPECT ? inspectWorker(() => w.threadId) : undefined,
+			}, holdLimited);
 		},
 	});
 }

@@ -30,6 +30,6 @@ export const test: ModuleSpec = {
 			},
 		}),
 	}),
-	// Where no other module has one: none, and not the platform's.
-	binding: (name) => (name === "profiler" ? {} : undefined),
+	// Where there is no inspector (modules/inspector.ts): none, and not the platform's. v8 has functions of it all the same.
+	binding: (name) => (name === "profiler" ? { takeCoverage() {}, stopCoverage() {} } : undefined),
 };

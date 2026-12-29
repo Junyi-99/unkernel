@@ -31,6 +31,12 @@ const NO_FRAME = "--no-async-context-frame";
 
 /** Options of Node's that modules of the platform's own lib/ ask for (crypto, buffer, promises), and that make globals. */
 const LIBS = ["--pending-deprecation", "--unhandled-rejections", "--experimental-websocket", "--experimental-global-navigator"];
+/**
+ * What a session of the engine's inspector has beside V8's own, where the host allows it (node.ts). Not
+ * --experimental-storage-inspection: Node's C++ for it throws without a file of the host's for localStorage, which ends
+ * the host's process.
+ */
+const SESSIONS = ["--experimental-network-inspection", "--experimental-inspector-network-resource"];
 
 /** Those a worker gets, as they are written: no others, which could undo what confines it (node.ts). */
 const ALLOWED = new Set([
@@ -66,7 +72,7 @@ export function engineNeeds(options: ProgramOptions, heapLimit: () => number): E
 	}
 	// Whether AsyncLocalStorage is on V8's frames or on async_hooks: read when lib/ is loaded.
 	const execArgv = options.given("--async-context-frame") === false ? [NO_FRAME] : [];
-	for (const name of LIBS) {
+	for (const name of [...LIBS, ...SESSIONS]) {
 		const value = options.given(name);
 		if (value !== undefined) execArgv.push(value === true ? name : value === false ? `--no-${name.slice(2)}` : `${name}=${value}`);
 	}
@@ -74,7 +80,7 @@ export function engineNeeds(options: ProgramOptions, heapLimit: () => number): E
 }
 
 /** What the host makes of a program's needs: the program can have sent them itself, and they decide what its worker may do. */
-export function checkedNeeds(asked: any, heapLimit: number): EngineNeeds {
+export function checkedNeeds(asked: any, heapLimit: number, inspect: boolean): EngineNeeds {
 	const flags: EngineNeeds["flags"] = [], limits: EngineNeeds["limits"] = {};
 	for (const name of HELD) if (Array.isArray(asked?.flags) && asked.flags.some((f: unknown) => Array.isArray(f) && f[0] === name)) flags.push([name, `--no-${name.slice(2)}`]);
 	const limit = (name: keyof EngineNeeds["limits"], least: number) => {
@@ -84,5 +90,5 @@ export function checkedNeeds(asked: any, heapLimit: number): EngineNeeds {
 	limit("maxOldGenerationSizeMb", heapLimit);
 	limit("maxYoungGenerationSizeMb", 3);
 	limit("stackSizeMb", 1);
-	return { flags, limits, execArgv: Array.isArray(asked?.execArgv) ? asked.execArgv.filter((o: unknown) => typeof o === "string" && ALLOWED.has(o)) : [] };
+	return { flags, limits, execArgv: Array.isArray(asked?.execArgv) ? asked.execArgv.filter((o: unknown) => typeof o === "string" && (ALLOWED.has(o) || (inspect && SESSIONS.includes(o)))) : [] };
 }

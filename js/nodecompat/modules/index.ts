@@ -7,6 +7,7 @@ import { cluster } from "./cluster.ts";
 import { dgram } from "./dgram.ts";
 import { domain } from "./domain.ts";
 import { http2 } from "./http2.ts";
+import { inspector } from "./inspector.ts";
 import { iter } from "./iter.ts";
 import { net } from "./net.ts";
 import { permission } from "./permission.ts";
@@ -20,4 +21,4 @@ import { v8 } from "./v8.ts";
 import { vm } from "./vm.ts";
 
 /** The first that gives a binding is asked: system has all of process_methods, process a part for where there is no other. */
-export const MODULES: readonly ModuleSpec[] = [system, cluster, dgram, domain, http2, iter, net, permission, process, repl, test, threads, trace, traced, v8, vm];
+export const MODULES: readonly ModuleSpec[] = [system, cluster, dgram, domain, http2, inspector, iter, net, permission, process, repl, test, threads, trace, traced, v8, vm];

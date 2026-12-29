@@ -9,7 +9,7 @@
 
 import { createFsBinding, FS_CONSTANTS, uvError, type FsBindingDeps } from "./fsbinding.ts";
 import { programUtil } from "./libutil.ts";
-import type { NodeLib } from "./nodelib.ts";
+import { matches, type NodeLib } from "./nodelib.ts";
 
 /**
  * The modules compiled from source here: fs, and what would otherwise reach
@@ -104,12 +104,12 @@ export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "c
 	};
 
 	const require = (id: string): any => {
-		id = id.replace(/^node:/, "");
+		if (id.startsWith("node:")) id = id.slice(5);
 		if (Object.hasOwn(replaced, id)) {
 			if (!own.has(id)) own.set(id, replaced[id]!());
 			return own.get(id);
 		}
-		if (!FS_COMPILED.test(id)) return lib.require(id);
+		if (!matches(FS_COMPILED, id)) return lib.require(id);
 		let m = cache.get(id);
 		if (m) return m.exports;
 		m = { exports: {} };
@@ -124,9 +124,9 @@ export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "c
 		fs, promises: require("fs/promises"), binding: binding.fs as any, dir: binding.fsDir as any, internal: require,
 		/** For the other loaders and the program (internals.ts). */
 		owner: {
-			owns: (id: string) => id.startsWith("internal/") && FS_COMPILED.test(id),
+			owns: (id: string) => id.startsWith("internal/") && matches(FS_COMPILED, id),
 			get: require,
-			binding: (name: string) => (/^fs($|_)/.test(name) ? internalBinding(name) : undefined),
+			binding: (name: string) => (matches(/^fs($|_)/, name) ? internalBinding(name) : undefined),
 		},
 		createBlobFromFilePath: (path: string, options?: object) => require("internal/blob").createBlobFromFilePath(path, options),
 	};

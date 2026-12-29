@@ -49,6 +49,8 @@ interface Child {
 	fds: Set<number>;
 	channels: Set<number>;
 	ended: boolean;
+	/** For a thread with a limit of memory: it is gone. */
+	release?: () => void;
 }
 interface Route { child: Child; id: number; sync: boolean; op: number }
 
@@ -57,7 +59,8 @@ const OPENS = new Set<number>([OP.OPEN, FSOP.PAIR, FSOP.DUPFD]);
 
 const u32 = (p: Uint8Array, at = 0): number => new DataView(p.buffer, p.byteOffset, p.length).getUint32(at, true);
 
-export function serveWorkers(inner: WorkerHandle): WorkerHandle {
+/** `limited`: a thread with a limit of memory of its own is there, until what it returns is called. */
+export function serveWorkers(inner: WorkerHandle, limited?: () => () => void): WorkerHandle {
 	let deliver: ((m: any) => void) | undefined;
 	let nextWid = 1;
 	const children = new Map<number, Child>();
@@ -69,9 +72,9 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 	const passing = new Map<number, any[]>();
 	let closed = false;
 
-	function open(port: PortLike, sab: SharedArrayBuffer): void {
+	function open({ port, sab, limits }: { port: PortLike; sab: SharedArrayBuffer; limits?: unknown }): void {
 		if (!(port instanceof MessagePort && sab instanceof SharedArrayBuffer)) throw new TypeError("not a thread's");
-		const child: Child = { wid: nextWid++, port, sab, stash: new Map(), fds: new Set(), channels: new Set(), ended: false };
+		const child: Child = { wid: nextWid++, port, sab, stash: new Map(), fds: new Set(), channels: new Set(), ended: false, release: limits === true ? limited?.() : undefined };
 		children.set(child.wid, child);
 		port.unref?.();
 		// The program can have made up what comes here.
@@ -128,6 +131,7 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 	function end(child: Child): void {
 		if (child.ended) return;
 		child.ended = true;
+		child.release?.();
 		children.delete(child.wid);
 		if (closed) return;
 		for (const fd of child.fds) closeFd(fd);
@@ -149,7 +153,7 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 		};
 		switch (m.t) {
 			case "wk-open":
-				open(m.port, m.sab);
+				open(m);
 				break;
 			case "wk-fd":
 				// A descriptor it does not own (trackUnmanagedFds: false, or sent to another thread), or does from now on.
@@ -245,7 +249,7 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 			deliver = cb;
 			inner.onMessage((m) => {
 				try {
-					if (m.t === "wk-open") return open(m.port, m.sab);
+					if (m.t === "wk-open") return open(m);
 					if (onChannel(undefined, m)) return;
 				} catch {
 					return inner.terminate(); // as above
@@ -255,6 +259,7 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 		},
 		onExit: (cb) => inner.onExit(cb),
 		onError: (cb) => inner.onError(cb),
+		inspect: inner.inspect,
 		terminate() {
 			closed = true;
 			for (const c of children.values()) c.port.close();

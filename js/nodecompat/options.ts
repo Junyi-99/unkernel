@@ -69,6 +69,8 @@ export interface OptionsDeps {
 	lib: NodeLib | undefined;
 	/** The program's environment: what an --env-file has is put there. */
 	env: Record<string, string>;
+	/** The program may have an inspector. */
+	inspect?: boolean;
 	/** The program's argv[0], which errors start with. */
 	argv0?: string;
 	/** A file by its name from the working directory; undefined: there is none. */
@@ -200,6 +202,12 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 		const trace = given.get("--trace-require-module");
 		if (trace !== undefined && trace !== "all" && trace !== "no-node-modules") return "invalid value for --trace-require-module";
 		const both = (a: string, b: string) => `either ${a} or ${b} can be used, not both`;
+		if (has("--debug") || has("--debug-brk")) return "[DEP0062]: `node --debug` and `node --debug-brk` are invalid. Please use `node --inspect` and `node --inspect-brk` instead.";
+		for (const [kind, interval] of [["--cpu-prof", 1000], ["--heap-prof", 512 * 1024]] as const) {
+			if (has(kind)) continue;
+			// (The default is taken: the test runner gives its children all options.)
+			for (const more of ["name", "dir", "interval"]) if (given.has(`${kind}-${more}`) && ![interval, ""].includes(given.get(`${kind}-${more}`) as number)) return `${kind}-${more} must be used with ${kind}`;
+		}
 		if (given.has("--use-largepages") && !["off", "on", "silent"].includes(given.get("--use-largepages") as string)) return "invalid value for --use-largepages";
 		// They make or start from an image of an engine's heap, which a worker cannot do.
 		for (const name of ["--build-snapshot", "--build-snapshot-config", "--snapshot-blob", "--build-sea"]) if (has(name)) return `${name} is not supported by nodecompat`;
@@ -312,6 +320,8 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 	const unknown = revert?.length && !error;
 	if (unknown) error = `Error: Attempt to revert an unknown CVE [${revert[0]}]`;
 	fromEnv();
+	// With the permission model there are no native modules unless allowed (Environment's constructor), nor what a package has for them.
+	if ((given.get("--permission") || given.get("--permission-audit")) && !given.get("--allow-addons")) given.set("--addons", false);
 	if (error) message += `${d.argv0 ?? "node"}: ${error}\n`;
 
 	const values = (): Record<string, Value> => {
@@ -338,6 +348,16 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 			info();
 			return {
 				...platform,
+				getCLIOptionsInfo() {
+					const { options, aliases } = platform.getCLIOptionsInfo() as Table;
+					// As in a Node without an inspector, which process.features says this is.
+					if (!d.inspect) {
+						const isIts = (name: string) => name.startsWith("--inspect");
+						for (const name of [...options.keys()]) if (isIts(name)) options.delete(name);
+						for (const [name, to] of [...aliases]) if (to.some(isIts)) aliases.delete(name);
+					}
+					return { options, aliases };
+				},
 				getCLIOptionsValues: values,
 				getOptionsAsFlags() {
 					const flags: string[] = [];

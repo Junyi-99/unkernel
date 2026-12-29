@@ -239,6 +239,11 @@ const t = async (name, f) => { try { log(name, await f()); } catch (e) { log(nam
 		await end;
 		return m;
 	});
+	// The thread ends, not the process it shares with the host.
+	await t("limit of memory", async () => {
+		const w = new Worker("const all = []; (function more() { all.push(JSON.stringify(process.config).slice(0, 1000)); setImmediate(more); })();", { eval: true, resourceLimits: { maxOldGenerationSizeMb: 50 } });
+		return (await once(w, "error")).code;
+	});
 	await t("bad path", () => new Worker("worker.js"));
 	await t("receiveMessageOnPort", () => { const { port1, port2 } = new MessageChannel(); port1.postMessage(5); const r = receiveMessageOnPort(port2); port1.close(); return r; });
 	await t("missing file", async () => events(new Worker(path.join(dir, "nope.js"))));

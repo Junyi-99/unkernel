@@ -131,7 +131,7 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 			const boot: WorkerBoot = {
 				init: {
 					t: "init", argv: [m.filename, ...m.argv ?? []], env: own, cwd: e.cwd(), pid: init.pid, uid: init.uid, gid: init.gid,
-					isTTY: { stdin: false, stdout: false, stderr: false }, rows: init.rows, cols: init.cols, sab, svc: init.svc, ids: init.ids, scope: init.scope,
+					isTTY: { stdin: false, stdout: false, stderr: false }, rows: init.rows, cols: init.cols, sab, svc: init.svc, ids: init.ids, scope: init.scope, inspect: init.inspect,
 					worker: {
 						threadId, doEval: m.doEval, execArgv: (execArgv ?? e.proc.execArgv).map(String), data: dataCh.port1, cwdCounter: m.cwdCounter, cwdSeen, trackUnmanagedFds, resourceLimits: asked, trace: e.trace(),
 					},
@@ -151,7 +151,7 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 				workerData: { __nodecompat: boot },
 			}, [hostCh.port1, dataCh.port1, unused.port1, m.publicPort]);
 			// The host serves this worker's requests on the other end.
-			e.port.post({ t: "wk-open", port: hostCh.port2, sab }, [hostCh.port2]);
+			e.port.post({ t: "wk-open", port: hostCh.port2, sab, limits: limits[native.kMaxOldGenerationSizeMb]! > 0 }, [hostCh.port2]);
 		};
 		return handle;
 	};

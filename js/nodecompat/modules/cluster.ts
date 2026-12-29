@@ -8,6 +8,7 @@ import type { ModuleSpec } from "../nodemods.ts";
 
 export const cluster: ModuleSpec = {
 	names: ["cluster"],
+	native: true, // the primary takes the workers' servers over from Node's own net
 	compiled: /^(cluster|internal\/cluster\/.*)$/,
 	// net and dgram ask it at the first listen() or bind() whether this is a worker, which has it loaded from the start.
 	unloaded: { cluster: { isPrimary: true, isMaster: true, isWorker: false } },

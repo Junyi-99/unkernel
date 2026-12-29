@@ -185,6 +185,26 @@ async function main() {
 			await w?.terminate();
 		}
 	}
+	// -- code for the engine that it has not made itself -------------------------------------
+	{
+		const vm = require("node:vm");
+		const rejected = (code) => new Promise((resolve, reject) => {
+			const w = new Worker(`const vm = require("node:vm"), { source, data } = require("node:worker_threads").workerData; require("node:worker_threads").parentPort.postMessage(${code}.cachedDataRejected);`, { eval: true, workerData: { source, data } });
+			w.once("message", resolve).once("error", reject);
+		});
+		const source = "(function f(a) { return [a].map((x) => x + 1); })";
+		let data = new vm.Script(source).createCachedData();
+		assert.strictEqual(new vm.Script(source, { cachedData: data }).cachedDataRejected, false);
+		assert.strictEqual(new vm.Script(source.replace("+ 1", "+ 2"), { cachedData: data }).cachedDataRejected, true);
+		// A new engine, which cannot know where it is from.
+		assert.strictEqual(await rejected("new vm.Script(source, { cachedData: data })"), true);
+		data = vm.compileFunction(source, ["b"], { produceCachedData: true }).cachedData;
+		// Undefined where the platform's own vm takes no cache at all (NODECOMPAT_LOADER=own).
+		assert.notStrictEqual(await rejected("vm.compileFunction(source, ['b'], { cachedData: data })"), false);
+		// The class behind node:vm's is no way around it.
+		for (const C of [Object.getPrototypeOf(vm.Script), Object.getPrototypeOf(vm.Script.prototype).constructor]) assert(!/\[native code\]/.test(Function.prototype.toString.call(C)));
+	}
+
 	// -- names that are the whole host process's -------------------------------------------
 	const { spawn } = require("node:child_process");
 	const node = (code) => spawn(process.execPath, ["-e", code], { stdio: ["ignore", "pipe", "inherit"] });

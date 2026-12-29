@@ -155,10 +155,6 @@ const readRequests = () => {
 	};
 };
 const PLATFORM_MODULES: Record<string, () => unknown> = {
-	// ES modules are esm.ts's here. For node:test, whose mock.module() alone asks for lib's loader.
-	"internal/modules/esm/loader": () => ({
-		getOrInitializeCascadedLoader() { throw new Error("nodecompat: lib's ES module loader is not available in the browser"); },
-	}),
 	"internal/webstreams/readablestream": () => ({
 		...platformClasses("ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableByteStreamController", "ReadableStreamDefaultController"),
 		...readRequests(),
@@ -183,6 +179,8 @@ export interface LibDeps {
 	exists(id: string): boolean;
 	/** Compile a function body; default: new Function. */
 	compile?(code: string, params: string[], filename: string): Function;
+	/** import(), for node:test's files and reporters. ES modules are esm.ts's here, not those of lib's loader. */
+	importModule?(specifier: string, parentURL: string): Promise<unknown>;
 	/** The program's process: lib reads env, platform and nextTick from it. */
 	process: any;
 }
@@ -193,9 +191,12 @@ export interface Lib {
 	primordials: object;
 }
 
+/** Taken before the program can have another (platform.ts). */
+const { Function: compileFunction } = globalThis;
+
 export function createLib(d: LibDeps): Lib {
 	observeStreams();
-	const compile = d.compile ?? ((code: string, params: string[], filename: string) => new Function(...params, `${code}\n//# sourceURL=${filename}`));
+	const compile = d.compile ?? ((code: string, params: string[], filename: string) => compileFunction(...params, `${code}\n//# sourceURL=${filename}`));
 	const primordials: any = {};
 	const symbols = {};
 	compile(d.source("internal/per_context/primordials")!, ["exports", "primordials", "privateSymbols", "perIsolateSymbols"], "node:internal/per_context/primordials")({}, primordials, symbols, symbols);
@@ -220,6 +221,7 @@ export function createLib(d: LibDeps): Lib {
 				},
 			};
 		}
+		if (id === "internal/modules/esm/loader") return { getOrInitializeCascadedLoader: () => ({ import: d.importModule }) };
 		if (Object.hasOwn(PLATFORM_MODULES, id)) {
 			m = { exports: PLATFORM_MODULES[id]!() };
 			cache.set(id, m);

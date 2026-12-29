@@ -305,7 +305,7 @@ export function createStdio(d: StdioDeps, b: ProcessBindings) {
 			"internal/v8/startup_snapshot": () => lib.require("internal/v8/startup_snapshot"),
 		};
 		// The rest of what it loads is for the snapshot Node makes of itself.
-		run(lib, "internal/bootstrap/switches/is_main_thread", process, (id) => files[id]?.() ?? {}, (name) => (name === "process_methods" ? b.process_methods : {}));
+		run(lib, "internal/bootstrap/switches/is_main_thread", process, (id) => (Object.hasOwn(files, id) ? files[id]!() : {}), (name) => (name === "process_methods" ? b.process_methods : {}));
 	}
 
 	return {

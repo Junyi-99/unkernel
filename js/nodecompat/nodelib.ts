@@ -7,6 +7,14 @@
 // internal modules and the HTTP parser (llhttp) included, so the behavior
 // is Node's, details that packages depend on and all.
 
+const { exec } = RegExp.prototype, { apply } = Reflect;
+/** Whether an id matches, also while a program runs that has changed RegExp.prototype. It finds RegExp.$1 and the like empty. */
+export const matches = (re: RegExp, id: string): boolean => {
+	const found = apply(exec, re, [id]) !== null;
+	apply(exec, /^/, [""]);
+	return found;
+};
+
 /** What a platform that can run Node's own lib/ gives (worker-node.ts). */
 export interface NodeLib {
 	/** The source of a built-in module, as lib/ has it. */
