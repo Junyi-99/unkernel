@@ -109,6 +109,18 @@
  * stream is over). An address is u8 family (4, 6, 0 UNIX), u32 port, str.
  * Signals' numbers are Linux's.
  *
+ * Datagram sockets are channels too, for js/nodecompat/udpbinding.ts: FSREQ
+ * ops 40 UDPBIND, 41 UDPFD, 42 UDPCTL (and 43 IFADDRS), listed at do_fs(),
+ * then SVCREQ ops
+ *   10 SEND   one datagram, or a part of it (see svc_dgsend())
+ *   11 RECV   u32 n: grant n more bytes of credit; a datagram takes its
+ *             bytes and 64
+ *   8 FREE    close it; what was not sent yet is answered with ECANCELED
+ * and SVCEVT kinds: 15 DGRAM u8 1, bytes: a part of one that does not fit a
+ * frame; u8 0, address, bytes: the rest or all of it; 16 SENT i32 errno, one
+ * for each datagram and in their order; 17 DGRAMERR i32 errno of receiving
+ * (the socket goes on).
+ *
  * Exit: the host's status; 127 with a message when the host does not
  * provide the command (no vsock device, nothing listening, ERROR); 126 when
  * the connection is lost before EXIT or an argument does not fit a frame;
@@ -118,8 +130,11 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <netdb.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <netpacket/packet.h>
 #include <limits.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1069,6 +1084,10 @@ static int op_lookup(struct rd *r, struct buf *b)
 
 static int op_spawn(struct rd *r, struct buf *b);
 static int op_watch(struct rd *r);
+static int op_udpbind(struct rd *r);
+static int op_udpfd(struct rd *r, struct buf *b);
+static int op_udpctl(struct rd *r, struct buf *b);
+static int op_ifaddrs(struct buf *b);
 
 /* The ops, numbered as js/nodecompat/protocol.ts. The answer's errno is
  * patched in at b->p[0..4]; `r` is past id and op. */
@@ -1447,6 +1466,14 @@ static int do_fs(unsigned int op, struct rd *r, struct buf *b)
 	}
 	case 39:	/* WATCH: see op_watch() */
 		return op_watch(r);
+	case 40:	/* UDPBIND: see op_udpbind() */
+		return op_udpbind(r);
+	case 41:	/* UDPFD: see op_udpfd() */
+		return op_udpfd(r, b);
+	case 42:	/* UDPCTL: see op_udpctl() */
+		return op_udpctl(r, b);
+	case 43:	/* IFADDRS: see op_ifaddrs() */
+		return op_ifaddrs(b);
 	case 38: {	/* FDATASYNC: i32 fd */
 		int fd = rd32(r);
 
@@ -1515,6 +1542,7 @@ static void fs_request(const unsigned char *f, size_t len)
 #define CH_SOCK		2
 #define CH_LISTEN	3
 #define CH_WATCH	4
+#define CH_DGRAM	5
 #define EV_DATA		3
 #define EV_EOF		4
 #define EV_EXIT		5
@@ -1526,6 +1554,9 @@ static void fs_request(const unsigned char *f, size_t len)
 #define EV_ACCEPTED	11
 #define EV_STREAMERR	12
 #define EV_WATCHED	14
+#define EV_DGRAM	15
+#define EV_SENT		16
+#define EV_DGRAMERR	17
 #define READ_MAX	60000
 #define BACKLOG_MAX	(1u << 20)	/* queued toward the host: stop reading above this */
 #define CREDIT_MAX	(4u << 20)
@@ -1548,6 +1579,7 @@ struct chan {
 	socklen_t candlen[NCAND];
 	int ncand, icand;
 	char name[NAME_MAX + 1];	/* CH_WATCH: the watched path's own name */
+	struct dgram *dg;	/* CH_DGRAM */
 };
 
 /* As libuv's uv_fs_event. */
@@ -1585,9 +1617,12 @@ static struct chan *chan_new(uint32_t id, int kind)
 	return NULL;
 }
 
+static void dgram_free(struct chan *c);
+
 /* A channel's record is kept while a child it started is not reaped. */
 static void chan_close_fds(struct chan *c)
 {
+	dgram_free(c);
 	for (int i = 0; i < 3; i++) {
 		if (c->rfd[i] >= 0 && c->rfd[i] != c->wfd)
 			close(c->rfd[i]);
@@ -1818,6 +1853,557 @@ static int op_spawn(struct rd *r, struct buf *b)
 		evt_stream(id, EV_EOF, 2, 0);
 	bput32(b, pid);
 	return 0;
+}
+
+/* ---- Datagram sockets (js/nodecompat/udpbinding.ts): what libuv's uv_udp_* do, but for what waits ---- */
+
+#define DGRAM_MAX	65535
+#define DGRAM_COST	64	/* credit a datagram takes besides its bytes (udpbinding.ts counts the same) */
+#define DGRAM_ROUND	64	/* datagrams read of one socket before the others have their turn */
+#define UDP_V6ONLY	1	/* libuv's UV_UDP_* */
+#define UDP_REUSEADDR	4
+#define UDP_REUSEPORT	8
+
+/* A datagram the socket had no room for yet. */
+struct dgout {
+	struct dgout *next;
+	socklen_t tolen;	/* 0: to the socket's peer */
+	struct sockaddr_storage to;
+	size_t len;
+	unsigned char data[];
+};
+
+struct dgram {
+	int family;
+	int64_t credit;		/* what the host has room for; the kernel's buffer holds the rest and drops what is too much */
+	struct dgout *out, **outend;
+	unsigned char *part;	/* the start of a datagram that takes more than one frame */
+	size_t partlen;
+};
+
+static void dgram_free(struct chan *c)
+{
+	struct dgram *g = c->dg;
+
+	if (!g)
+		return;
+	while (g->out) {
+		struct dgout *o = g->out;
+
+		g->out = o->next;
+		evt_i32(c->id, EV_SENT, ECANCELED);
+		free(o);
+	}
+	free(g->part);
+	free(g);
+	c->dg = NULL;
+}
+
+/* As uv_ip4_addr() and uv_ip6_addr(): a numeric address, an IPv6 one with a zone maybe. */
+static int ip_addr(int family, const char *txt, unsigned int port, struct sockaddr_storage *sa, socklen_t *len)
+{
+	memset(sa, 0, sizeof(*sa));
+	if (family == 4) {
+		struct sockaddr_in *a = (void *)sa;
+
+		a->sin_family = AF_INET;
+		a->sin_port = htons(port);
+		*len = sizeof(*a);
+		return inet_pton(AF_INET, txt, &a->sin_addr) == 1 ? 0 : EINVAL;
+	}
+	if (family == 6) {
+		struct sockaddr_in6 *a = (void *)sa;
+		char t[INET6_ADDRSTRLEN];
+		size_t n = strcspn(txt, "%");
+
+		if (n >= sizeof(t))
+			return EINVAL;
+		memcpy(t, txt, n);
+		t[n] = 0;
+		a->sin6_family = AF_INET6;
+		a->sin6_port = htons(port);
+		if (txt[n])
+			a->sin6_scope_id = if_nametoindex(txt + n + 1);
+		*len = sizeof(*a);
+		return inet_pton(AF_INET6, t, &a->sin6_addr) == 1 ? 0 : EINVAL;
+	}
+	return EINVAL;
+}
+
+static unsigned int rd8(struct rd *r)
+{
+	if (r->left < 1) { r->bad = 1; return 0; }
+	r->left--;
+	return *r->p++;
+}
+
+/* u8 family (4, 6), u32 port, str address */
+static int rd_ip(struct rd *r, struct sockaddr_storage *sa, socklen_t *len)
+{
+	char txt[PATH_MAX];
+	unsigned int family = rd8(r), port = rd32(r);
+
+	return rdstr(r, txt) || r->bad ? EINVAL : ip_addr(family, txt, port, sa, len);
+}
+
+static struct chan *dgram_find(uint32_t id)
+{
+	struct chan *c = chan_find(id);
+
+	return c && c->dg && !c->freed && c->rfd[0] >= 0 ? c : NULL;
+}
+
+/* A channel for an open socket: an errno. */
+static int dgram_add(uint32_t id, int fd, int family, struct chan **res)
+{
+	struct chan *c = chan_find(id) ? NULL : chan_new(id, CH_DGRAM);
+
+	if (!c)
+		return EMFILE;
+	c->dg = calloc(1, sizeof(*c->dg));
+	if (!c->dg) {
+		chan_release(c);
+		return ENOMEM;
+	}
+	c->dg->family = family;
+	c->dg->outend = &c->dg->out;
+	c->rfd[0] = fd;
+	*res = c;
+	return 0;
+}
+
+/* The channel's socket is kept where the bind fails, as libuv does: the next one tries again with it. */
+static int dgram_bind(uint32_t id, const struct sockaddr_storage *sa, socklen_t len, unsigned int flags, struct chan **res)
+{
+	struct chan *c = dgram_find(id);
+	int one = 1, e;
+
+	if ((flags & ~(UDP_V6ONLY | UDP_REUSEADDR | UDP_REUSEPORT)) || ((flags & UDP_V6ONLY) && sa->ss_family != AF_INET6))
+		return EINVAL;
+	if (!c) {
+		int fd = socket(sa->ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+		if (fd < 0)
+			return errno;
+		e = dgram_add(id, fd, sa->ss_family, &c);
+		if (e) {
+			close(fd);
+			return e;
+		}
+	}
+	*res = c;
+	if ((flags & UDP_REUSEADDR) && setsockopt(c->rfd[0], SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)))
+		return errno;
+	if ((flags & UDP_REUSEPORT) && setsockopt(c->rfd[0], SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)))
+		return errno;
+	if ((flags & UDP_V6ONLY) && setsockopt(c->rfd[0], IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)))
+		return errno;
+	if (bind(c->rfd[0], (const struct sockaddr *)sa, len))
+		return errno == EAFNOSUPPORT ? EINVAL : errno;
+	return 0;
+}
+
+/* The channel's socket; one bound to any address and port where there is none yet. */
+static int dgram_need(uint32_t id, int family, unsigned int flags, struct chan **res)
+{
+	struct sockaddr_storage any;
+	socklen_t len;
+
+	*res = dgram_find(id);
+	if (*res)
+		return 0;
+	ip_addr(family == AF_INET6 ? 6 : 4, family == AF_INET6 ? "::" : "0.0.0.0", 0, &any, &len);
+	return dgram_bind(id, &any, len, flags, res);
+}
+
+/* UDPBIND (FSREQ op 40): u32 channel, u32 flags (libuv's), u8 family, u32 port, str address */
+static int op_udpbind(struct rd *r)
+{
+	uint32_t id = rd32(r), flags = rd32(r);
+	struct sockaddr_storage sa;
+	struct chan *c;
+	socklen_t len;
+
+	return rd_ip(r, &sa, &len) ? EINVAL : dgram_bind(id, &sa, len, flags, &c);
+}
+
+/* What a file descriptor is, as uv_guess_handle(): 0 TCP, 1 a terminal, 2 UDP, 3 a file, 4 a pipe, 5 unknown, 6 not open. */
+static int fd_type(int fd, int *family)
+{
+	struct sockaddr_storage sa;
+	socklen_t len = sizeof(sa), tl = sizeof(int);
+	struct stat st;
+	int type;
+
+	*family = 0;
+	if (fd < 0)
+		return 6;
+	if (isatty(fd))
+		return 1;
+	if (fstat(fd, &st))
+		return errno == EBADF ? 6 : 5;
+	if (S_ISREG(st.st_mode) || S_ISCHR(st.st_mode))
+		return 3;
+	if (S_ISFIFO(st.st_mode))
+		return 4;
+	if (!S_ISSOCK(st.st_mode) || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) || getsockname(fd, (struct sockaddr *)&sa, &len))
+		return 5;
+	*family = sa.ss_family;
+	if (sa.ss_family == AF_INET || sa.ss_family == AF_INET6)
+		return type == SOCK_STREAM ? 0 : type == SOCK_DGRAM ? 2 : 5;
+	return sa.ss_family == AF_UNIX && type == SOCK_STREAM ? 4 : 5;
+}
+
+/* UDPFD (FSREQ op 41): u32 channel (0: only look), i32 fd -> u8 what it is. The channel takes over a datagram socket. */
+static int op_udpfd(struct rd *r, struct buf *b)
+{
+	uint32_t id = rd32(r);
+	int fd = rd32(r), family, e;
+	unsigned char type;
+	struct chan *c;
+
+	if (r->bad)
+		return EINVAL;
+	type = fd_type(fd, &family);
+	if (id) {
+		if (type != 2)
+			return type == 6 ? EBADF : EINVAL;
+		if (chan_find(id))
+			return EBUSY;
+		e = dgram_add(id, fd, family, &c);
+		if (e)
+			return e;
+		fd_nonblock(fd);
+	}
+	return bput(b, &type, 1) ? ENOMEM : 0;
+}
+
+static int put_name(struct buf *b, const struct sockaddr_storage *sa)
+{
+	unsigned char t[ADDR_MAX];
+
+	return bput(b, t, put_addr(t, sa)) ? ENOMEM : 0;
+}
+
+/* An option of the socket's own family. */
+static int dgram_opt(struct chan *c, int opt4, int opt6, int v)
+{
+	int six = c->dg->family == AF_INET6;
+
+	return setsockopt(c->rfd[0], six ? IPPROTO_IPV6 : IPPROTO_IP, six ? opt6 : opt4, &v, sizeof(v)) ? errno : 0;
+}
+
+/* Join (or leave) a group, of one source or any; the errors are uv_udp_set_membership()'s and its like's. */
+static int dgram_member(uint32_t id, int join, const char *source, const char *group, const char *iface)
+{
+	struct sockaddr_storage g, s, i;
+	struct chan *c;
+	socklen_t len;
+	int e, rc;
+
+	if (!ip_addr(4, group, 0, &g, &len)) {
+		if (source && ip_addr(4, source, 0, &s, &len))
+			return EINVAL;
+		e = dgram_need(id, AF_INET, UDP_REUSEADDR, &c);
+		if (e)
+			return e;
+		if (ip_addr(4, iface ? iface : "0.0.0.0", 0, &i, &len))
+			return EINVAL;
+		if (source) {
+			struct ip_mreq_source m = {
+				.imr_multiaddr = ((struct sockaddr_in *)&g)->sin_addr,
+				.imr_interface = ((struct sockaddr_in *)&i)->sin_addr,
+				.imr_sourceaddr = ((struct sockaddr_in *)&s)->sin_addr,
+			};
+
+			rc = setsockopt(c->rfd[0], IPPROTO_IP, join ? IP_ADD_SOURCE_MEMBERSHIP : IP_DROP_SOURCE_MEMBERSHIP, &m, sizeof(m));
+		} else {
+			struct ip_mreq m = {
+				.imr_multiaddr = ((struct sockaddr_in *)&g)->sin_addr,
+				.imr_interface = ((struct sockaddr_in *)&i)->sin_addr,
+			};
+
+			rc = setsockopt(c->rfd[0], IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, &m, sizeof(m));
+		}
+	} else {
+		if (ip_addr(6, group, 0, &g, &len) || (source && ip_addr(6, source, 0, &s, &len)))
+			return EINVAL;
+		e = dgram_need(id, AF_INET6, UDP_REUSEADDR, &c);
+		if (e)
+			return e;
+		if (ip_addr(6, iface ? iface : "::", 0, &i, &len))
+			return EINVAL;
+		if (source) {
+			struct group_source_req m = { .gsr_interface = ((struct sockaddr_in6 *)&i)->sin6_scope_id };
+
+			memcpy(&m.gsr_group, &g, sizeof(g));
+			memcpy(&m.gsr_source, &s, sizeof(s));
+			rc = setsockopt(c->rfd[0], IPPROTO_IPV6, join ? MCAST_JOIN_SOURCE_GROUP : MCAST_LEAVE_SOURCE_GROUP, &m, sizeof(m));
+		} else {
+			struct ipv6_mreq m = {
+				.ipv6mr_multiaddr = ((struct sockaddr_in6 *)&g)->sin6_addr,
+				.ipv6mr_interface = ((struct sockaddr_in6 *)&i)->sin6_scope_id,
+			};
+
+			rc = setsockopt(c->rfd[0], IPPROTO_IPV6, join ? IPV6_ADD_MEMBERSHIP : IPV6_DROP_MEMBERSHIP, &m, sizeof(m));
+		}
+	}
+	return !rc ? 0 : errno == ENXIO ? ENODEV : errno;
+}
+
+/*
+ * UDPCTL (FSREQ op 42): u32 channel, u8 what, its arguments. EBADF where the
+ * channel has no socket yet; connect and the memberships make one, as libuv.
+ */
+static int op_udpctl(struct rd *r, struct buf *b)
+{
+	uint32_t id = rd32(r);
+	unsigned int what = rd8(r);
+	struct chan *c = dgram_find(id);
+	struct sockaddr_storage sa;
+	socklen_t len = sizeof(sa);
+	int fd = c ? c->rfd[0] : -1, v, e;
+
+	if (r->bad)
+		return EINVAL;
+	memset(&sa, 0, sizeof(sa));
+	switch (what) {
+	case 3:		/* connect: u8 family, u32 port, str address */
+		if (rd_ip(r, &sa, &len))
+			return EINVAL;
+		e = dgram_need(id, sa.ss_family, 0, &c);
+		if (e)
+			return e;
+		do
+			v = connect(c->rfd[0], (struct sockaddr *)&sa, len);
+		while (v && errno == EINTR);
+		return v ? errno : 0;
+	case 11:	/* join a group, 12 leave it: u8 with an interface, str group, str interface */
+	case 12:
+	case 13:	/* the same of one source, its str last */
+	case 14: {
+		char group[PATH_MAX], iface[PATH_MAX], source[PATH_MAX];
+		unsigned int with = rd8(r);
+
+		if (rdstr(r, group) || rdstr(r, iface) || (what > 12 && rdstr(r, source)))
+			return EINVAL;
+		return dgram_member(id, what & 1, what > 12 ? source : NULL, group, with ? iface : NULL);
+	}
+	}
+	if (!c)
+		return EBADF;
+	switch (what) {
+	case 0:		/* -> i32 its fd */
+		return bput32(b, fd) ? ENOMEM : 0;
+	case 1:		/* getsockname -> address */
+		return getsockname(fd, (struct sockaddr *)&sa, &len) ? errno : put_name(b, &sa);
+	case 2:		/* getpeername -> address */
+		return getpeername(fd, (struct sockaddr *)&sa, &len) ? errno : put_name(b, &sa);
+	case 4:		/* disconnect */
+		sa.ss_family = AF_UNSPEC;
+		return connect(fd, (struct sockaddr *)&sa, sizeof(sa)) ? errno : 0;
+	case 5:		/* the receive buffer's size (0: only tell it) -> i32, 6 the send buffer's */
+	case 6:
+		v = rd32(r);
+		len = sizeof(v);
+		if (r->bad)
+			return EINVAL;
+		if (v ? setsockopt(fd, SOL_SOCKET, what == 5 ? SO_RCVBUF : SO_SNDBUF, &v, len) : getsockopt(fd, SOL_SOCKET, what == 5 ? SO_RCVBUF : SO_SNDBUF, &v, &len))
+			return errno;
+		return bput32(b, v) ? ENOMEM : 0;
+	case 7:		/* TTL: i32 */
+	case 8:		/* multicast TTL: i32 */
+	case 9:		/* multicast loopback: i32 */
+	case 10:	/* broadcast: i32 */
+		v = rd32(r);
+		if (r->bad)
+			return EINVAL;
+		if (what == 10)
+			return setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &v, sizeof(v)) ? errno : 0;
+		return what == 7 ? dgram_opt(c, IP_TTL, IPV6_UNICAST_HOPS, v) : what == 8 ? dgram_opt(c, IP_MULTICAST_TTL, IPV6_MULTICAST_HOPS, v)
+			: dgram_opt(c, IP_MULTICAST_LOOP, IPV6_MULTICAST_LOOP, v);
+	case 15: {	/* the interface multicast goes out of: str one of its addresses */
+		char txt[PATH_MAX];
+
+		if (rdstr(r, txt))
+			return EINVAL;
+		if (!ip_addr(4, txt, 0, &sa, &len))
+			return setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &((struct sockaddr_in *)&sa)->sin_addr, sizeof(struct in_addr)) ? errno : 0;
+		if (!ip_addr(6, txt, 0, &sa, &len))
+			return setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &((struct sockaddr_in6 *)&sa)->sin6_scope_id, sizeof(uint32_t)) ? errno : 0;
+		return EINVAL;
+	}
+	}
+	return EINVAL;
+}
+
+/* IFADDRS (FSREQ op 43): -> (u8 name's length, name, u8 loopback, 6 bytes hardware address, u32 scope, address, netmask)*, of what is up. */
+static int op_ifaddrs(struct buf *b)
+{
+	struct ifaddrs *all, *a, *l;
+
+	if (getifaddrs(&all))
+		return errno;
+	for (a = all; a; a = a->ifa_next) {
+		unsigned char h[1 + IFNAMSIZ + 1 + 6 + 4] = { 0 }, t[2 * ADDR_MAX];
+		struct sockaddr_storage sa = { 0 }, mask = { 0 };
+		size_t n = strlen(a->ifa_name), alen;
+		int fam = a->ifa_addr ? a->ifa_addr->sa_family : 0;
+
+		if ((fam != AF_INET && fam != AF_INET6) || !(a->ifa_flags & IFF_UP) || !(a->ifa_flags & IFF_RUNNING) || n >= IFNAMSIZ)
+			continue;
+		alen = fam == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+		memcpy(&sa, a->ifa_addr, alen);
+		if (a->ifa_netmask)
+			memcpy(&mask, a->ifa_netmask, alen);
+		mask.ss_family = fam;
+		h[0] = n;
+		memcpy(h + 1, a->ifa_name, n);
+		h[1 + n] = !!(a->ifa_flags & IFF_LOOPBACK);
+		for (l = all; l; l = l->ifa_next)
+			if (l->ifa_addr && l->ifa_addr->sa_family == AF_PACKET && !strcmp(l->ifa_name, a->ifa_name))
+				memcpy(h + 2 + n, ((struct sockaddr_ll *)l->ifa_addr)->sll_addr, 6);
+		put32(h + 8 + n, fam == AF_INET6 ? ((struct sockaddr_in6 *)&sa)->sin6_scope_id : 0);
+		alen = put_addr(t, &sa);
+		alen += put_addr(t + alen, &mask);
+		if (bput(b, h, 12 + n) || bput(b, t, alen)) {
+			freeifaddrs(all);
+			return ENOMEM;
+		}
+	}
+	freeifaddrs(all);
+	return 0;
+}
+
+/* One datagram: an errno. */
+static int dgram_put(struct chan *c, const unsigned char *p, size_t len, const struct sockaddr_storage *to, socklen_t tolen)
+{
+	ssize_t n;
+
+	do
+		n = sendto(c->rfd[0], p, len, MSG_NOSIGNAL, tolen ? (const struct sockaddr *)to : NULL, tolen);
+	while (n < 0 && errno == EINTR);
+	return n < 0 ? errno : 0;
+}
+
+/* The datagrams that wait, as far as the socket takes them. */
+static void dgram_flush(struct chan *c)
+{
+	struct dgram *g = c->dg;
+
+	while (g->out) {
+		struct dgout *o = g->out;
+		int e = dgram_put(c, o->data, o->len, &o->to, o->tolen);
+
+		if (e == EAGAIN)
+			return;
+		g->out = o->next;
+		if (!g->out)
+			g->outend = &g->out;
+		evt_i32(c->id, EV_SENT, e);
+		free(o);
+	}
+}
+
+/*
+ * SEND: u8 4 or 6 (the socket's family), bytes: a part of a datagram that does
+ * not fit a frame; u8 0, u8 family, u32 port, str address (family 0: the peer
+ * it is connected to), bytes: the rest or all of it. One EV_SENT each, in order.
+ */
+static void svc_dgsend(uint32_t id, struct rd *r)
+{
+	unsigned int more = rd8(r);
+	struct sockaddr_storage to;
+	socklen_t tolen = 0;
+	struct chan *c = dgram_find(id);
+	struct dgram *g;
+	struct dgout *o;
+	int e = 0;
+
+	if (more && !c && dgram_need(id, more == 6 ? AF_INET6 : AF_INET, 0, &c))
+		return;	/* the last part tells */
+	if (!more) {
+		if (r->left && r->p[0]) {
+			e = rd_ip(r, &to, &tolen);
+		} else {
+			char txt[PATH_MAX];
+
+			rd8(r);
+			rd32(r);
+			rdstr(r, txt);
+		}
+		if (r->bad)
+			e = EINVAL;
+		if (!e && !c)
+			e = tolen ? dgram_need(id, to.ss_family, 0, &c) : EDESTADDRREQ;
+		if (e) {
+			evt_i32(id, EV_SENT, e);
+			return;
+		}
+	}
+	if (!c)
+		return;
+	g = c->dg;
+	if (more || g->partlen) {
+		/* (The host sends nothing longer than a datagram can be.) */
+		if (g->partlen + r->left > 2 * DGRAM_MAX)
+			return;
+		if (!g->part && !(g->part = malloc(2 * DGRAM_MAX)))
+			die(126, "out of memory");
+		memcpy(g->part + g->partlen, r->p, r->left);
+		g->partlen += r->left;
+		if (more)
+			return;
+		r->p = g->part;
+		r->left = g->partlen;
+		g->partlen = 0;
+	}
+	if (!g->out) {
+		e = dgram_put(c, r->p, r->left, &to, tolen);
+		if (e != EAGAIN) {
+			evt_i32(id, EV_SENT, e);
+			return;
+		}
+	}
+	o = malloc(sizeof(*o) + r->left);
+	if (!o)
+		die(126, "out of memory");
+	o->next = NULL;
+	o->tolen = tolen;
+	if (tolen)
+		o->to = to;
+	o->len = r->left;
+	memcpy(o->data, r->p, r->left);
+	*g->outend = o;
+	g->outend = &o->next;
+}
+
+static void dgram_read(struct chan *c)
+{
+	static unsigned char buf[DGRAM_MAX];
+
+	for (int i = 0; i < DGRAM_ROUND && c->dg->credit > 0 && BACKLOG() <= BACKLOG_MAX; i++) {
+		struct sockaddr_storage from;
+		socklen_t fl = sizeof(from);
+		unsigned char h[6 + ADDR_MAX];
+		size_t off = 0;
+		ssize_t n;
+
+		memset(&from, 0, sizeof(from));
+		n = recvfrom(c->rfd[0], buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
+		if (n < 0) {
+			if (errno != EAGAIN && errno != EINTR)
+				evt_i32(c->id, EV_DGRAMERR, errno);
+			return;
+		}
+		c->dg->credit -= DGRAM_COST + n;
+		put32(h, c->id);
+		h[4] = EV_DGRAM;
+		for (h[5] = 1; (size_t)n - off > READ_MAX; off += READ_MAX)
+			eq_put(T_SVCEVT, h, 6, buf + off, READ_MAX);
+		h[5] = 0;
+		eq_put(T_SVCEVT, h, 6 + put_addr(h + 6, &from), buf + off, n - off);
+	}
 }
 
 static int sock_open(const struct sockaddr_storage *a)
@@ -2150,6 +2736,9 @@ static void svc_request(const unsigned char *f, size_t len)
 	case 3:
 		svc_listen(id, &r);
 		return;
+	case 10:	/* SEND: may be the first of its channel */
+		svc_dgsend(id, &r);
+		return;
 	}
 	c = chan_find(id);
 	if (!c)
@@ -2177,6 +2766,13 @@ static void svc_request(const unsigned char *f, size_t len)
 		if (r.bad || st > 2)
 			break;
 		c->credit[st] = c->credit[st] + n > CREDIT_MAX ? CREDIT_MAX : c->credit[st] + n;
+		break;
+	}
+	case 11: {	/* RECV */
+		uint32_t n = rd32(&r);
+
+		if (!r.bad && c->dg)
+			c->dg->credit = c->dg->credit + n > CREDIT_MAX ? CREDIT_MAX : c->dg->credit + n;
 		break;
 	}
 	case 8:		/* FREE */
@@ -2227,7 +2823,7 @@ static void watch_read(struct chan *c)
 	}
 }
 
-struct pe { struct chan *c; int role; };	/* role: 0..2 read stream, 3 write, 4 connect, 5 accept, 6 watch */
+struct pe { struct chan *c; int role; };	/* role: 0..2 read stream, 3 write, 4 connect, 5 accept, 6 watch, 7 datagrams */
 
 static int chan_poll(struct pollfd *p, struct pe *pe)
 {
@@ -2242,6 +2838,15 @@ static int chan_poll(struct pollfd *p, struct pe *pe)
 			if (c->rfd[0] >= 0 && BACKLOG() <= BACKLOG_MAX) {
 				p[n] = (struct pollfd){ .fd = c->rfd[0], .events = POLLIN };
 				pe[n++] = (struct pe){ c, 6 };
+			}
+			continue;
+		}
+		if (c->kind == CH_DGRAM) {
+			int ev = (c->dg->credit > 0 && BACKLOG() <= BACKLOG_MAX ? POLLIN : 0) | (c->dg->out ? POLLOUT : 0);
+
+			if (c->rfd[0] >= 0 && ev) {
+				p[n] = (struct pollfd){ .fd = c->rfd[0], .events = ev };
+				pe[n++] = (struct pe){ c, 7 };
 			}
 			continue;
 		}
@@ -2283,6 +2888,10 @@ static void chan_ready(struct pollfd *p, struct pe *pe, int n)
 			continue;
 		if (role == 6) {
 			watch_read(c);
+		} else if (role == 7) {
+			if (c->dg->out)
+				dgram_flush(c);
+			dgram_read(c);
 		} else if (role == 5) {
 			do_accept(c);
 		} else if (role == 4) {

@@ -10,14 +10,18 @@
 // Node, web/worker-web.ts for browsers) gives it a message port and the modules of
 // the platform it builds on (path, events, stream, buffer, ...).
 
+import { MODULES } from "./modules/index.ts";
+import { createNodeModules, SCHEME_ONLY } from "./nodemods.ts";
 import { createFs, type Answer } from "./guestfs.ts";
 import { createNodeFs } from "./nodefs.ts";
 import { createGuestNet, GUEST_MODULES } from "./guestnet.ts";
+import { parseOptions } from "./options.ts";
 import { gather, Args, ERRNO, OP } from "./protocol.ts";
 import { BUILTIN_KEY, CJS_KEY, createEsm, fileUrl, type Hooks } from "./esm.ts";
 import { createModuleFiles, type ModuleFiles } from "./modfiles.ts";
 import { createResolver } from "./resolve.ts";
 import { EV, FSOP } from "./svc.ts";
+import { guestInterfaces } from "./udpbinding.ts";
 import { createWorkerThreads, type WorkerInit } from "./workers.ts";
 
 /** What the host sends first (host.ts). */
@@ -55,6 +59,8 @@ export interface Platform {
 	compile?: (code: string, params: string[], filename: string) => Function;
 	/** The platform's own process: exit and exit events, nextTick, hrtime. */
 	process: NodeJS.Process;
+	/** What the platform's own modules warn about goes to `cb` instead of the platform's stderr. */
+	onWarning?: (cb: (...a: any[]) => void) => void;
 	version: string;
 	versions: Record<string, string>;
 	/** ES modules (esm.ts): install synchronous resolve/load hooks into the platform's own ESM engine. */
@@ -85,6 +91,11 @@ const REFUSED = new Set([
 	"cluster", "dgram", "http2", "inspector", "repl", "trace_events",
 	"wasi", "worker_threads", "domain",
 ]);
+/** Properties of process that are there when an option has a value. */
+const OPTION_PROPERTIES = [
+	["noDeprecation", "--deprecation", false], ["traceDeprecation", "--trace-deprecation", true],
+	["throwDeprecation", "--throw-deprecation", true], ["traceProcessWarnings", "--trace-warnings", true],
+] as const;
 
 export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const path = plat.require("path") as typeof import("node:path");
@@ -95,6 +106,8 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const enc = new TextEncoder();
 
 	let cwd = init.cwd || "/";
+
+	const fsLib = plat.fsLib ?? plat.nodeLib;
 
 	// Asynchronous file system requests made in one turn go together, and before anything else that is posted after them.
 	const requests = gather<{ id: number; op: number; args: Uint8Array }>((all) =>
@@ -245,7 +258,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	let exiting = false;
 	function finish(code: number): void {
 		if (exiting) return;
-		exiting = true;
+		exiting = proc._exiting = true;
 		proc.exitCode = code;
 		try {
 			proc.emit("exit", code);
@@ -263,7 +276,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	function printError(e: unknown): void {
 		const x = e as any;
 		let text = x && typeof x === "object" && "stack" in x ? String(x.stack) : `Uncaught ${plat.require("util").inspect(e)}`;
-		if (x && typeof x === "object" && x.code && !text.includes(x.code)) text += "";
+		if (x?.code === "MODULE_NOT_FOUND") text = `node:internal/modules/cjs/loader\n  throw err;\n  ^\n\nError: ${x.message}\n    code: 'MODULE_NOT_FOUND'`;
 		writeErr(`${text}\n\nNode.js ${plat.version}\n`);
 	}
 
@@ -271,7 +284,8 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	Object.assign(proc, {
 		title: "node", version: plat.version, versions: plat.versions, arch: "arm64", platform: "linux",
 		release: { name: "node" }, argv: [] as string[], execArgv: [] as string[], execPath: "/run/kw/bin/node", argv0: "node",
-		env, pid: init.pid, ppid: 1, exitCode: undefined, config: { variables: {} }, features: {},
+		env, pid: init.pid, ppid: 1, exitCode: undefined, config: { variables: {} }, domain: null,
+		features: Object.defineProperties({}, Object.getOwnPropertyDescriptors(real.features ?? {})),
 		stdin: stdinStream, stdout, stderr,
 		cwd: () => cwd,
 		chdir(d: string) {
@@ -289,18 +303,31 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			real.exit(code ?? proc.exitCode ?? 0);
 		},
 		reallyExit(code: number) { real.exit(code); },
-		abort() { finish(134); real.exit(134); },
+		abort() {
+			try {
+				guest.kill(init.pid, "SIGABRT");
+			} catch { /* without the process service: the exit code alone */ }
+			real.exit(134);
+		},
 		kill: (pid: number, sig?: number | string) => guest.kill(pid, sig),
 		umask: () => 0o022,
 		getuid: () => init.uid, geteuid: () => init.uid, getgid: () => init.gid, getegid: () => init.gid, getgroups: () => [init.gid],
 		nextTick: real.nextTick.bind(real),
 		hrtime: real.hrtime, uptime: real.uptime.bind(real), memoryUsage: real.memoryUsage.bind(real), cpuUsage: real.cpuUsage.bind(real),
 		resourceUsage: real.resourceUsage.bind(real),
-		emitWarning(w: unknown, type?: unknown) {
-			const name = typeof type === "string" ? type : (w as Error)?.name ?? "Warning";
-			if (name === "DeprecationWarning" && proc.noDeprecation) return;
-			writeErr(`(node:${init.pid}) ${name}: ${typeof w === "string" ? w : (w as Error).message}\n`);
+		emitWarning: function emitWarning(...a: unknown[]) {
+			const w = loader.internal("internal/process/warning");
+			if (w) return w.emitWarning(...a);
+			writeErr(`(node:${init.pid}) ${(a[0] as Error)?.name ?? a[1] ?? "Warning"}: ${(a[0] as Error)?.message ?? a[0]}\n`);
 		},
+		setUncaughtExceptionCaptureCallback(fn: unknown) {
+			const { codes } = fsLib!.require("internal/errors") as any;
+			if (fn !== null && typeof fn !== "function") throw new codes.ERR_INVALID_ARG_TYPE("fn", ["Function", "null"], fn);
+			if (fn && capture) throw new codes.ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET();
+			capture = fn as typeof capture;
+			if (fn) listen();
+		},
+		hasUncaughtExceptionCaptureCallback: () => capture !== null,
 		binding() { throw new Error("process.binding is not supported"); },
 		getBuiltinModule: (n: string) => { try { return loader.builtin(n.replace(/^node:/, "")); } catch { return undefined; } },
 	});
@@ -308,41 +335,65 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	proc.hrtime.bigint = real.hrtime.bigint;
 	// The platform's path and url ask its process for the directory a relative path starts from: the program's, not the host's.
 	real.cwd = () => proc.cwd();
+	// So with what they read of its environment, and the domain they keep for a rejected promise (modules/domain.ts).
+	for (const k of ["env", "domain"]) Object.defineProperty(real, k, { configurable: true, enumerable: true, get: () => proc[k], set: (v) => (proc[k] = v) });
 
-	const onUncaught = (e: unknown) => {
-		if (proc.listenerCount("uncaughtException")) proc.emit("uncaughtException", e, "uncaughtException");
-		else {
-			printError(e);
-			finish(1);
-			real.exit(1);
+	/** process.setUncaughtExceptionCaptureCallback()'s. */
+	let capture: ((e: unknown) => void) | null = null;
+	/** With --abort-on-uncaught-exception the engine aborts where the error is thrown, whoever listens for it. */
+	const abortOn = (e: unknown): void => {
+		if (capture || !given("--abort-on-uncaught-exception")) return;
+		printError(e);
+		proc.abort();
+	};
+	const die = (e: unknown, code: number) => {
+		abortOn(e);
+		if (init.worker) throw e; // the platform tells the parent
+		finish(code);
+		printError(e);
+		real.exit(proc.exitCode ?? code);
+	};
+	/** An error nobody caught, in the order of Node's (lib/internal/process/execution.js, and what C++ does after it). */
+	const onUncaught = (e: unknown, origin = "uncaughtException"): void => {
+		abortOn(e);
+		let handled: unknown;
+		try {
+			proc.emit("uncaughtExceptionMonitor", e, origin);
+			if (capture) {
+				capture(e);
+				handled = true;
+			} else handled = proc.emit("uncaughtException", e, origin);
+		} catch (thrown) {
+			return die(thrown, 7);
 		}
+		if (!handled) die(e, 1);
 	};
 	const onUnhandled = (reason: unknown, p: Promise<unknown>) => {
-		if (proc.listenerCount("unhandledRejection")) proc.emit("unhandledRejection", reason, p);
-		else if (!proc.listenerCount("uncaughtException")) {
-			const r = reason instanceof Error ? reason : new Error(`This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${plat.require("util").inspect(reason)}".`);
-			printError(r);
-			finish(1);
-			real.exit(1);
-		} else proc.emit("uncaughtException", reason, "unhandledRejection");
+		if (proc.emit("unhandledRejection", reason, p)) return;
+		onUncaught(reason instanceof Error ? reason : Object.assign(new Error(`This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${plat.require("util").inspect(reason)}".`), { code: "ERR_UNHANDLED_REJECTION" }), "unhandledRejection");
 	};
-	if (!init.worker) {
+	let listening = false;
+	const listen = () => {
+		if (listening) return;
+		listening = true;
 		real.on("uncaughtException", onUncaught);
 		real.on("unhandledRejection", onUnhandled);
-	} else {
+	};
+	if (!init.worker) listen();
+	else {
 		// A worker of the program lets what nobody handles go to the platform, which reports it to the parent as the Worker's 'error' event;
 		// the handlers come when the program listens for them.
 		const arm = (ev: string) => {
 			if (ev === "uncaughtException" || ev === "unhandledRejection") {
 				proc.off("newListener", arm);
-				real.on("uncaughtException", onUncaught);
-				real.on("unhandledRejection", onUnhandled);
+				listen();
 			}
 		};
 		proc.on("newListener", arm);
 	}
-	// Node's internal modules (lib/_http_*) warn on the platform's process: the program's listeners hear it too.
-	real.on("warning", (w) => proc.emit("warning", w));
+	// What Node's internal modules (lib/_http_*) warn about on the platform's process is the program's.
+	if (plat.onWarning) plat.onWarning((...a) => proc.emitWarning(...a));
+	else real.on("warning", (w) => proc.emit("warning", w));
 	real.on("exit", (code) => finish(proc.exitCode ?? code));
 	real.on("beforeExit", () => proc.emit("beforeExit", proc.exitCode ?? 0));
 
@@ -391,12 +442,29 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	// Nothing is waited for yet: the port (which a listener refs) only keeps the worker alive while hold() says so.
 	port.ref(false);
 
+	// -- the command line ------------------------------------------------------------
+	// A worker's come from its parent; its script or code is in `argv` alone.
+	const options = parseOptions(init.worker ? init.worker.execArgv : init.argv, {
+		lib: plat.nodeLib ?? plat.fsLib, env, worker: !!init.worker,
+		readFile(f) {
+			const a = bridge.sync(OP.READFILE, new Args().str(path.posix.resolve(cwd, f)).done());
+			return a.errno ? undefined : new TextDecoder().decode(a.data);
+		},
+	});
+	const { given } = options;
+	const args = init.worker ? [...init.argv] : options.args;
+	const evalCode: string | undefined = init.worker ? (init.worker.eval ? args.shift() : undefined) : given("--eval");
+	proc.execArgv = options.execArgv;
+	for (const [k, name, value] of OPTION_PROPERTIES) if (given(name) === value) proc[k] = true;
+	if (given("--warnings") !== false && init.env.NODE_NO_WARNINGS !== "1") proc.on("warning", (w: unknown) => loader.internal("internal/process/warning")?.onWarning(w));
+	/** The modules of --require. */
+	const preload = () => { for (const id of given("--require") ?? []) loader.require(id); };
+
 	// -- fs ------------------------------------------------------------------------
 	// Node's own lib/fs where the platform can run it; the one written here elsewhere, or with
 	// NODECOMPAT_FS=own in the environment (to compare the two).
-	const fsLib = plat.fsLib ?? plat.nodeLib;
 	const { fs, promises } = fsLib && env.NODECOMPAT_FS !== "own"
-		? createNodeFs(fsLib, { bridge, cwd: () => cwd, Buffer: Buf, process: proc, nextTick: real.nextTick.bind(real), watch: (p, event) => guest.watch(p, event) })
+		? createNodeFs(fsLib, { bridge, cwd: () => cwd, Buffer: Buf, process: proc, option: given, nextTick: real.nextTick.bind(real), watch: (p, event) => guest.watch(p, event) })
 		: createFs({ bridge, cwd: () => cwd, path: path.posix, Buffer: Buf, Readable, Writable });
 
 	// -- processes and the network (guestnet.ts) -----------------------------------
@@ -407,12 +475,16 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		writeFile: (f, data) => { fs.writeFileSync(f, data); },
 	});
 
-	// -- console ----------------------------------------------------------------
-	const { Console } = plat.require("console") as typeof import("node:console");
-	const con = new Console({ stdout, stderr, ignoreErrors: true });
-	(globalThis as any).console = con;
+	// -- globals ----------------------------------------------------------------
 	(globalThis as any).process = proc;
 	(globalThis as any).global = globalThis;
+	if (given("--expose-gc") && plat.nodeLib) {
+		// A flag of the engine that only new contexts look at: on for the one that gives the function.
+		const v8 = plat.require("v8") as typeof import("node:v8");
+		v8.setFlagsFromString("--expose-gc");
+		(globalThis as any).gc = (plat.require("vm") as typeof import("node:vm")).runInNewContext("gc");
+		v8.setFlagsFromString("--no-expose-gc");
+	}
 	// fetch on the guest's network (guestnet.ts), not the host's
 	{
 		const hostFetch = globalThis.fetch;
@@ -420,8 +492,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		if (hostFetch) globalThis.fetch = ((...a: Parameters<typeof fetch>) => (guestFetch ??= guest.fetch(hostFetch))(...a)) as typeof fetch;
 	}
 
-	// -- modules ---------------------------------------------------------------------
+	// -- console and modules ---------------------------------------------------------------------
 	const loader = createLoader();
+	const con = (globalThis as any).console = loader.console()
+		?? new (plat.require("console") as typeof import("node:console")).Console({ stdout, stderr, ignoreErrors: true });
 	function createLoader() {
 		const kindOf = (a: Answer) => {
 			if (a.errno) return null;
@@ -454,9 +528,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			},
 			nodePath: () => env.NODE_PATH,
 		});
-		const resolveFile = (request: string, fromDir: string, fromFile: string): string => resolver.resolve(request, fromDir, fromFile, "require");
+		const resolveFile = (request: string, fromDir: string, fromFile: string): string => resolver.resolve(request, path.posix.resolve(cwd, fromDir), fromFile, "require");
 
-		const cache = new Map<string, any>();
+		/** By file name; a program deletes from it to load a file again. */
+		const cache: Record<string, any> = Object.create(null);
 		class Module {
 			id: string; filename: string; path: string; exports: any = {}; loaded = false; children: Module[] = []; paths: string[] = []; parent: Module | null;
 			constructor(id: string, parent: Module | null) {
@@ -466,6 +541,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				this.parent = parent;
 			}
 			require(id: string) { return makeRequire(this)(id); }
+			_compile(src: string, filename: string) {
+				if (src.startsWith("#!")) src = "//" + src;
+				return compile(src, filename).call(this.exports, this.exports, makeRequire(this), this, filename, this.path);
+			}
 		}
 		const wrapperParams = ["exports", "require", "module", "__filename", "__dirname"];
 		const compile = (code: string, filename: string): Function =>
@@ -497,11 +576,19 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			if (name === "module") return ModuleApi;
 			if (name === "worker_threads" && plat.workerEntry) return workerThreads ??= createWorkerThreads({ plat, init, proc, cwd: () => cwd, path: path.posix, port, Readable, Writable, Buffer: Buf });
 			if (name === "worker_threads" && plat.noWorkers) return workerThreads ??= plat.noWorkers();
-			if (PASSTHROUGH.has(name)) return plat.require(name);
+			if (isPlatforms(name)) return plat.require(name);
 			if ((GUEST_MODULES as readonly string[]).includes(name)) return guest.builtin(name) ?? refuse(name);
+			const m = modules?.get(name);
+			if (m !== undefined) return m;
 			if (REFUSED.has(name)) return refusedModule(name);
 			return undefined;
 		}
+		// Node's own lib/ on the guest (nodemods.ts), where the platform has it.
+		const moduleLib = plat.nodeLib ?? plat.fsLib;
+		const modules = moduleLib && createNodeModules({ lib: moduleLib, builtin, process: proc, cwd: () => cwd, hold, svc: guest.svc, option: options.option, optionsBinding: options.binding, evalString: (code, print) => loader.evalString(code, print) },
+			MODULES.filter((m) => !m.option || given(m.option)));
+		/** Whether a module is the platform's own (one that has no `nodeLib` keeps its own of those made here too). */
+		const isPlatforms = (name: string) => PASSTHROUGH.has(name) && !(plat.nodeLib && modules?.names.has(name));
 		// A module that would reach the host: it loads (packages require such modules without using them, as npm does
 		// http2), with the platform's data (constants) and every function refusing when called.
 		const refusedCache = new Map<string, any>();
@@ -529,23 +616,63 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				arch: () => "arm64", platform: () => "linux", type: () => "Linux", machine: () => "aarch64", endianness: () => "LE",
 				hostname: () => env.HOSTNAME ?? "unkernel", homedir: () => home, tmpdir: () => (env.TMPDIR ?? "/tmp").replace(/(.)\/$/, "$1"),
 				EOL: "\n", devNull: "/dev/null",
+				networkInterfaces: () => guestInterfaces(bridge),
 				userInfo: () => ({ uid: init.uid, gid: init.gid, username: env.USER ?? env.LOGNAME ?? (init.uid === 0 ? "root" : "user"), homedir: home, shell: env.SHELL ?? "/bin/sh" }),
 			};
 		})();
 		const ttyModule = () => ttyCache ??= { ...plat.require("tty"), isatty: (fd: number) => !!([init.isTTY.stdin, init.isTTY.stdout, init.isTTY.stderr] as boolean[])[fd] };
-		const builtinNames = [...PASSTHROUGH, "fs", "fs/promises", "process", "os", "tty", "module", ...GUEST_MODULES, ...REFUSED].filter((n) => !n.startsWith("_"));
+		const builtinNames = [...PASSTHROUGH, "fs", "fs/promises", "process", "os", "tty", "module", ...GUEST_MODULES, ...REFUSED, ...modules?.names ?? []].filter((n, i, all) => !n.startsWith("_") && all.indexOf(n) === i).sort((a, b) => Number(SCHEME_ONLY.has(a)) - Number(SCHEME_ONLY.has(b)) || (a < b ? -1 : 1)).map((n) => (SCHEME_ONLY.has(n) ? `node:${n}` : n));
+		/** How a file becomes a module, by its extension: a program can put its own in (require.extensions). */
+		const extensions: Record<string, (m: Module, filename: string) => void> = Object.assign(Object.create(null), {
+			".js"(m: Module, filename: string) {
+				let src = sourceOf(filename);
+				if (src.charCodeAt(0) === 0xfeff) src = src.slice(1);
+				const isEsm = esm ? esm.formatOf(filename, () => src) === "module" : filename.endsWith(".mjs") || (!filename.endsWith(".cjs") && nearestType(filename) === "module");
+				resolver.ahead(false);
+				if (isEsm) {
+					if (!plat.requireEsm) throw Object.assign(new Error(`ES modules are not supported on this platform: ${filename}`), { code: "ERR_REQUIRE_ESM" });
+					m.exports = plat.requireEsm(filename);
+				} else m._compile(src, filename);
+			},
+			".json"(m: Module, filename: string) {
+				const text = sourceOf(filename).replace(/^\ufeff/, "");
+				resolver.ahead(false);
+				try {
+					m.exports = JSON.parse(text);
+				} catch (e) {
+					(e as Error).message = `${filename}: ${(e as Error).message}`;
+					throw e;
+				}
+			},
+			".node"(_m: Module, filename: string) {
+				throw Object.assign(new Error(`Native addons cannot run on the host's engine: ${filename}`), { code: "ERR_DLOPEN_FAILED" });
+			},
+		});
+		const OWN_EXTENSIONS = new Set(Object.values(extensions));
+		function extensionOf(filename: string): string {
+			const name = path.posix.basename(filename);
+			for (let i = name.indexOf(".", 1); i > 0; i = name.indexOf(".", i + 1)) if (extensions[name.slice(i)]) return name.slice(i);
+			return ".js";
+		}
 		// What `new Module()` gives, as npm's init does to run a file of questions.
 		const CjsModule = Module;
 		const ModuleApi: any = Object.assign(function Module(id = "", parent: any = null) { return new CjsModule(id, parent); }, {
 			_resolveFilename: (request: string, parent?: { filename: string }) => makeRequire(parent as any ?? new CjsModule(path.posix.join(cwd, "noop.js"), null)).resolve(request),
 			builtinModules: builtinNames,
-			isBuiltin: (n: string) => builtinNames.includes(n.replace(/^node:/, "")),
+			isBuiltin: (n: string) => builtinNames.includes(n) || (n.startsWith("node:") && builtinNames.includes(n.slice(5))),
 			createRequire: (f: string | URL) => {
 				let file = typeof f === "string" ? (f.startsWith("file:") ? decodeURIComponent(new URL(f).pathname) : f) : decodeURIComponent(f.pathname);
 				if (file.endsWith("/")) file += "noop.js";
 				return makeRequire(new Module(file, null));
 			},
-			_cache: cache, Module,
+			_cache: cache, _extensions: extensions, Module,
+			/** What NODE_PATH and the home directory add to the places require() looks in. */
+			globalPaths: [...(env.NODE_PATH ?? "").split(":").filter(Boolean), ...env.HOME ? [`${env.HOME}/.node_modules`, `${env.HOME}/.node_libraries`] : [], "/run/kw/lib/node"],
+			_resolveLookupPaths(request: string, parent?: any): string[] | null {
+				if (ModuleApi.isBuiltin(request)) return null;
+				if (!/^\.\.?(\/|$)/.test(request)) return [...parent?.paths ?? [], ...ModuleApi.globalPaths];
+				return parent?.id && parent.filename ? [path.posix.dirname(parent.filename)] : ["."];
+			},
 			// The node_modules directories above a directory, nearest first (npm's init asks).
 			_nodeModulePaths: (from: string) => {
 				const dirs: string[] = [];
@@ -570,7 +697,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		const { readFileSync } = fs;
 		const sourceOf = (filename: string): string => resolver.seenText(filename) ?? (fs.readFileSync(filename, "utf8") as string);
 		function load(filename: string, parent: Module | null, isMain = false): Module {
-			const hit = cache.get(filename);
+			const hit = cache[filename];
 			if (hit) {
 				resolver.ahead(false);
 				return hit;
@@ -578,39 +705,17 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			const m = new Module(filename, parent);
 			if (isMain) {
 				m.id = ".";
-				mainModule = m;
+				mainModule = proc.mainModule = m;
 			}
-			cache.set(filename, m);
+			cache[filename] = m;
 			parent?.children.push(m);
 			try {
-				if (filename.endsWith(".json")) {
-					const text = sourceOf(filename).replace(/^﻿/, "");
-					resolver.ahead(false);
-					try {
-						m.exports = JSON.parse(text);
-					} catch (e) {
-						(e as Error).message = `${filename}: ${(e as Error).message}`;
-						throw e;
-					}
-				} else if (filename.endsWith(".node")) {
-					throw Object.assign(new Error(`Native addons cannot run on the host's engine: ${filename}`), { code: "ERR_DLOPEN_FAILED" });
-				} else {
-					let src = sourceOf(filename);
-					if (src.charCodeAt(0) === 0xfeff) src = src.slice(1);
-					const isEsm = esm ? esm.formatOf(filename, () => src) === "module" : filename.endsWith(".mjs") || (!filename.endsWith(".cjs") && nearestType(filename) === "module");
-					resolver.ahead(false);
-					if (isEsm) {
-						if (!plat.requireEsm) throw Object.assign(new Error(`ES modules are not supported on this platform: ${filename}`), { code: "ERR_REQUIRE_ESM" });
-						m.exports = plat.requireEsm(filename);
-					} else {
-						if (src.startsWith("#!")) src = "//" + src;
-						const fn = compile(src, filename);
-						fn.call(m.exports, m.exports, makeRequire(m), m, filename, m.path);
-					}
-				}
+				const how = extensions[extensionOf(filename)]!;
+				if (!OWN_EXTENSIONS.has(how)) resolver.ahead(false);
+				how(m, filename);
 			} catch (e) {
 				resolver.ahead(false);
-				cache.delete(filename);
+				delete cache[filename];
 				throw e;
 			}
 			m.loaded = true;
@@ -621,7 +726,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			const req: any = (id: string) => {
 				if (typeof id !== "string") throw Object.assign(new TypeError(`The "id" argument must be of type string. Received ${id === null ? "null" : typeof id}`), { code: "ERR_INVALID_ARG_TYPE" });
 				const bare = id.startsWith("node:") ? id.slice(5) : id;
-				const b = builtin(bare);
+				const b = SCHEME_ONLY.has(id) ? undefined : builtin(bare);
 				if (b !== undefined) return b;
 				if (id.startsWith("node:")) throw Object.assign(new Error(`No such built-in module: ${id}`), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
 				// Not where the program has put its own readFileSync() in place: modules are read with that, as Node does.
@@ -636,9 +741,9 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				return load(file, m).exports; // turns it off once it has the source
 			};
 			req.resolve = (id: string) => (ModuleApi.isBuiltin(id) ? id : resolveFile(id, m.path, m.filename));
-			req.cache = Object.create(null);
+			req.cache = cache;
 			req.main = mainModule;
-			req.extensions = Object.create(null);
+			req.extensions = extensions;
 			return req;
 		}
 		let mainModule: Module | undefined;
@@ -658,7 +763,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		const esm = plat.registerHooks ? createEsm({
 			path: path.posix, resolver, cwd: () => cwd,
 			readSource: (f) => files?.take(f) ?? (fs.readFileSync(f, "utf8") as string),
-			isNativeBuiltin: (n) => n !== "console" && PASSTHROUGH.has(n),
+			isNativeBuiltin: (n) => n !== "console" && isPlatforms(n),
 			builtin,
 			checkCjs: (src, f) => void compile(src.startsWith("#!") ? "//" + src : src, f),
 		}) : undefined;
@@ -668,8 +773,31 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			plat.registerHooks!(esm.hooks);
 			if (files) plat.useModuleFiles!(files);
 		}
+		/** An ES module that is the program's own, not another's import, did not load. */
+		const failed = (e: unknown, p: Promise<unknown>): void => {
+			if (init.worker) throw e; // an unhandled rejection: the platform tells the parent
+			onUnhandled(e, p);
+		};
+		/** What the command line names resolves from the working directory. */
+		const base = path.posix.join(cwd, "[eval]");
 		return {
-			builtin,
+			builtin, failed,
+			require: (id: string) => makeRequire(new Module(base, null))(id),
+			async import(id: string) {
+				if (!esm || !plat.importEsm) throw new Error("ES modules are not supported on this platform");
+				return plat.importEsm(esm.hooks.resolve(id, { parentURL: fileUrl(base), conditions: ["node", "import"] }, (url) => ({ url })).url);
+			},
+			/** An internal module of Node's lib/, on the guest (nodemods.ts). */
+			internal: (id: string): any => modules?.load(id),
+			/** The global console, as Node's bootstrap makes it. */
+			console(): any {
+				const c = modules?.load("internal/console/global");
+				if (!c) return undefined;
+				c[modules!.load("internal/console/constructor").kBindStreamsLazy](proc);
+				// What only the engine's has (createTask, profile, ...).
+				for (const [k, v] of Object.entries(console)) if (typeof v === "function") c[k] ??= v;
+				return c;
+			},
 			runMain(file: string) {
 				let abs: string;
 				try {
@@ -680,12 +808,8 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 					throw e;
 				}
 				if (esm && plat.importEsm && esm.formatOf(abs) === "module") {
-					plat.importEsm(fileUrl(abs)).catch((e) => {
-						if (init.worker) throw e; // an unhandled rejection: the platform tells the parent
-						printError(e);
-						finish(1);
-						real.exit(1);
-					});
+					const p = plat.importEsm(fileUrl(abs));
+					p.catch((e) => failed(e, p));
 				} else load(abs, null, true);
 			},
 			evalString(code: string, print: boolean) {
@@ -693,35 +817,20 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				m.paths = [];
 				const req = makeRequire(m);
 				const g = globalThis as any;
+				const before = g.module; // the REPL's, with -i
 				g.require = req;
 				g.module = m;
 				g.exports = m.exports;
 				g.__filename = "[eval]";
 				g.__dirname = ".";
 				const r = plat.runScript ? plat.runScript(code, "[eval]") : (0, eval)(code);
+				if (before) g.module = before;
 				if (print) con.log(r);
 			},
 		};
 	}
 
 	// -- go ----------------------------------------------------------------------------
-	let args = [...init.argv];
-	const execArgv: string[] = [];
-	let evalCode: string | undefined, print = false;
-	while (args.length && args[0]!.startsWith("-") && args[0] !== "-") {
-		const a = args.shift()!;
-		if (a === "-v" || a === "--version") {
-			stdout.write(`${plat.version}\n`);
-			return void finish(0);
-		} else if (a === "-e" || a === "--eval" || a === "-p" || a === "--print" || a === "-pe") {
-			print = a.startsWith("-p");
-			evalCode = args.shift() ?? "";
-			execArgv.push(a, evalCode);
-			break;
-		} else if (a === "--") break;
-		else execArgv.push(a);
-	}
-	proc.execArgv = execArgv;
 	if (env.NODE_UNKERNEL_IPC) {
 		const ipc = env.NODE_UNKERNEL_IPC;
 		delete env.NODE_UNKERNEL_IPC;
@@ -731,33 +840,43 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		try {
 			fn();
 		} catch (e) {
-			if (init.worker) throw e; // the platform tells the parent
-			if (typeof (e as any)?.code === "string" && (e as any).code === "MODULE_NOT_FOUND" && args.length) {
-				writeErr(`node:internal/modules/cjs/loader\n  throw err;\n  ^\n\nError: ${(e as Error).message}\n    code: 'MODULE_NOT_FOUND'\n\nNode.js ${plat.version}\n`);
-			} else printError(e);
-			finish(1);
-			real.exit(1);
+			if (init.worker && !listening) throw e; // the platform tells the parent
+			onUncaught(e);
 		}
 	};
-	// `node -`, or `node` with a stdin that is not a terminal: the script is stdin's, run like -e.
-	if (evalCode === undefined && (args[0] === "-" || (!args.length && !init.isTTY.stdin))) {
-		proc.argv = ["/run/kw/bin/node", ...(args[0] === "-" ? args : [])];
-		const chunks: Uint8Array[] = [];
-		stdinStream.on("data", (c: Uint8Array) => chunks.push(c));
-		stdinStream.once("end", () => guarded(() => loader.evalString(Buf.concat(chunks).toString("utf8"), false)));
-		return;
+	const NODE = proc.execPath;
+	if (options.message) writeErr(options.message);
+	if (options.failed) return void finish(9);
+	if (given("--version") && !init.worker) {
+		stdout.write(`${plat.version}\n`);
+		return void finish(0);
 	}
-	guarded(() => {
-		if (evalCode !== undefined) {
-			proc.argv = ["/run/kw/bin/node", ...(init.worker?.eval ? ["[worker eval]"] : []), ...args];
-			loader.evalString(evalCode, print);
-		} else if (args.length) {
-			const script = path.posix.resolve(cwd, args[0]!);
-			proc.argv = ["/run/kw/bin/node", script, ...args.slice(1)];
-			loader.runMain(script);
+	const script = evalCode === undefined && args.length && args[0] !== "-" ? path.posix.resolve(cwd, args.shift()!) : undefined;
+	proc.argv = [NODE, ...(script !== undefined ? [script] : evalCode !== undefined && init.worker ? ["[worker eval]"] : []), ...args];
+	const main = () => {
+		const terminal = script === undefined && evalCode === undefined && !args.length && init.isTTY.stdin;
+		if (script === undefined && fsLib && !init.worker && (terminal || given("--interactive"))) loader.internal("internal/main/repl");
+		else if (evalCode !== undefined) {
+			loader.evalString(evalCode, !init.worker && !!given("--print"));
+		} else if (script !== undefined) loader.runMain(script);
+		else if (args.length || !init.isTTY.stdin) {
+			// `node -`, or `node` with a stdin that is not a terminal: the script is stdin's, run like -e.
+			const chunks: Uint8Array[] = [];
+			stdinStream.on("data", (c: Uint8Array) => chunks.push(c));
+			stdinStream.once("end", () => guarded(() => loader.evalString(Buf.concat(chunks).toString("utf8"), !!given("--print"))));
 		} else {
-			writeErr("node: no script given (the interactive REPL is not supported by nodecompat yet)\n");
+			writeErr("node: no script given (the interactive REPL needs Node's own lib/, which this platform has not)\n");
 			finish(9);
 		}
+	};
+	guarded(() => {
+		preload();
+		const imports: string[] = given("--import") ?? [];
+		if (!imports.length) return main();
+		const p = (async () => {
+			for (const id of imports) await loader.import(id);
+			guarded(main);
+		})();
+		p.catch((e) => loader.failed(e, p));
 	});
 }

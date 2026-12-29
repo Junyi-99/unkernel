@@ -27,7 +27,9 @@ let spare: Started | undefined;
 function start(): Started {
 	// --expose-internals: for Node's own lib/ on the guest's network (nodelib.ts); the program's own
 	// requires do not see it, they are resolved by the runtime. The program's workers inherit it.
-	const worker = new Worker(entry, { stdout: false, stderr: false, execArgv: ["--expose-internals"] });
+	// The platform's streams check this option themselves, whatever the program's are (options.ts).
+	const iter = "--experimental-stream-iter";
+	const worker = new Worker(entry, { stdout: false, stderr: false, execArgv: ["--expose-internals", ...process.allowedNodeEnvironmentFlags.has(iter) ? [iter] : []] });
 	const s: Started = { worker, failed: false };
 	worker.on("error", () => (s.failed = true));
 	worker.on("exit", () => (s.failed = true));

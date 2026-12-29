@@ -21,9 +21,11 @@ const entryUrl = new URL(import.meta.url);
 const port = parentPort!;
 // Using the constant makes Node warn (on the host's stderr, not the guest's) that it is experimental.
 const emitWarning = process.emitWarning;
+/** Where the program's process takes them (runtime.ts). */
+let takeWarning: typeof process.emitWarning | undefined;
 process.emitWarning = function (this: unknown, w: any, ...rest: any[]) {
 	if (typeof w === "string" && (w.includes("USE_MAIN_CONTEXT_DEFAULT_LOADER") || w.includes("internal testing only"))) return;
-	return (emitWarning as any).call(this, w, ...rest);
+	return takeWarning ? (takeWarning as any)(w, ...rest) : (emitWarning as any).call(this, w, ...rest);
 } as typeof process.emitWarning;
 const defaultLoader = vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER;
 const require = createRequire(import.meta.url);
@@ -37,6 +39,18 @@ const asPort = (p: { postMessage(m: unknown, t?: any): void; on(e: "message", cb
 // Node's own lib/ for nodelib.ts: its sources and internal modules, which node.ts makes reachable with
 // --expose-internals. Loaded here, before the runtime registers its ESM hooks, which would take these
 // requires for the guest's.
+/** While the platform loads something for itself: the hooks, which answer with the guest's modules, stand aside. */
+let forPlatform = false;
+function platformRequire(id: string): unknown {
+	const was = forPlatform;
+	forPlatform = true;
+	try {
+		return require(id);
+	} finally {
+		forPlatform = was;
+	}
+}
+
 function loadNodeLib(): NodeLib | undefined {
 	try {
 		const { internalBinding, primordials } = require("internal/test/binding");
@@ -59,7 +73,8 @@ function loadNodeLib(): NodeLib | undefined {
 			source: (id) => natives[id]!,
 			require: (id) => {
 				if (!id.startsWith("internal/")) return real.getBuiltinModule(`node:${id}` as "node:fs");
-				if (!internals.has(id)) throw new Error(`nodecompat: ${id} is not available`);
+				// Those of modules few programs use (nodemods.ts) are loaded when asked for.
+				if (!internals.has(id)) internals.set(id, platformRequire(id));
 				return internals.get(id);
 			},
 			internalBinding,
@@ -87,10 +102,14 @@ function start(p: Port, init: InitMessage): void {
 			require: (n) => real.getBuiltinModule(`node:${n}` as "node:fs"),
 			compile: (code, params, filename) => vm.compileFunction(code, params, { filename, importModuleDynamically: defaultLoader }),
 			runScript: (code, filename) => new vm.Script(code, { filename, importModuleDynamically: defaultLoader }).runInThisContext(),
-			registerHooks: (h) => void registerHooks(h as any),
+			registerHooks: (h) => void registerHooks({
+				resolve: (s: any, c: any, next: any) => (forPlatform ? next(s, c) : h.resolve(s, c, next)),
+				load: (u: any, c: any, next: any) => (forPlatform ? next(u, c) : h.load(u, c, next)),
+			} as any),
 			importEsm: (url) => import(url),
 			requireEsm: (file) => require(file),
 			process: real,
+			onWarning: (cb) => void (takeWarning = cb as typeof process.emitWarning),
 			version: real.version,
 			versions: real.versions as Record<string, string>,
 			workerEntry: entryUrl,

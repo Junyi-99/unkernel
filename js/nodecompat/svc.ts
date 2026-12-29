@@ -12,9 +12,9 @@
 import { Args, type RawStat } from "./protocol.ts";
 import type { Answer, Bridge } from "./guestfs.ts";
 
-export const SVCOP = { CONNECT: 2, LISTEN: 3, WRITE: 4, WEOF: 5, READ: 6, FREE: 8, CLOSERD: 9 } as const;
-export const EV = { DATA: 3, EOF: 4, EXIT: 5, WACK: 6, CONNECTED: 7, CONNERR: 8, LISTENING: 9, LISTENERR: 10, ACCEPTED: 11, STREAMERR: 12, WINSIZE: 13, WATCHED: 14 } as const;
-export const FSOP = { SPAWNSYNC: 27, KILL: 28, LOOKUP: 29, SPAWN: 30, TTY: 31, WATCH: 39 } as const;
+export const SVCOP = { CONNECT: 2, LISTEN: 3, WRITE: 4, WEOF: 5, READ: 6, FREE: 8, CLOSERD: 9, SEND: 10, RECV: 11 } as const;
+export const EV = { DATA: 3, EOF: 4, EXIT: 5, WACK: 6, CONNECTED: 7, CONNERR: 8, LISTENING: 9, LISTENERR: 10, ACCEPTED: 11, STREAMERR: 12, WINSIZE: 13, WATCHED: 14, DGRAM: 15, SENT: 16, DGRAMERR: 17 } as const;
+export const FSOP = { SPAWNSYNC: 27, KILL: 28, LOOKUP: 29, SPAWN: 30, TTY: 31, WATCH: 39, UDPBIND: 40, UDPFD: 41, UDPCTL: 42, IFADDRS: 43 } as const;
 
 /** Data bytes per frame (a frame is at most 65535 bytes, the header of a request 6). */
 const CHUNK = 60000;
@@ -32,7 +32,7 @@ export const ERRNAMES: Readonly<Record<number, [string, string]>> = {
 	12: ["ENOMEM", "not enough memory"], 13: ["EACCES", "permission denied"], 20: ["ENOTDIR", "not a directory"], 21: ["EISDIR", "illegal operation on a directory"],
 	22: ["EINVAL", "invalid argument"], 24: ["EMFILE", "too many open files"], 26: ["ETXTBSY", "text file is busy"], 32: ["EPIPE", "broken pipe"],
 	36: ["ENAMETOOLONG", "name too long"], 38: ["ENOSYS", "function not implemented"], 40: ["ELOOP", "too many symbolic links encountered"],
-	71: ["EPROTO", "protocol error"], 91: ["EPROTOTYPE", "protocol wrong type for socket"], 93: ["EPROTONOSUPPORT", "protocol not supported"],
+	71: ["EPROTO", "protocol error"], 89: ["EDESTADDRREQ", "destination address required"], 90: ["EMSGSIZE", "message too long"], 91: ["EPROTOTYPE", "protocol wrong type for socket"], 92: ["ENOPROTOOPT", "protocol not available"], 93: ["EPROTONOSUPPORT", "protocol not supported"],
 	95: ["ENOTSUP", "operation not supported on socket"], 97: ["EAFNOSUPPORT", "address family not supported"], 98: ["EADDRINUSE", "address already in use"],
 	99: ["EADDRNOTAVAIL", "address not available"], 100: ["ENETDOWN", "network is down"], 101: ["ENETUNREACH", "network is unreachable"],
 	103: ["ECONNABORTED", "software caused connection abort"], 104: ["ECONNRESET", "connection reset by peer"], 105: ["ENOBUFS", "no buffer space available"],
@@ -41,7 +41,7 @@ export const ERRNAMES: Readonly<Record<number, [string, string]>> = {
 	6: ["ENXIO", "no such device or address"], 16: ["EBUSY", "resource busy or locked"], 17: ["EEXIST", "file already exists"], 18: ["EXDEV", "cross-device link not permitted"],
 	19: ["ENODEV", "no such device"], 23: ["ENFILE", "file table overflow"], 25: ["ENOTTY", "inappropriate ioctl for device"], 27: ["EFBIG", "file too large"],
 	28: ["ENOSPC", "no space left on device"], 29: ["ESPIPE", "invalid seek"], 30: ["EROFS", "read-only file system"], 31: ["EMLINK", "too many links"],
-	39: ["ENOTEMPTY", "directory not empty"], 106: ["EISCONN", "socket is already connected"],
+	39: ["ENOTEMPTY", "directory not empty"], 106: ["EISCONN", "socket is already connected"], 125: ["ECANCELED", "operation canceled"],
 };
 
 /** internalBinding('uv') with the guest's errnos: the UV_E* codes (negative errnos), errname and the error map. */
@@ -162,6 +162,9 @@ export interface Svc {
 	read(id: number, stream: number, n: number): void;
 	closeRead(id: number, stream: number): void;
 	free(id: number): void;
+	/** A request on a channel, and a blocking one: for the modules with operations of their own (udpbinding.ts). */
+	request(id: number, op: number, a: Args): void;
+	call(op: number, a: Args): Answer;
 	spawnSync(s: SpawnSpec, opts: { timeout?: number; killSignal?: number; maxBuffer?: number; input?: Uint8Array; inputFile?: string }): SyncResult;
 	/** kill(2) in the guest: an errno (0: done). */
 	kill(pid: number, sig: number): number;
@@ -233,6 +236,8 @@ export function createSvc(deps: SvcDeps): Svc {
 			request(id, SVCOP.FREE, noArgs());
 			handlers.delete(id);
 		},
+		request,
+		call: (op, a) => deps.bridge.sync(op, a.done()),
 		spawnSync(s, opts) {
 			const a = new Args();
 			spawnArgs(a, s);

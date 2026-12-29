@@ -88,6 +88,8 @@ export function createGuestNet(d: GuestNetDeps) {
 	});
 
 	return {
+		/** The process and socket service itself (nodemods.ts). */
+		svc: need,
 		/** The guest-network fetch to install as the global one. */
 		fetch: (hostFetch: typeof fetch) => createFetch({ http: http().http, https: http().https, zlib: plat.require("zlib"), Readable: plat.require("stream").Readable, hostFetch }),
 		builtin(name: string): any {

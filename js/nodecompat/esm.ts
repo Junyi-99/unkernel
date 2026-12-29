@@ -10,6 +10,7 @@
 // Nothing here touches the platform's file system or knows which platform
 // it is; a platform with another ESM engine reuses these parts.
 
+import { SCHEME_ONLY } from "./nodemods.ts";
 import type { Resolver } from "./resolve.ts";
 
 export interface ResolveContext {
@@ -266,7 +267,7 @@ export function createEsm(host: EsmHost) {
 		return out;
 	}
 
-	const builtinName = (spec: string): string | undefined => (spec.startsWith("node:") ? spec.slice(5) : isBuiltinName(spec) ? spec : undefined);
+	const builtinName = (spec: string): string | undefined => (spec.startsWith("node:") ? spec.slice(5) : !SCHEME_ONLY.has(spec) && isBuiltinName(spec) ? spec : undefined);
 	function isBuiltinName(n: string): boolean {
 		try {
 			return host.builtin(n) !== undefined;

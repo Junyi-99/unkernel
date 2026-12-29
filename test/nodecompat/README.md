@@ -82,6 +82,9 @@ them).
 - `net-basic.js`: echo server and client, `localhost`, ECONNREFUSED,
   ENOTFOUND, EADDRINUSE, 5 MB both ways, UNIX sockets, half-open,
   timeouts, 20 connections.
+- `dgram-basic.js`: what Node's own tests of dgram leave out: the biggest
+  datagrams, a program too busy to receive, ECONNREFUSED, multicast, a child
+  that takes over a socket; `os.networkInterfaces()` (says ok or FAIL, not diffed).
 - `http-basic.js`: server and client of `http` in one program: keep-alive
   and socket reuse, `maxSockets` queueing, chunked, POST bodies up to 1 MB,
   HEAD/204/404, errors (hang up, refused, timeout, abort), pipelined
@@ -111,7 +114,7 @@ Differences from Node that the diffs show or hide:
 - Name lookup (`getaddrinfo`) blocks kwcmd while it runs, so a slow resolver
   delays other connections of the same program. `dns` has lookup and
   resolve4/resolve6 (answered by lookup, no TTL); other record types fail
-  with ENOTIMP. `dgram`, `http2`, `cluster` stay refused.
+  with ENOTIMP. `http2`, `cluster` stay refused.
 - `http` is a port of the HTTP/1.1 parts (`http.ts`), not Node's llhttp:
   no `insecureHTTPParser`, header-timeout limits or HTTP/2; trailers sent
   by a client are not supported. `tls` and `https` use the platform's TLS

@@ -18,7 +18,7 @@ export const FS_COMPILED = /^(fs|fs\/promises|path|internal\/fs\/.+|internal\/st
 
 const ERRNOS = { EPERM: 1, ENOENT: 2, EBADF: 9, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ENOSPC: 28, ENOSYS: 38 };
 
-export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "checkMode"> & { process: any }) {
+export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "checkMode"> & { process: any; option(name: string): any }) {
 	const validate = (value: unknown, name: string, max?: number) => (lib.require("internal/validators") as any).validateInt32(value, name, 0, max);
 	const binding = createFsBinding({
 		...d,
@@ -29,6 +29,18 @@ export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "c
 			return mode as number;
 		},
 	});
+	// What C++ throws has the function of lib/ that called it on top of its stack, not the binding's own.
+	for (const [name, f] of Object.entries(binding.fs as Record<string, any>)) {
+		if (typeof f !== "function" || /^[A-Z]/.test(name)) continue;
+		(binding.fs as any)[name] = function native(this: unknown, ...args: unknown[]) {
+			try {
+				return f.apply(this, args);
+			} catch (e) {
+				Error.captureStackTrace(e as Error, native);
+				throw e;
+			}
+		};
+	}
 	const constants = Object.assign(Object.create(null), FS_CONSTANTS);
 	const cache = new Map<string, { exports: any }>();
 	const own = new Map<string, unknown>();
@@ -47,6 +59,8 @@ export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "c
 
 	/** What the platform's modules would do with its own machine, done with the guest's. */
 	const replaced: Record<string, () => unknown> = {
+		// Only what is on when given: the table of all options would be made for this at each start.
+		"internal/options": () => ({ ...lib.require("internal/options") as object, getOptionValue: d.option }),
 		// Deprecation warnings go to the program's process, not the platform's.
 		"internal/util": () => {
 			const util = lib.require("internal/util") as any;

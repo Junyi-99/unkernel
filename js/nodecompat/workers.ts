@@ -36,7 +36,10 @@ export interface WorkerInit {
 	stdin: boolean;
 	/** The channel to the parent for those streams. */
 	stdio: MessagePort;
+	/** init.argv[0] is code, not a file. */
 	eval: boolean;
+	/** Node's options for it: its own, or its parent's. */
+	execArgv: string[];
 }
 
 export interface WorkersEnv {
@@ -81,9 +84,9 @@ export function createWorkerThreads(e: WorkersEnv): any {
 			const env = options.env && typeof options.env === "object" ? { ...options.env } : { ...e.proc.env };
 			const boot: WorkerBoot = {
 				init: {
-					t: "init", argv: isEval ? ["-e", filename as string, ...argv] : [file, ...argv], env, cwd: e.cwd(), pid: init.pid, uid: init.uid, gid: init.gid,
+					t: "init", argv: [isEval ? filename as string : file, ...argv], env, cwd: e.cwd(), pid: init.pid, uid: init.uid, gid: init.gid,
 					isTTY: { stdin: false, stdout: false, stderr: false }, rows: init.rows, cols: init.cols, sab,
-					worker: { workerData: options.workerData, stdout: !!options.stdout, stderr: !!options.stderr, stdin: !!options.stdin, stdio: stdioCh.port1, eval: isEval },
+					worker: { workerData: options.workerData, stdout: !!options.stdout, stderr: !!options.stderr, stdin: !!options.stdin, stdio: stdioCh.port1, eval: isEval, execArgv: (options.execArgv ?? e.proc.execArgv).map(String) },
 				},
 				hostPort: hostCh.port1,
 			};
@@ -92,7 +95,8 @@ export function createWorkerThreads(e: WorkersEnv): any {
 				transferList: [hostCh.port1, stdioCh.port1, ...(options.transferList ?? [])],
 				name: options.name,
 				resourceLimits: options.resourceLimits,
-				execArgv: [],
+				// What the runtime needs (node.ts), not the program's options.
+				execArgv: [...plat.process.execArgv],
 			} as any);
 			// The host serves this worker's file system calls on the other end.
 			e.port.post({ t: "wk-open", port: hostCh.port2, sab }, [hostCh.port2 as any]);
