@@ -11,6 +11,8 @@
 // the platform it builds on (path, events, stream, buffer, ...).
 
 import { MODULES } from "./modules/index.ts";
+import { engineNeeds } from "./flags.ts";
+import { createInternals } from "./internals.ts";
 import { processProperties } from "./modules/process.ts";
 import { createNodeModules, SCHEME_ONLY } from "./nodemods.ts";
 import { createFs, type Answer } from "./guestfs.ts";
@@ -23,6 +25,8 @@ import { createModuleFiles, type ModuleFiles } from "./modfiles.ts";
 import { createResolver } from "./resolve.ts";
 import { runTask } from "./taskrun.ts";
 import { EV, FSOP } from "./svc.ts";
+import { createProcessBindings, PROCOP, setupProcess, setupRejections, type ProcessDeps } from "./processbinding.ts";
+import { createStdio } from "./stdio.ts";
 import { guestInterfaces } from "./udpbinding.ts";
 import { createPermission, guardFs, guardKeyStore, setupPermission } from "./permission.ts";
 import { createTracing, type Tracing } from "./traceevents.ts";
@@ -32,15 +36,21 @@ import { createWorkerBinding, sendFileHandles, trackFds, workerProcess, type Wor
 export interface InitMessage {
 	t: "init";
 	argv: string[];
+	/** The guest process's argv[0] (absent for a worker). */
+	argv0?: string;
 	env: Record<string, string>;
 	cwd: string;
 	pid: number; uid: number; gid: number;
 	isTTY: { stdin: boolean; stdout: boolean; stderr: boolean };
+	/** What 0 to 2 are, where the guest tells (js/core/commands.ts). */
+	stdioTypes?: import("../core/commands.ts").HostCommandContext["stdioTypes"];
 	rows: number; cols: number;
 	/** The channel for blocking calls: 16 bytes of Int32 control, then the data. */
 	sab: SharedArrayBuffer;
 	/** The guest's kwcmd has the process and socket service (svc.ts). */
 	svc?: boolean;
+	/** The second worker of a program whose options need one of their own (flags.ts). */
+	again?: boolean;
 	/** Numbers for the whole program, its worker threads included: the last channel of the service, the last thread. */
 	ids?: SharedArrayBuffer;
 	/** Set for a worker the program started with worker_threads (workers.ts). */
@@ -52,6 +62,8 @@ export interface Port {
 	onMessage(cb: (msg: any) => void): void;
 	/** The port keeps the worker alive while something waits for an answer. */
 	ref(on: boolean): void;
+	/** Messages that have come and whose turn it is not yet; undefined where the platform cannot tell. */
+	arrived?(): readonly any[];
 }
 
 /** The platform's modules the runtime builds on. */
@@ -71,6 +83,8 @@ export interface Platform {
 	onWarning?: (cb: (...a: any[]) => void) => void;
 	version: string;
 	versions: Record<string, string>;
+	/** For V8's options (flags.ts), where the platform can do something about them: whether there is one by that name, what --expose-gc gives, and the MB of memory a program may use. */
+	engine?: { isOption(name: string): boolean; gc(): unknown; heapLimit(): number };
 	/** ES modules (esm.ts): install synchronous resolve/load hooks into the platform's own ESM engine. */
 	registerHooks?: (hooks: Hooks) => void;
 	/** For such an engine: the guest's files in batches, and a place for its cache (modfiles.ts). */
@@ -90,7 +104,7 @@ export interface Platform {
 
 /** Modules that are the platform's as they are: they do not touch what belongs to the guest. */
 const PASSTHROUGH = new Set([
-	"assert", "assert/strict", "async_hooks", "buffer", "constants", "crypto", "diagnostics_channel", "events", "path", "path/posix", "path/win32",
+	"assert", "assert/strict", "async_hooks", "buffer", "constants", "crypto", "diagnostics_channel", "_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_writable", "events", "path", "path/posix", "path/win32",
 	"perf_hooks", "punycode", "querystring", "readline", "readline/promises", "stream", "stream/promises", "stream/web", "stream/consumers",
 	"string_decoder", "timers", "timers/promises", "url", "util", "util/types", "vm", "zlib", "sys", "v8", "console",
 ]);
@@ -141,7 +155,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const ctl = new Int32Array(init.sab, 0, 4);
 	const dataStart = 16;
 	let nextId = 1;
-	const pending = new Map<number, { resolve: (a: Answer) => void; reject: (e: Error) => void }>();
+	const pending = new Map<number, { op: number; resolve: (a: Answer) => void; reject: (e: Error) => void }>();
 	let refs = 0;
 	const hold = (d: number) => {
 		const was = refs > 0;
@@ -184,87 +198,111 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			const id = nextId++;
 			hold(1);
 			return new Promise<Answer>((resolve, reject) => {
-				pending.set(id, { resolve, reject });
+				pending.set(id, { op, resolve, reject });
 				requests.add({ id, op, args });
 			}).finally(() => hold(-1));
 		},
 	};
 
 	// -- stdio -------------------------------------------------------------
-	let stdinWaiting = false, stdinRef = true;
-	// A worker thread's streams are those of the platform's process: messages from and to its parent.
-	const stdinStream: any = init.worker ? real.stdin : new Readable({
-		highWaterMark: 16384,
-		read() {
-			if (stdinWaiting) return;
-			stdinWaiting = true;
-			if (stdinRef) hold(1);
-			port.post({ t: "stdin" });
-		},
-	});
-	const mkOut = (fd: 1 | 2, tty: boolean) => {
-		const w: any = new Writable({
-			decodeStrings: true,
-			write(chunk: Uint8Array, _e, cb) {
-				const copy = new Uint8Array(chunk.length);
-				copy.set(chunk);
-				port.post({ t: "out", fd, data: copy }, [copy.buffer]);
-				cb();
+	/** Node's own streams and process (stdio.ts, processbinding.ts), where platform and guest have what they need. A worker thread has the platform's: messages from and to its parent. */
+	const isNode = !!plat.nodeLib && !!init.svc && !init.worker && !!init.stdioTypes;
+	/** Streams written here, for the others. */
+	function simpleStdio() {
+		let stdinWaiting = false, stdinRef = true;
+		const stdinStream: any = init.worker ? real.stdin : new Readable({
+			highWaterMark: 16384,
+			read() {
+				if (stdinWaiting) return;
+				stdinWaiting = true;
+				if (stdinRef) hold(1);
+				port.post({ t: "stdin" });
 			},
 		});
-		w.fd = fd;
-		w.isTTY = tty;
-		w._isStdio = true;
-		w.destroySoon = w.destroy;
-		w._destroy = (e: Error | null, cb: (e?: Error | null) => void) => cb(e);
-		if (tty) {
-			w.columns = init.cols || 80;
-			w.rows = init.rows || 24;
-			w.getWindowSize = () => [w.columns, w.rows];
-			w.hasColors = (n = 16) => n <= 256;
-			w.getColorDepth = () => 8;
-			// tty.WriteStream's cursor movement, which readline does by writing to the stream (npm's progress).
-			const readline = plat.require("readline") as any;
-			for (const name of ["cursorTo", "moveCursor", "clearLine", "clearScreenDown"]) w[name] = (...a: unknown[]) => readline[name](w, ...a);
+		const mkOut = (fd: 1 | 2, tty: boolean) => {
+			const w: any = new Writable({
+				decodeStrings: true,
+				write(chunk: Uint8Array, _e, cb) {
+					const copy = new Uint8Array(chunk.length);
+					copy.set(chunk);
+					port.post({ t: "out", fd, data: copy }, [copy.buffer]);
+					cb();
+				},
+			});
+			w.fd = fd;
+			w.isTTY = tty;
+			w._isStdio = true;
+			w.destroySoon = w.destroy;
+			w._destroy = (e: Error | null, cb: (e?: Error | null) => void) => cb(e);
+			if (tty) {
+				w.columns = init.cols || 80;
+				w.rows = init.rows || 24;
+				w.getWindowSize = () => [w.columns, w.rows];
+				w.hasColors = (n = 16) => n <= 256;
+				w.getColorDepth = () => 8;
+				// tty.WriteStream's cursor movement, which readline does by writing to the stream (npm's progress).
+				const readline = plat.require("readline") as any;
+				for (const name of ["cursorTo", "moveCursor", "clearLine", "clearScreenDown"]) w[name] = (...a: unknown[]) => readline[name](w, ...a);
+			}
+			return w;
+		};
+		if (!init.worker) stdinStream.fd = 0;
+		// As Node's: whether waiting for input keeps the process running (terminal UIs turn it off and on).
+		const refStdin = (on: boolean) => {
+			if (stdinRef !== on && stdinWaiting) hold(on ? 1 : -1);
+			stdinRef = on;
+			return stdinStream;
+		};
+		if (!init.worker) Object.assign(stdinStream, { ref: () => refStdin(true), unref: () => refStdin(false), isTTY: init.isTTY.stdin });
+		// The terminal is the guest process's: its mode is set there (TTY, op 31; a guest without it answers ENOSYS).
+		const ttyMode = (mode: 0 | 1 | 2): void => {
+			const a = new Uint8Array(4);
+			a[0] = mode;
+			bridge.sync(FSOP.TTY, a);
+		};
+		if (init.isTTY.stdin) {
+			stdinStream.isRaw = false;
+			stdinStream.setRawMode = function (m: boolean) {
+				ttyMode(m ? 1 : 0);
+				this.isRaw = !!m;
+				return this;
+			};
 		}
-		return w;
-	};
-	if (!init.worker) stdinStream.fd = 0;
-	// As Node's: whether waiting for input keeps the process running (terminal UIs turn it off and on).
-	const refStdin = (on: boolean) => {
-		if (stdinRef !== on && stdinWaiting) hold(on ? 1 : -1);
-		stdinRef = on;
-		return stdinStream;
-	};
-	if (!init.worker) Object.assign(stdinStream, { ref: () => refStdin(true), unref: () => refStdin(false), isTTY: init.isTTY.stdin });
-	// The terminal is the guest process's: its mode is set there (TTY, op 31; a guest without it answers ENOSYS).
-	const ttyMode = (mode: 0 | 1 | 2): void => {
-		const a = new Uint8Array(4);
-		a[0] = mode;
-		bridge.sync(FSOP.TTY, a);
-	};
-	if (init.isTTY.stdin) {
-		stdinStream.isRaw = false;
-		stdinStream.setRawMode = function (m: boolean) {
-			ttyMode(m ? 1 : 0);
-			this.isRaw = !!m;
-			return this;
+		const stdout: any = init.worker ? real.stdout : mkOut(1, init.isTTY.stdout), stderr: any = init.worker ? real.stderr : mkOut(2, init.isTTY.stderr);
+		// Window size changes come once asked for: by raw mode, or a listener for them.
+		if (init.isTTY.stdout && !init.worker) {
+			const watch = function (this: any, name: string | symbol): void {
+				if (name === "resize") ttyMode(2);
+			};
+			stdout.on("newListener", watch);
+		}
+		return {
+			stdin: stdinStream, stdout, stderr,
+			/** What the guest's stdin had; null: it ended. */
+			input(data: Uint8Array | null): void {
+				stdinWaiting = false;
+				if (stdinRef) hold(-1);
+				stdinStream.push(data && Buf.from(data.buffer, data.byteOffset, data.length));
+			},
+			resized(rows: number, cols: number): void {
+				for (const w of [stdout, stderr]) {
+					if (!w.isTTY) continue;
+					w.rows = rows;
+					w.columns = cols;
+					w.emit("resize");
+				}
+				proc.emit("SIGWINCH", "SIGWINCH");
+			},
 		};
 	}
-	const stdout: any = init.worker ? real.stdout : mkOut(1, init.isTTY.stdout), stderr: any = init.worker ? real.stderr : mkOut(2, init.isTTY.stderr);
-	// Window size changes come once asked for: by raw mode, or a listener for them.
-	if (init.isTTY.stdout && !init.worker) {
-		const watch = function (this: any, name: string | symbol): void {
-			if (name === "resize") ttyMode(2);
-		};
-		stdout.on("newListener", watch);
-	}
+	const simple = isNode ? undefined : simpleStdio();
 
 	// -- process -------------------------------------------------------------
 	class Process extends EventEmitter {}
 	const proc: any = new Process();
 	let exiting = false;
 	function finish(code: number): void {
+		if (isNode) return quit(code);
 		if (exiting) return;
 		exiting = proc._exiting = true;
 		if (code) proc.exitCode = code; // else it stays undefined, if it is
@@ -277,11 +315,20 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		tracing?.end();
 		port.post({ t: "exit", code: (proc.exitCode ?? code) & 0xff });
 	}
+	const writeErr = (s: string): void => void (isNode ? stdio!.write(2, enc.encode(s)) : init.worker ? simple!.stderr.write(s) : port.post({ t: "out", fd: 2, data: enc.encode(s) }));
+	/** The end of a program with Node's own process: what it does before is over. */
+	let ended = false;
+	const quit = (code: number, real_ = true): void => {
+		if (!ended) tracing?.end();
+		if (!ended) port.post({ t: "exit", code: code & 0xff });
+		ended = true;
+		if (real_) (real as any).reallyExit(code);
+	};
 	/** node:trace_events and --trace-event-categories, once there is something to trace. */
 	let tracing: Tracing | undefined;
 	/** A program that is an ES module and waits, at its top level, for what never comes ends with 13. */
 	const unsettled = () => void (proc.exitCode ??= 13);
-	const writeErr = (s: string) => init.worker ? stderr.write(s) : port.post({ t: "out", fd: 2, data: enc.encode(s) });
+	let waits = false;
 	function printError(e: unknown): void {
 		const x = e as any;
 		let text = x && typeof x === "object" && "stack" in x ? String(x.stack) : `Uncaught ${plat.require("util").inspect(e)}`;
@@ -292,10 +339,12 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const env: Record<string, string> = plat.env?.(init.env, !!init.worker) ?? { ...init.env };
 	Object.assign(proc, {
 		title: "node", version: plat.version, versions: plat.versions, arch: "arm64", platform: "linux",
-		release: { name: "node" }, argv: [] as string[], execArgv: [] as string[], execPath: "/run/kw/bin/node", argv0: "node",
-		env, pid: init.pid, ppid: 1, exitCode: undefined, config: { variables: {} }, domain: null,
+		release: { name: "node" }, argv: [] as string[], execArgv: [] as string[], execPath: "/run/kw/bin/node", argv0: init.argv0 ?? "node",
+		env, pid: init.pid, ppid: 1, exitCode: undefined, domain: null,
+		// How the platform's Node was built, but for the machine.
+		config: { ...real.config, variables: { ...real.config?.variables, host_arch: "arm64", target_arch: "arm64" } },
 		features: Object.defineProperties({}, Object.getOwnPropertyDescriptors(real.features ?? {})),
-		stdin: stdinStream, stdout, stderr,
+		stdin: simple?.stdin, stdout: simple?.stdout, stderr: simple?.stderr,
 		cwd: () => getCwd(),
 		chdir(d: string) {
 			permission?.check("fs.read", String(d));
@@ -325,7 +374,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		umask: () => 0o022,
 		getuid: () => init.uid, geteuid: () => init.uid, getgid: () => init.gid, getegid: () => init.gid, getgroups: () => [init.gid],
 		nextTick: real.nextTick.bind(real),
-		hrtime: real.hrtime, uptime: real.uptime.bind(real), memoryUsage: real.memoryUsage.bind(real), cpuUsage: real.cpuUsage.bind(real),
+		hrtime: real.hrtime, uptime: real.uptime.bind(real), memoryUsage: Object.assign(real.memoryUsage.bind(real), { rss: real.memoryUsage.rss }), cpuUsage: real.cpuUsage.bind(real),
 		resourceUsage: real.resourceUsage.bind(real),
 		emitWarning: function emitWarning(...a: unknown[]) {
 			const w = loader.internal("internal/process/warning");
@@ -352,13 +401,22 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	// The platform's path and url ask its process for the directory a relative path starts from: the program's, not the host's.
 	real.cwd = () => proc.cwd();
 	// Its streams ask whether they are piped to the process's output, which stays open then.
-	for (const [name, stream] of [["stdout", stdout], ["stderr", stderr]] as const) {
-		// What the platform's worker calls on its own by a symbol still goes to that.
+	for (const name of ["stdout", "stderr"] as const) {
 		const theirs = real[name] as any;
-		for (const k of theirs ? Object.getOwnPropertySymbols(Object.getPrototypeOf(theirs)) : []) {
-			if (!(k in stream) && typeof theirs[k] === "function") stream[k] = theirs[k].bind(theirs);
-		}
-		Object.defineProperty(real, name, { value: stream, configurable: true });
+		let given: any;
+		Object.defineProperty(real, name, {
+			configurable: true,
+			get() {
+				const stream = proc[name];
+				if (stream === given || stream === theirs || !stream) return stream;
+				given = stream;
+				// What the platform's worker calls on its own by a symbol still goes to that.
+				for (const k of theirs ? Object.getOwnPropertySymbols(Object.getPrototypeOf(theirs)) : []) {
+					if (!(k in stream) && typeof theirs[k] === "function") stream[k] = theirs[k].bind(theirs);
+				}
+				return stream;
+			},
+		});
 	}
 	// So with what they read of its environment, and the domain they keep for a rejected promise (modules/domain.ts).
 	for (const k of ["env", "domain"]) Object.defineProperty(real, k, { configurable: true, enumerable: true, get: () => proc[k], set: (v) => (proc[k] = v) });
@@ -396,10 +454,17 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		if (proc.emit("unhandledRejection", reason, p)) return;
 		onUncaught(reason instanceof Error ? reason : Object.assign(new Error(`This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${plat.require("util").inspect(reason)}".`), { code: "ERR_UNHANDLED_REJECTION" }), "unhandledRejection");
 	};
-	if (!init.worker) {
+	if (!init.worker && !isNode) { // setupProcess() has Node's own
 		real.on("uncaughtException", onUncaught);
 		real.on("unhandledRejection", onUnhandled);
-		real.on("exit", (code) => finish(proc.exitCode ?? code));
+	}
+	if (!init.worker) {
+		real.on("exit", (code) => {
+			if (!isNode) return finish(proc.exitCode ?? code);
+			if (waits) code = proc.exitCode ?? 13;
+			proc.emit("exit", code);
+			quit(proc.exitCode ?? code, false);
+		});
 		real.on("beforeExit", () => proc.emit("beforeExit", proc.exitCode ?? 0));
 	} // else they are the platform's to deal with (workerProcess).
 	// What Node's internal modules (lib/_http_*) warn about on the platform's process is the program's.
@@ -416,22 +481,12 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	port.onMessage((m) => {
 		if (m.t === "svcev" && m.data[4] === EV.WINSIZE && !m.data[0] && !m.data[1] && !m.data[2] && !m.data[3]) {
 			const v = new DataView(m.data.buffer, m.data.byteOffset + 5);
-			for (const w of [stdout, stderr]) {
-				if (!w.isTTY) continue;
-				w.rows = v.getUint16(0, true);
-				w.columns = v.getUint16(2, true);
-				w.emit("resize");
-			}
-			proc.emit("SIGWINCH", "SIGWINCH");
+			(simple ?? stdio!).resized(v.getUint16(0, true), v.getUint16(2, true));
 		} else if (m.t === "fsres") answered(m);
 		else if (m.t === "fsresbatch") {
 			for (const a of m.answers) answered(a);
-		} else if (m.t === "stdin") {
-			stdinWaiting = false;
-			if (stdinRef) hold(-1);
-			if (m.data) stdinStream.push(Buf.from(m.data.buffer, m.data.byteOffset, m.data.length));
-			else stdinStream.push(null);
-		}
+		} else if (m.t === "outerr") stdio?.failed(m.fd, m.errno);
+		else if (m.t === "stdin") (simple ?? stdio!).input(m.data);
 	});
 
 	// Nothing is waited for yet: the port (which a listener refs) only keeps the worker alive while hold() says so.
@@ -440,20 +495,55 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	// -- the command line ------------------------------------------------------------
 	// A worker's come from its parent; its script or code is in `argv` alone.
 	const options = parseOptions(init.worker ? init.worker.execArgv : init.argv, {
-		lib: plat.nodeLib ?? plat.fsLib, env, worker: !!init.worker,
+		lib: plat.nodeLib ?? plat.fsLib, env, worker: !!init.worker, isEngines: plat.engine?.isOption,
 		readFile(f) {
 			const a = bridge.sync(OP.READFILE, new Args().str(path.posix.resolve(cwd, f)).done());
 			return a.errno ? undefined : new TextDecoder().decode(a.data);
 		},
 	});
 	const { given } = options;
+	const needs = plat.engine && !options.failed && !init.worker && !init.again ? engineNeeds(options, plat.engine.heapLimit) : undefined;
+	// The host ends this worker, and starts one that is as the options say.
+	if (needs) return port.post({ t: "again", needs });
+	// There may be one from another program's start, which cannot be deleted (Platform.engine).
+	if (plat.engine && (given("--expose-gc") || "gc" in globalThis)) (globalThis as any).gc = given("--expose-gc") ? plat.engine.gc() : undefined;
+	const traceLimit = given("--stack-trace-limit");
+	if (traceLimit >= 0) Error.stackTraceLimit = traceLimit;
+	const exposed = !!given("--expose-internals");
+	/** What Node does for options right before the program (internal/process/pre_execution). */
+	const prepare = () => {
+		if (exposed) loader.warm();
+		if (given("--frozen-intrinsics") && plat.nodeLib) {
+			proc.emitWarning("Frozen intristics is an experimental feature and might change at any time", "ExperimentalWarning");
+			(plat.nodeLib.require("internal/freeze_intrinsics") as () => void)();
+		}
+		if (given("--heapsnapshot-signal")) proc.on(given("--heapsnapshot-signal"), () => loader.builtin("v8").writeHeapSnapshot());
+	};
 	const args = init.worker ? [...init.argv] : options.args;
 	const evalCode: string | undefined = init.worker ? (init.worker.doEval ? args.shift() : undefined) : given("--eval");
 	proc.execArgv = options.execArgv;
 	for (const [k, name, value] of OPTION_PROPERTIES) if (given(name) === value) proc[k] = true;
 	if (given("--warnings") !== false && init.env.NODE_NO_WARNINGS !== "1") proc.on("warning", (w: unknown) => loader.internal("internal/process/warning")?.onWarning(w));
+	const deps: ProcessDeps | undefined = plat.nodeLib && init.svc ? {
+		lib: plat.nodeLib, init, process: proc, real, bridge, svc: () => guest.svc(), fs: () => fs as any, internal: (id) => loader.internal(id),
+		cwd: () => cwd, setCwd: (dir) => void (cwd = dir), allow: (scope, resource) => permission?.check(scope, resource), writeErr, quit, option: given, hold,
+		waiting: function* () { for (const { op } of pending.values()) yield op; },
+	} : undefined;
+	const bindings = deps && createProcessBindings(deps);
+	const TYPES = { file: "FILE", pipe: "PIPE", tcp: "TCP", other: "UNKNOWN" } as const;
+	const stdio = deps && createStdio({
+		...deps, nextTick: (fn) => real.nextTick(fn), readStdin: () => port.post({ t: "stdin" }),
+		output: (args) => port.post({ t: "outfd", op: PROCOP.OUT, fd: new DataView(args.buffer).getUint32(0, true), args }, [args.buffer as ArrayBuffer]),
+		types: [init.isTTY.stdin, init.isTTY.stdout, init.isTTY.stderr].map((tty, i) => (tty ? "TTY" : TYPES[init.stdioTypes?.[i] ?? "other"])),
+	}, bindings!);
+	if (isNode) setupProcess(deps!, bindings!, stdio!.mainThread);
 	/** The modules of --require. */
-	const preload = () => { for (const id of given("--require") ?? []) loader.require(id); };
+	let preloading = false;
+	const preload = () => {
+		preloading = true;
+		for (const id of given("--require") ?? []) loader.require(id);
+		preloading = false;
+	};
 
 	// -- permissions (permission.ts) ---------------------------------------------------
 	/** The program: a file, not code of the command line's or stdin's. */
@@ -471,6 +561,12 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const allows = () => loader.internal("internal/process/permission");
 	if (plat.nodeLib) guardKeyStore(plat.nodeLib, permission);
 
+	if (env.NODE_DEBUG && plat.nodeLib) {
+		// What util.debuglog() and Node's own modules write goes to the program's stderr, as of its process.
+		Object.defineProperties(real, { stderr: { get: () => proc.stderr, configurable: true }, pid: { value: init.pid } });
+		(plat.nodeLib.require("internal/util/debuglog") as any).initializeDebugEnv(env.NODE_DEBUG);
+	}
+
 	// -- fs ------------------------------------------------------------------------
 	// Node's own lib/fs where the platform can run it; the one written here elsewhere, or with
 	// NODECOMPAT_FS=own in the environment (to compare the two).
@@ -485,7 +581,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		// fs is there before what loads modules.
 		permission: permission && (() => ({ isEnabled: () => allows().isEnabled(), has: (...a: unknown[]) => allows().has(...a) })),
 	}) : undefined;
-	if (nodeFs && plat.nodeLib) sendFileHandles(plat.nodeLib, nodeFs, port);
+	if (nodeFs && plat.nodeLib) sendFileHandles(plat.nodeLib, nodeFs, (id) => loader.internal(id), port);
 	const { fs, promises } = nodeFs ??
 		createFs({ bridge, cwd: getCwd, path: path.posix, Buffer: Buf, Readable, Writable });
 
@@ -530,7 +626,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	// -- console and modules ---------------------------------------------------------------------
 	const loader = createLoader();
 	const con = (globalThis as any).console = loader.console()
-		?? new (plat.require("console") as typeof import("node:console")).Console({ stdout, stderr, ignoreErrors: true });
+		?? new (plat.require("console") as typeof import("node:console")).Console({ stdout: proc.stdout, stderr: proc.stderr, ignoreErrors: true });
 	function createLoader() {
 		const kindOf = (a: Answer) => {
 			if (a.errno) return null;
@@ -579,7 +675,9 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			require(id: string) { return makeRequire(this)(id); }
 			_compile(src: string, filename: string) {
 				if (src.startsWith("#!")) src = "//" + src;
-				return compile(src, filename).call(this.exports, this.exports, makeRequire(this), this, filename, this.path);
+				const fn = compile(src, filename);
+				if (mainModule === (this as unknown)) /^/.exec(""); // the program finds RegExp.$1 and the like empty
+				return fn.call(this.exports, this.exports, makeRequire(this), this, filename, this.path);
 			}
 		}
 		const wrapperParams = ["exports", "require", "module", "__filename", "__dirname"];
@@ -590,9 +688,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		// Our own versions of a module get the names they lack from the platform's, so that a named import
 		// of one links (an ES module fails as a whole on a missing name); calling a missing function refuses.
 		const completed = new Set<unknown>();
+		const OURS = ["fs", "fs/promises", "net", "tls", "dns", "dns/promises", "http", "https"];
 		function builtin(name: string): any {
 			const m = ownBuiltin(name);
-			if (!m || completed.has(m) || !/^(fs|fs\/promises|net|tls|dns|dns\/promises|http|https)$/.test(name)) return m;
+			if (!m || completed.has(m) || !OURS.includes(name)) return m;
 			completed.add(m);
 			const real = plat.require(name);
 			for (const k of Object.keys(real)) {
@@ -607,12 +706,13 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			if (name === "fs/promises") return promises;
 			if (name === "process") return proc;
 			if (name === "console") return con;
-			if (name === "os") return osModule();
-			if (name === "tty") return ttyModule();
+			if (name === "os") return deps ? modules!.get(name) : osModule();
+			if (name === "tty") return deps ? modules!.get(name) : ttyModule();
 			if (name === "module") return ModuleApi;
 			if (name === "trace_events" && !plat.nodeLib) return refusedModule(name);
 			if (name === "worker_threads" && plat.noWorkers) return workerThreads ??= plat.noWorkers();
 			if (isPlatforms(name)) return plat.require(name);
+			if (exposed && name.startsWith("internal/")) return internals()?.get(name);
 			if ((GUEST_MODULES as readonly string[]).includes(name)) return guest.builtin(name) ?? refuse(name);
 			const m = modules?.get(name);
 			if (m !== undefined) return m;
@@ -626,14 +726,30 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			files: untraced, fs: nodeFs && { binding: nodeFs.binding, dir: nodeFs.dir }, permission, internal: (id) => loader.internal(id), internalBinding,
 		});
 		const modules = moduleLib && createNodeModules({
-			lib: moduleLib, builtin, process: proc, cwd: getCwd, hold, svc: guest.svc, option: options.option, optionsBinding: options.binding,
+			lib: moduleLib, guestFs: nodeFs, builtin, process: proc, cwd: getCwd, hold, svc: guest.svc, system: () => ({ binding: (name) => bindings?.binding(name), tty: stdio!.tty }), option: options.option, optionsBinding: options.binding,
 			preload, evalString: (code, print) => loader.evalString(code, print), permission,
+			atStart: { arch: "arm64", platform: "linux", version: plat.version }, others: [...nodeFs ? [nodeFs.owner] : [], guest.childOwner],
 			workerBinding: (native) => createWorkerBinding({ plat, init, proc, cwd: getCwd, port, allowed: () => permission?.check("worker"), trace: () => tracing?.log() }, native),
 			traceBinding: (internalBinding) => trace(internalBinding).binding,
 		}, MODULES.filter((m) => (!m.option || given(m.option)) && (!m.native || plat.nodeLib)));
-		if (modules) Object.defineProperties(proc, processProperties(modules.load, modules.internalBinding));
+		if (modules && !isNode) Object.defineProperties(proc, processProperties(modules.load, modules.internalBinding));
 		/** Whether a module is the platform's own (one that has no `nodeLib` keeps its own of those made here too). */
 		const isPlatforms = (name: string) => PASSTHROUGH.has(name) && !(plat.nodeLib && modules?.names.has(name));
+		// Node's internal modules and bindings for the program itself.
+		let madeInternals: ReturnType<typeof createInternals> | undefined;
+		const internals = () => madeInternals ??= modules && createInternals({
+			lib: moduleLib, builtin, names: () => builtinNames, process: proc, preloading: () => preloading, permission: !!given("--permission"), createBlobFromFilePath: nodeFs?.createBlobFromFilePath,
+			// (http2 has a binding of files of its own, with more to it.)
+			owners: [...nodeFs ? [nodeFs.owner] : [], modules.owner, guest.childOwner],
+		});
+		if ("navigator" in globalThis && modules) {
+			// It tells the machine, which is the guest's.
+			Object.defineProperty(globalThis, "navigator", { configurable: true, enumerable: false, get: () => internals()!.get("internal/navigator").navigator });
+		}
+		proc.binding = (name: unknown) => {
+			if (!internals()) throw new Error("process.binding is not supported");
+			return internals()!.processBinding(name);
+		};
 		// A module that would reach the host: it loads (packages require such modules without using them, as npm does
 		// http2), with the platform's data (constants) and every function refusing when called.
 		const refusedCache = new Map<string, any>();
@@ -774,7 +890,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				if (typeof id !== "string") throw Object.assign(new TypeError(`The "id" argument must be of type string. Received ${id === null ? "null" : typeof id}`), { code: "ERR_INVALID_ARG_TYPE" });
 				const bare = id.startsWith("node:") ? id.slice(5) : id;
 				const b = SCHEME_ONLY.has(id) ? undefined : builtin(bare);
-				if (b !== undefined) return b;
+				if (b !== undefined) {
+					/^/.exec(""); // as in _compile
+					return b;
+				}
 				if (id.startsWith("node:")) throw Object.assign(new Error(`No such built-in module: ${id}`), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
 				// Not where the program has put its own readFileSync() in place: modules are read with that, as Node does.
 				resolver.ahead(fs.readFileSync === readFileSync);
@@ -823,13 +942,17 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		}
 		/** An ES module that is the program's own, not another's import, did not load. */
 		const failed = (e: unknown, p: Promise<unknown>): void => {
-			if (init.worker) throw e; // an unhandled rejection: the platform tells the parent
+			if (init.worker || isNode) throw e; // an unhandled rejection: the platform tells the parent, or process
 			onUnhandled(e, p);
 		};
 		function importMain(url: string): void {
 			const p = plat.importEsm!(url);
-			proc.on("exit", unsettled);
-			const settled = () => void proc.off("exit", unsettled);
+			waits = isNode;
+			if (!isNode) proc.on("exit", unsettled);
+			const settled = () => {
+				waits = false;
+				proc.off("exit", unsettled);
+			};
 			p.then(settled, settled);
 			p.catch((e) => failed(e, p));
 		}
@@ -837,12 +960,17 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		const base = path.posix.join(cwd, "[eval]");
 		return {
 			builtin, failed, importMain,
-			/** An internal module of Node's lib/, on the guest (nodemods.ts). */
-			internal: (id: string): any => modules?.load(id),
 			require: (id: string) => makeRequire(new Module(base, null))(id),
 			async import(id: string) {
 				if (!esm || !plat.importEsm) throw new Error("ES modules are not supported on this platform");
 				return plat.importEsm(esm.hooks.resolve(id, { parentURL: fileUrl(base), conditions: ["node", "import"] }, (url) => ({ url })).url);
+			},
+			/** An internal module of Node's lib/, on the guest (nodemods.ts). */
+			internal: (id: string): any => modules?.load(id),
+			/** A program with --expose-internals may put its own functions in the prototypes of Array, RegExp and the like: load what a warning needs before. */
+			warm(): void {
+				modules?.load("internal/process/warning");
+				modules?.load("internal/options").getOptionValue("--warnings");
 			},
 			main(id: string) {
 				if (!modules) throw Object.assign(new Error(`Node's internal/main/${id} is not on this platform`), { code: "ERR_UNSUPPORTED_BUILTIN" });
@@ -883,6 +1011,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				g.exports = m.exports;
 				g.__filename = name;
 				g.__dirname = ".";
+				/^/.exec("");
 				const r = plat.runScript ? plat.runScript(code, name) : (0, eval)(code);
 				if (before) g.module = before;
 				if (!print) return;
@@ -920,14 +1049,16 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			fn();
 		} catch (e) {
 			if (init.worker) throw e; // the platform tells the parent
-			onUncaught(e);
+			if (isNode) (real as any)._fatalException(e, false);
+			else onUncaught(e);
 		}
 	};
 	const NODE = proc.execPath;
+	if (isNode) setupRejections(deps!);
 	if (options.message) writeErr(options.message);
 	if (options.failed) return void finish(9);
 	if (given("--version") && !init.worker) {
-		stdout.write(`${plat.version}\n`);
+		proc.stdout.write(`${plat.version}\n`);
 		return void finish(0);
 	}
 	if (given("--run") !== undefined && !init.worker) {
@@ -936,18 +1067,22 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			fs, path: path.posix, spawn: loader.builtin("child_process").spawn, cwd, env: init.env, writeErr, exit: (code) => proc.exit(code),
 		});
 	}
+	/** Of a thread of lib/'s own, which deals with --require and the like itself. */
+	let internalMain: (() => void) | undefined;
 	if (init.worker) {
 		const { receiveMessageOnPort, parentPort } = plat.require("worker_threads") as typeof import("node:worker_threads");
 		const w: WorkerData = receiveMessageOnPort(init.worker.data as any)!.message;
 		init.worker.data.close();
 		loader.internal("internal/worker").assignEnvironmentData(w.environmentData);
 		loader.internal("internal/worker/messaging").setupMainThreadPort(w.mainThreadPort);
-		Object.assign(loader.builtin("worker_threads"), { parentPort, workerData: w.workerData });
+		if (init.worker.doEval === "internal") internalMain = () => loader.internal(evalCode!)(w.workerData, parentPort);
+		else Object.assign(loader.builtin("worker_threads"), { parentPort, workerData: w.workerData });
 	}
 	proc.argv = [NODE, ...(script !== undefined ? [script] : init.worker?.doEval === "classic" ? ["[worker eval]"] : []), ...args];
 	// The platform's util.parseArgs() reads its process's, and takes the second for a script: it does not know of --eval.
 	Object.defineProperty(real, "argv", { configurable: true, enumerable: true, get: () => (given("--eval") !== undefined && Array.isArray(proc.argv) ? [proc.argv[0], "", ...proc.argv.slice(1)] : proc.argv), set: (v) => (proc.argv = v) });
 	const main = () => {
+		prepare();
 		const terminal = script === undefined && evalCode === undefined && !args.length && init.isTTY.stdin;
 		if (init.worker?.doEval === "data-url") {
 			loader.importMain(evalCode!);
@@ -965,8 +1100,8 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		} else if (args.length || !init.isTTY.stdin) {
 			// `node -`, or `node` with a stdin that is not a terminal: the script is stdin's, run like -e.
 			const chunks: Uint8Array[] = [];
-			stdinStream.on("data", (c: Uint8Array) => chunks.push(c));
-			stdinStream.once("end", () => guarded(() => loader.evalString(Buf.concat(chunks).toString("utf8"), !!given("--print"), "[stdin]")));
+			proc.stdin.on("data", (c: Uint8Array) => chunks.push(c));
+			proc.stdin.once("end", () => guarded(() => loader.evalString(Buf.concat(chunks).toString("utf8"), !!given("--print"), "[stdin]")));
 		} else {
 			writeErr("node: no script given (the interactive REPL needs Node's own lib/, which this platform has not)\n");
 			finish(9);
@@ -983,6 +1118,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			throw new ((fsLib!.require("internal/errors") as any).codes.ERR_MISSING_OPTION)("--permission");
 		}
 		if (runner) return loader.main(runner);
+		if (internalMain) return internalMain();
 		preload();
 		const imports: string[] = given("--import") ?? [];
 		if (!imports.length) return main();

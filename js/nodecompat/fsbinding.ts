@@ -32,6 +32,8 @@ export interface FsBindingDeps {
 	checkMode(mode: unknown): number;
 	/** `change` is true for a change of contents or attributes, false for a name's appearance or end. */
 	watch(path: string, event: (change: boolean, name: Uint8Array) => void): Watch;
+	/** A FileHandle that nobody closed is gone, and its descriptor closed. */
+	dropped(fd: number): void;
 }
 
 type Req = [number, Uint8Array];
@@ -115,11 +117,13 @@ export function createFsBinding(d: FsBindingDeps) {
 	const text = (p: unknown): string => (typeof p === "string" ? p : Buf.from(p as Uint8Array).toString());
 	/**
 	 * A path as the guest process gets it: as it is, since that process's
-	 * working directory is the program's (also when the directory is gone).
+	 * working directory is the program's (also when the directory is gone),
+	 * and a Buffer's bytes, which need not be UTF-8.
 	 */
-	function abs(p: string, syscall: string): string {
-		if (p === "") throw uvError(ENOENT, syscall, p);
-		if (Buf.byteLength(p) >= 4096) throw uvError(ENAMETOOLONG, syscall, p);
+	function abs<T>(p: T, syscall: string): T {
+		const n = typeof p === "string" ? Buf.byteLength(p) : (p as Uint8Array).length;
+		if (!n) throw uvError(ENOENT, syscall, "");
+		if (n >= 4096) throw uvError(ENAMETOOLONG, syscall, text(p));
 		return p;
 	}
 	/** An absolute path without "." and "..", for comparing places. */
@@ -136,16 +140,18 @@ export function createFsBinding(d: FsBindingDeps) {
 		if (a.errno) throw uvError(a.errno, syscall, path, dest);
 		return a.data;
 	};
+	const SLASH = Buf.from("/");
 	const view = (u: Uint8Array) => new DataView(u.buffer, u.byteOffset, u.byteLength);
 	const asBuffer = (u: Uint8Array) => Buf.from(u.buffer, u.byteOffset, u.byteLength);
 	const encoded = (u: Uint8Array, encoding: unknown): any =>
 		encoding === "buffer" ? Buf.from(u.slice().buffer) : asBuffer(u).toString((encoding as BufferEncoding) || "utf8");
-	const position = (p: unknown): number => (p === null || p === undefined || Number(p) < 0 ? -1 : Number(p));
+	/** What is no position (null, an encoding where lib/ passes one) is the file's own. */
+	const position = (p: unknown): number => ((typeof p === "bigint" || Number.isSafeInteger(p)) && (p as number) >= 0 ? Number(p) : -1);
 
 	/** One request on a path. */
 	function* onPath(op: number, path: unknown, syscall: string, rest?: (a: Args) => Args): Gen<Uint8Array> {
 		const p = text(path);
-		const a = new Args().str(abs(p, syscall));
+		const a = new Args().str(abs(path as string, syscall));
 		return ck(yield [op, (rest ? rest(a) : a).done()], syscall, p);
 	}
 	/** One request on a descriptor. */
@@ -156,7 +162,7 @@ export function createFsBinding(d: FsBindingDeps) {
 	/** One request on two paths; the first as it is when it is a link's target. */
 	function* onTwo(op: number, from: unknown, to: unknown, syscall: string, target = false): Gen<void> {
 		const a = text(from), b = text(to);
-		ck(yield [op, new Args().str(target ? a : abs(a, syscall)).str(abs(b, syscall)).done()], syscall, a, b);
+		ck(yield [op, new Args().str(target ? from as string : abs(from as string, syscall)).str(abs(to as string, syscall)).done()], syscall, a, b);
 	}
 
 	// -- stat -------------------------------------------------------------
@@ -180,11 +186,11 @@ export function createFsBinding(d: FsBindingDeps) {
 		const syscall = follow ? "stat" : "lstat";
 		return dispatch((function* () {
 			const p = text(path);
-			return yield* statG(OP.STAT, new Args().str(abs(p, syscall)).u8(follow ? 1 : 0).done(), syscall, p, bigint, throwIfNoEntry !== false);
+			return yield* statG(OP.STAT, new Args().str(abs(path as string, syscall)).u8(follow ? 1 : 0).done(), syscall, p, bigint, throwIfNoEntry !== false);
 		})(), req);
 	};
 	/** The mode of what is at an absolute path, or 0. */
-	function* modeG(p: string, follow: boolean): Gen<number> {
+	function* modeG(p: string | Uint8Array, follow: boolean): Gen<number> {
 		const a: Answer = yield [OP.STAT, new Args().str(p).u8(follow ? 1 : 0).done()];
 		return a.errno ? 0 : view(a.data).getUint32(0, true);
 	}
@@ -226,11 +232,17 @@ export function createFsBinding(d: FsBindingDeps) {
 	}
 	const bytesOf = (b: ArrayBufferView) => new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
 
+	/** Those that are not closed when they are collected, as ~FileHandle() of C++. */
+	const collected = new FinalizationRegistry<number>((fd) => {
+		runSync(closeG(fd));
+		d.dropped(fd);
+	});
 	class FileHandle {
 		fd: number;
 		onread: unknown;
 		constructor(fd: number) {
 			this.fd = fd;
+			collected.register(this, fd, this);
 		}
 		getAsyncId() { return 0; }
 		close(): Promise<void> {
@@ -244,6 +256,7 @@ export function createFsBinding(d: FsBindingDeps) {
 		releaseFD(): number {
 			const fd = this.fd;
 			this.fd = -1;
+			collected.unregister(this);
 			return fd;
 		}
 		ref() {}
@@ -278,14 +291,14 @@ export function createFsBinding(d: FsBindingDeps) {
 		if ((m & S_IFMT) === S_IFDIR) return first;
 		throw uvError(a.errno, "mkdir", given);
 	}
-	function* rmG(p: string, given: string, recursive: boolean): Gen<void> {
+	/** `given`: what an error names, which is what the program asked to remove. */
+	function* rmG(p: string | Uint8Array, given: string, recursive: boolean): Gen<void> {
 		let a: Answer = yield [OP.UNLINK, new Args().str(p).done()];
 		if (!a.errno || a.errno === ENOENT) return;
 		if ((a.errno === EISDIR || a.errno === EPERM) && ((yield* modeG(p, false)) & S_IFMT) === S_IFDIR) {
 			if (recursive) {
 				for (const e of yield* listG(p, "rm")) {
-					const name = asBuffer(e.name).toString();
-					yield* rmG(`${p}/${name}`, `${given}/${name}`, true);
+					yield* rmG(Buf.concat([Buf.from(p as string), SLASH, e.name]), given, true);
 				}
 			}
 			a = yield [OP.RMDIR, new Args().str(p).done()];
@@ -337,14 +350,17 @@ export function createFsBinding(d: FsBindingDeps) {
 		if (!mode) throw uvError(ENOENT, "cp", src);
 		const old = yield* modeG(to, false);
 		if ((mode & S_IFMT) === S_IFDIR) {
-			if (!old) ck(yield [OP.MKDIR, new Args().str(to).u32(mode & 0o7777).done()], "mkdir", dest);
+			// The mode comes last: it may be one that lets nothing be made in there.
+			if (!old) ck(yield [OP.MKDIR, new Args().str(to).u32((mode & 0o777) | 0o700).done()], "mkdir", dest);
 			for (const e of yield* listG(src, "cp")) {
 				const name = asBuffer(e.name).toString();
 				yield* cpEntryG(`${src}/${name}`, `${dest}/${name}`, o);
 			}
+			if (!old) ck(yield [OP.CHMOD, new Args().str(to).u32(mode & 0o7777).done()], "chmod", dest);
 			return;
 		}
-		if (old && !((mode & S_IFMT) === S_IFLNK && (old & S_IFMT) === S_IFLNK)) {
+		// A link is never put in the place of something else: symlink() fails then.
+		if (old && (mode & S_IFMT) !== S_IFLNK) {
 			if (!o.force) {
 				if (o.errorOnExist) throw cpError("ERR_FS_CP_EEXIST", `Target already exists: cp returned EEXIST (${dest} already exists)`);
 				return;
@@ -483,13 +499,13 @@ export function createFsBinding(d: FsBindingDeps) {
 		},
 		existsSync(path: unknown): boolean {
 			try {
-				return !!runSync(modeG(abs(text(path), "stat"), true));
+				return !!runSync(modeG(abs(path as string, "stat"), true));
 			} catch {
 				return false;
 			}
 		},
 		internalModuleStat(path: unknown): number {
-			const m = runSync(modeG(abs(text(path), "stat"), true));
+			const m = runSync(modeG(abs(path as string, "stat"), true));
 			return !m ? -ENOENT : (m & S_IFMT) === S_IFDIR ? 1 : 0;
 		},
 		access(path: unknown, mode: number, req?: unknown): any {
@@ -541,7 +557,7 @@ export function createFsBinding(d: FsBindingDeps) {
 				if (typeof path === "number") return asBuffer(yield* readAllG(path)).toString();
 				if (flags === O.RDONLY) {
 					const p = text(path);
-					const a: Answer = yield [OP.READFILE, new Args().str(abs(p, "open")).done()];
+					const a: Answer = yield [OP.READFILE, new Args().str(abs(path as string, "open")).done()];
 					if (a.errno === EISDIR) throw uvError(EISDIR, "read");
 					return asBuffer(ck(a, "open", p)).toString();
 				}
@@ -642,8 +658,7 @@ export function createFsBinding(d: FsBindingDeps) {
 			return dispatch((function* () { yield* onPath(OP.RMDIR, path, "rmdir"); })(), req);
 		},
 		rmSync(path: unknown, _maxRetries: number, recursive: boolean): void {
-			const p = text(path);
-			runSync(rmG(abs(p, "rm"), p, recursive));
+			runSync(rmG(abs(path as string, "rm"), text(path), recursive));
 		},
 		unlink(path: unknown, req?: unknown): any {
 			return dispatch((function* () { yield* onPath(OP.UNLINK, path, "unlink"); })(), req);
@@ -672,12 +687,21 @@ export function createFsBinding(d: FsBindingDeps) {
 			runSync((function* () {
 				const from = abs(text(src), "cp"), to = abs(text(dest), "cp");
 				const a: Answer = yield [OP.STAT, new Args().str(from).u8(dereference ? 1 : 0).done()];
-				const s = statArray(ck(a, "stat", text(src)), true) as BigInt64Array;
+				const s = statArray(ck(a, dereference ? "stat" : "lstat", text(src)), true) as BigInt64Array;
 				const b: Answer = yield [OP.STAT, new Args().str(to).u8(dereference ? 1 : 0).done()];
 				const t = b.errno ? undefined : (statArray(b.data, true) as BigInt64Array);
 				const type = Number(s[1]) & S_IFMT;
 				if (t && t[0] === s[0] && t[7] === s[7]) throw cpError("ERR_FS_CP_EINVAL", "src and dest cannot be the same");
-				if (type === S_IFDIR && within(place(to), place(from))) throw cpError("ERR_FS_CP_EINVAL", `cannot copy ${text(src)} to a subdirectory of self ${text(dest)}`);
+				// Also by way of a link: one of the directories the destination is in.
+				let inside = type === S_IFDIR && within(place(to), place(from));
+				for (let up = place(to); type === S_IFDIR && !inside && up !== "/";) {
+					up = up.slice(0, up.lastIndexOf("/")) || "/";
+					const u: Answer = yield [OP.STAT, new Args().str(up).u8(1).done()];
+					if (u.errno) continue;
+					const v = statArray(u.data, true);
+					inside = v[0] === s[0] && v[7] === s[7];
+				}
+				if (inside) throw cpError("ERR_FS_CP_EINVAL", `cannot copy ${text(src)} to a subdirectory of self ${text(dest)}`);
 				if (t) {
 					const old = Number(t[1]) & S_IFMT;
 					if (type === S_IFDIR && old !== S_IFDIR) throw cpError("ERR_FS_CP_DIR_TO_NON_DIR", `cannot overwrite non-directory ${text(dest)} with directory ${text(src)}`);

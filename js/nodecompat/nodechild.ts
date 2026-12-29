@@ -14,6 +14,9 @@ import { uvBinding } from "./svc.ts";
 /** The modules compiled from source here. */
 export const CHILD_COMPILED = /^(child_process|internal\/child_process|internal\/child_process\/serialization|internal\/socket_list)$/;
 
+export const isOwnChild = (id: string): boolean => id.startsWith("internal/") && CHILD_COMPILED.test(id);
+export const hasChildBinding = (name: string): boolean => /^(process_wrap|pipe_wrap|spawn_sync)$/.test(name);
+
 export function createNodeChildProcess(lib: NodeLib, d: ChildBindingDeps & { timers: unknown; internal?(id: string): unknown }) {
 	const b = createChildBinding(d);
 	const cache = new Map<string, { exports: any }>();
@@ -40,5 +43,13 @@ export function createNodeChildProcess(lib: NodeLib, d: ChildBindingDeps & { tim
 		fn(m.exports, require, m, d.process, internalBinding, lib.primordials);
 		return m.exports;
 	};
-	return require("child_process");
+	return {
+		module: require("child_process"),
+		/** For the other loaders and the program (internals.ts); the bindings that are only classes to tell handles by are not among them. */
+		owner: {
+			owns: isOwnChild,
+			get: require,
+			binding: (name: string) => (hasChildBinding(name) ? internalBinding(name) : undefined),
+		},
+	};
 }

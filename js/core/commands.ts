@@ -22,7 +22,7 @@
 // Wire format: kwtty's frames (u8 type, u8 flags, u16 length, payload;
 // little-endian). Guest -> host: ARG (10: one argument, the name first),
 // ENV (11: KEY=VALUE), then START (1: u16 version, u16 ttys (bit 0 stdin, 1
-// stdout, 2 stderr), u16 rows, cols, u32 pid, uid, gid, the working
+// stdout, 2 stderr, then three bits each for what else they are: STDIO_TYPES), u16 rows, cols, u32 pid, uid, gid, the working
 // directory), DATA (2: stdin) or EOF (7: stdin ended), one per STDIN. Host
 // -> guest: STDIN (9: read stdin once), DATA (2: stdout), STDERR (8),
 // EXIT (4: u8 how (0 exit, 1 signal), u8 status, a signal's name without
@@ -54,6 +54,7 @@ const CMD_STDIN = 9;
 const CMD_ARG = 10;
 const CMD_ENV = 11;
 const CMD_EXEC = 12;
+const CMD_ARG0 = 13;
 const CMD_FSREQ = 16;
 const CMD_FSRESP = 17;
 const CMD_SVCREQ = 18;
@@ -64,12 +65,19 @@ const MAX_WRITE = 16384;
 const BOOT_TIMEOUT_MS = 120000;
 const DEFAULT_TIMEOUT_MS = 30000;
 
+/** What START says of a standard descriptor, by its number (0: an older guest, which does not). */
+const STDIO_TYPES = [undefined, "file", "pipe", "tcp", "other"] as const;
+/** "file" is also a device, "pipe" also a UNIX socket. */
+export type StdioType = NonNullable<(typeof STDIO_TYPES)[number]>;
+
 /** What a host command gets: the guest process that runs it. */
 export interface HostCommandContext {
 	/** The name the command was run by. */
 	readonly name: string;
 	/** Its arguments, without the name. */
 	readonly args: readonly string[];
+	/** The process's argv[0] as its caller gave it: the name, a path that ends in it, or any other word. */
+	readonly argv0: string;
 	/** The guest process's environment. */
 	readonly env: Readonly<Record<string, string>>;
 	/** The guest process's working directory. */
@@ -80,6 +88,8 @@ export interface HostCommandContext {
 	readonly gid: number;
 	/** Which of the guest process's stdin, stdout and stderr are terminals. */
 	readonly isTTY: { readonly stdin: boolean; readonly stdout: boolean; readonly stderr: boolean };
+	/** What stdin, stdout and stderr are, by their numbers (a terminal is a "file"); undefined when the guest's kwcmd is older than this. */
+	readonly stdioTypes?: readonly [StdioType, StdioType, StdioType];
 	/** The terminal's size when the command started (0 without a terminal). */
 	readonly cols: number;
 	readonly rows: number;
@@ -248,10 +258,12 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 	};
 
 	const argv: string[] = [];
+	let argv0: string | undefined;
 	const env: Record<string, string> = {};
 	let start: Uint8Array | undefined;
 	for (let f = await next(); f; f = await next()) {
 		if (f.type === CMD_ARG) argv.push(dec.decode(f.payload));
+		else if (f.type === CMD_ARG0) argv0 = dec.decode(f.payload);
 		else if (f.type === CMD_ENV) {
 			const kv = dec.decode(f.payload);
 			const eq = kv.indexOf("=");
@@ -276,6 +288,7 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 	const handler = commands.get(name);
 	if (!handler) return refuse("the host does not provide this command");
 	const ttys = dv.getUint16(2, true);
+	const types = [3, 6, 9].map((bit) => STDIO_TYPES[(ttys >> bit) & 7]);
 
 	const ac = new AbortController();
 	void conn.closed.then(() => {
@@ -365,8 +378,9 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 	});
 	const stdout = output(CMD_DATA), stderr = output(CMD_STDERR);
 	const ctx: HostCommandContext = {
-		name, args: argv.slice(1), env, cwd: dec.decode(start.subarray(START_SIZE)) || "/",
+		name, args: argv.slice(1), argv0: argv0 ?? name, env, cwd: dec.decode(start.subarray(START_SIZE)) || "/",
 		pid: dv.getUint32(8, true), uid: dv.getUint32(12, true), gid: dv.getUint32(16, true),
+		stdioTypes: types.includes(undefined) ? undefined : types as [StdioType, StdioType, StdioType],
 		isTTY: { stdin: !!(ttys & 1), stdout: !!(ttys & 2), stderr: !!(ttys & 4) },
 		rows: dv.getUint16(4, true), cols: dv.getUint16(6, true),
 		stdin, stdout, stderr, signal: ac.signal, fsCall, execGuest, svc,

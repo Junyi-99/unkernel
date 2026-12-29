@@ -30,8 +30,8 @@ export interface WorkerBoot {
 /** InitMessage.worker: what makes a runtime a nested worker's. */
 export interface WorkerInit {
 	threadId: number;
-	/** What init.argv[0] is: false, a file; "classic", code; "data-url", a URL. */
-	doEval: false | "classic" | "data-url";
+	/** What init.argv[0] is: false, a file; "classic", code; "data-url", a URL; "internal", a module of lib/ (InternalWorker). */
+	doEval: false | "classic" | "data-url" | "internal";
 	/** Node's options for it: its own, or its parent's. */
 	execArgv: string[];
 	/** Has one message, a WorkerData: for the runtime to take once it can make of it what the program sent (a FileHandle). */
@@ -40,6 +40,8 @@ export interface WorkerInit {
 	cwdCounter: Uint32Array;
 	cwdSeen: number;
 	trackUnmanagedFds: boolean;
+	/** Those the program asked for; -1: V8's choice. */
+	resourceLimits: Float64Array;
 	/** The program traces (traceevents.ts). */
 	trace?: TraceLog;
 }
@@ -71,6 +73,22 @@ export interface WorkersEnv {
  */
 const NODES_OWN = /^NODE_/;
 
+/**
+ * The limits for the platform's worker. Some that V8 cannot start with end the whole process, and with it the host:
+ * a heap too small for its own snapshot, a stack too small for Node's start, more address space for code than there is.
+ * (A heap of 4 MiB is still too small to run in: the worker ends with ERR_WORKER_OUT_OF_MEMORY.)
+ */
+function platformLimits(asked: Float64Array, native: any): Float64Array {
+	const limits = asked.slice();
+	const set = (i: number, to: (mb: number) => number) => {
+		if (limits[i]! > 0) limits[i] = to(limits[i]!);
+	};
+	set(native.kMaxOldGenerationSizeMb, (mb) => Math.max(mb, 4));
+	set(native.kStackSizeMb, (mb) => Math.max(mb, 1));
+	set(native.kCodeRangeSizeMb, (mb) => Math.min(mb, 128));
+	return limits;
+}
+
 /** internalBinding("worker") for the program. `native` is the platform's. */
 export function createWorkerBinding(e: WorkersEnv, native: any): any {
 	const { plat, init } = e;
@@ -79,8 +97,8 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 	const entry: string = plat.require("url").fileURLToPath(plat.workerEntry);
 
 	/** The platform's object for a thread, as lib/internal/worker.js drives it. */
-	const WorkerImpl = function (_url: unknown, env: Record<string, string> | null | undefined, execArgv: string[] | undefined, limits: Float64Array, trackUnmanagedFds: boolean, _internal: boolean, name: string): any {
-		e.allowed();
+	const WorkerImpl = function (_url: unknown, env: Record<string, string> | null | undefined, execArgv: string[] | undefined, limits: Float64Array, trackUnmanagedFds: boolean, internal: boolean, name: string): any {
+		if (!internal) e.allowed();
 		// Node itself says which options it does not take, from an object that is never started.
 		if (execArgv || env?.NODE_OPTIONS) {
 			const probe = new native.Worker(null, env?.NODE_OPTIONS ? { NODE_OPTIONS: env.NODE_OPTIONS } : null, execArgv, limits, false, false, name);
@@ -95,7 +113,11 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 			(mine ? own : vars)[k] = from[k]!;
 			if (mine && env === undefined) delete from[k];
 		}
-		const handle = new native.Worker(null, env === undefined ? undefined : vars, real.execArgv, limits, true, false, name);
+		const asked = limits.slice();
+		const handle = new native.Worker(null, env === undefined ? undefined : vars, real.execArgv, platformLimits(limits, native), true, false, name);
+		// What the program asked for, and V8's own choice of the rest.
+		const { getResourceLimits } = handle;
+		handle.getResourceLimits = () => getResourceLimits.call(handle).map((mb: number, i: number) => (asked[i]! > 0 ? asked[i] : mb));
 		const threadId: number = (handle.threadId = Atomics.add(new Int32Array(init.ids!), 1, 1) + 1);
 		const port = handle.messagePort;
 		const post = port.postMessage;
@@ -109,7 +131,7 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 					t: "init", argv: [m.filename, ...m.argv ?? []], env: own, cwd: e.cwd(), pid: init.pid, uid: init.uid, gid: init.gid,
 					isTTY: { stdin: false, stdout: false, stderr: false }, rows: init.rows, cols: init.cols, sab, svc: init.svc, ids: init.ids,
 					worker: {
-						threadId, doEval: m.doEval, execArgv: (execArgv ?? e.proc.execArgv).map(String), data: dataCh.port1, cwdCounter: m.cwdCounter, cwdSeen, trackUnmanagedFds, trace: e.trace(),
+						threadId, doEval: m.doEval, execArgv: (execArgv ?? e.proc.execArgv).map(String), data: dataCh.port1, cwdCounter: m.cwdCounter, cwdSeen, trackUnmanagedFds, resourceLimits: asked, trace: e.trace(),
 					},
 				},
 				hostPort: hostCh.port1,
@@ -132,7 +154,8 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 	};
 
 	const me = init.worker;
-	return { ...native, Worker: WorkerImpl, isMainThread: !me, ownsProcessState: !me, isInternalThread: false, threadId: me?.threadId ?? 0, threadName: me ? native.threadName : "" };
+	return { ...native, Worker: WorkerImpl, isMainThread: !me, ownsProcessState: !me, isInternalThread: me?.doEval === "internal", threadId: me?.threadId ?? 0, threadName: me ? native.threadName : "",
+		resourceLimits: me ? native.resourceLimits.map((mb: number, i: number) => (me.resourceLimits[i]! > 0 ? me.resourceLimits[i]! : mb)) : native.resourceLimits };
 }
 
 /**
@@ -200,7 +223,7 @@ export function trackFds(fs: any, w: WorkerInit, proc: any, port: Port): void {
 }
 
 /** FileHandles in messages. What is under them (fsbinding.ts) is no object the platform can send, as Node's C++ one is: its descriptor goes. */
-export function sendFileHandles(lib: { require(id: string): unknown; internalBinding(name: string): unknown }, nodeFs: { binding: any; internal(id: string): any }, port: Port): void {
+export function sendFileHandles(lib: { require(id: string): unknown; internalBinding(name: string): unknown }, nodeFs: { binding: any; internal(id: string): any }, internal: (id: string) => any, port: Port): void {
 	const { kTransfer, kTransferList, kDeserialize } = lib.require("internal/worker/js_transferable") as any;
 	const { FileHandle } = nodeFs.internal("internal/fs/promises");
 	const { [kTransfer]: transfer, [kDeserialize]: deserialize } = FileHandle.prototype;
@@ -218,7 +241,11 @@ export function sendFileHandles(lib: { require(id: string): unknown; internalBin
 		},
 	});
 	(lib.internalBinding("messaging") as any).setDeserializerCreateObjectFunction((info: string) => {
+		// As setup() of lib/internal/worker/js_transferable.js, with the program's modules.
 		const [id, name] = info.split(":") as [string, string];
-		return new ((id === "internal/fs/promises" ? nodeFs.internal(id) : lib.require(id)) as any)[name]();
+		const m = id === "internal/fs/promises" ? nodeFs.internal(id) : internal(id);
+		if (!m) throw new Error(`Missing internal module '${id}'`);
+		if (typeof m[name] !== "function" || typeof m[name].prototype?.[kDeserialize] !== "function") throw new Error(`Unknown deserialize spec ${info}`);
+		return new m[name]();
 	});
 }

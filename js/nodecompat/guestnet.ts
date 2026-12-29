@@ -10,14 +10,15 @@ import { createFetch } from "./fetch.ts";
 import { createHttp } from "./http.ts";
 import { Args } from "./protocol.ts";
 import { createNet } from "./net.ts";
-import { createNodeChildProcess } from "./nodechild.ts";
+import type { LibOwner } from "./internals.ts";
+import { createNodeChildProcess, hasChildBinding, isOwnChild } from "./nodechild.ts";
 import { createNodeHttp, type NodeLib } from "./nodelib.ts";
 import { createTls } from "./tls.ts";
 import { createSvc, EV, FSOP, type Svc } from "./svc.ts";
 import type { Bridge } from "./guestfs.ts";
 
 export interface GuestNetDeps {
-	port: { post(msg: unknown, transfer?: Transferable[]): void; onMessage(cb: (msg: any) => void): void };
+	port: { post(msg: unknown, transfer?: Transferable[]): void; onMessage(cb: (msg: any) => void): void; arrived?(): readonly any[] };
 	bridge: Bridge;
 	/** The guest has the process and socket service (protocol version 3). */
 	available: boolean;
@@ -49,7 +50,7 @@ export function createGuestNet(d: GuestNetDeps) {
 	const need = (): Svc => {
 		if (!d.available) throw Object.assign(new Error("this needs a newer guest: its kwcmd has no process and socket service (protocol version 3): update the base image"), { code: "ERR_UNSUPPORTED_BUILTIN" });
 		if (!svc) {
-			svc = createSvc({ post: (data) => d.port.post({ t: "svc", data }, [data.buffer]), bridge: d.bridge, nextId: d.nextId });
+			svc = createSvc({ post: (data) => d.port.post({ t: "svc", data }, [data.buffer]), bridge: d.bridge, nextId: d.nextId, arrived: () => (d.port.arrived?.() ?? []).filter((m) => m.t === "svcev").map((m) => m.data) });
 			d.port.onMessage((m) => {
 				if (m.t === "svcev") svc!.onEvent(m.data);
 			});
@@ -78,7 +79,7 @@ export function createGuestNet(d: GuestNetDeps) {
 	// NODECOMPAT_CP=own in the environment (to compare the two).
 	const nodeCp = () => lazy("child_process:node", () => createNodeChildProcess((plat.nodeLib ?? plat.fsLib)!, {
 		svc: need(), hold: d.hold, Buffer: plat.require("buffer").Buffer, Duplex: plat.require("stream").Duplex,
-		nextTick: (fn) => d.process.nextTick(fn), process: d.process, cwd: d.cwd, unlink: d.unlink, writeFile: d.writeFile, net, timers: plat.require("timers"),
+		nextTick: (fn) => d.process.nextTick(fn), process: d.process, unlink: d.unlink, writeFile: d.writeFile, net, timers: plat.require("timers"),
 		...d.permission && { allowed: (file: string) => d.permission!.check("child", file), internal: d.permission.internal },
 	}));
 	const ownNode = () => !!(plat.nodeLib ?? plat.fsLib) && d.process.env.NODECOMPAT_CP !== "own";
@@ -89,7 +90,7 @@ export function createGuestNet(d: GuestNetDeps) {
 	}));
 
 	const tls = () => lazy("tls", () => plat.tls
-		? plat.tls({ fs: d.fs, spawn: (file, args, options) => (ownNode() ? nodeCp() : cp().module).spawn(file, args, options), env: () => d.process.env })
+		? plat.tls({ fs: d.fs, spawn: (file, args, options) => (ownNode() ? nodeCp().module : cp().module).spawn(file, args, options), env: () => d.process.env })
 		: createTls({ net: net(), host: plat.require("tls"), env: () => d.process.env }));
 	// Node's own http where the platform can run it; the one written here elsewhere, or with
 	// NODECOMPAT_HTTP=own in the environment (to compare the two).
@@ -104,7 +105,15 @@ export function createGuestNet(d: GuestNetDeps) {
 		});
 	});
 
+	/** Node's internal/child_process and its bindings, made when one is asked for. */
+	const childOwner: LibOwner = {
+		owns: (id) => ownNode() && isOwnChild(id),
+		get: (id) => nodeCp().owner.get(id),
+		binding: (name) => (ownNode() && hasChildBinding(name) ? nodeCp().owner.binding(name) : undefined),
+	};
+
 	return {
+		childOwner,
 		/** The process and socket service itself (nodemods.ts). */
 		svc: need,
 		/** The guest-network fetch to install as the global one. */
@@ -113,7 +122,7 @@ export function createGuestNet(d: GuestNetDeps) {
 			const m = node(name);
 			if (m) return m;
 			switch (name) {
-				case "child_process": return ownNode() ? nodeCp() : cp().module;
+				case "child_process": return ownNode() ? nodeCp().module : cp().module;
 				case "net": return net();
 				case "dns": return dns();
 				case "dns/promises": return dns().promises;
@@ -157,7 +166,7 @@ export function createGuestNet(d: GuestNetDeps) {
 		},
 		/** The same where the parent runs Node's own child_process, or is a real Node: over an inherited descriptor. */
 		forkChild(fd: number, serialization: string): void {
-			(node("child_process") ?? nodeCp())._forkChild(fd, serialization);
+			(node("child_process") ?? nodeCp().module)._forkChild(fd, serialization);
 		},
 	};
 }

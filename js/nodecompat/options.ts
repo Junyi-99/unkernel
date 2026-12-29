@@ -50,6 +50,8 @@ export interface ProgramOptions {
 	args: string[];
 	/** process.execArgv: the options as they were given. */
 	execArgv: string[];
+	/** V8's among them, with their values. */
+	engine: ReadonlyMap<string, boolean | string>;
 	/** What Node says about them on stderr. */
 	message: string;
 	/** Node does not take this command line: the program ends with 9. */
@@ -68,6 +70,8 @@ export interface OptionsDeps {
 	env: Record<string, string>;
 	/** A file by its name from the working directory; undefined: there is none. */
 	readFile(name: string): string | undefined;
+	/** Whether the engine has an option that Node has none of; where nobody can say, it is taken. */
+	isEngines?(name: string): boolean;
 	/** A worker thread of the program's: its options are those `argv` has. */
 	worker: boolean;
 }
@@ -102,7 +106,10 @@ function words(text: string): string[] {
 
 export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOptions {
 	const { lib, env } = d;
-	const given = new Map<string, Value>();
+	// They are read while the program runs, which can put its own functions in Map.prototype.
+	const { get } = Map.prototype;
+	const given = Object.assign(new Map<string, Value>(), { get });
+	const engine = new Map<string, boolean | string>();
 	let platform: any, table: Table | undefined;
 	const info = (): Table => {
 		if (table) return table;
@@ -148,9 +155,13 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 			const option = options.get(name);
 			if (inEnv && (!option || option.envVarSettings !== 0)) return notInEnv(original);
 			if (!negated) for (const other of IMPLIES[name] ?? []) given.set(other, true);
-			// One of V8's, which the platform's engine has been started without.
-			if (!option) {
+			// One of V8's (flags.ts).
+			if (!option || option.type === T.V8) {
+				engine.set(name, equals < 0 ? !negated : arg.slice(equals + 1));
 				given.set(name, !negated);
+			}
+			if (!option) {
+				if (!d.worker && d.isEngines?.(name) === false) return `bad option: ${arg}`;
 				continue;
 			}
 			const { type } = option;
@@ -182,7 +193,12 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 	function check(args: string[]): string | undefined {
 		const has = (name: string) => !!given.get(name);
 		const both = (a: string, b: string) => `either ${a} or ${b} can be used, not both`;
+		if (given.has("--use-largepages") && !["off", "on", "silent"].includes(given.get("--use-largepages") as string)) return "invalid value for --use-largepages";
+		// They make or start from an image of an engine's heap, which a worker cannot do.
+		for (const name of ["--build-snapshot", "--build-snapshot-config", "--snapshot-blob", "--build-sea"]) if (has(name)) return `${name} is not supported by nodecompat`;
 		if (has("--check") && has("[has_eval_string]")) return both("--check", "--eval");
+		if (has("--tls-min-v1.3") && has("--tls-max-v1.2")) return both("--tls-min-v1.3", "--tls-max-v1.2");
+		if (has("--use-openssl-ca") && has("--use-bundled-ca")) return both("--use-openssl-ca", "--use-bundled-ca");
 		if (has("--test")) {
 			const isolation = given.get("--test-isolation");
 			if (isolation !== undefined && isolation !== "none" && isolation !== "process") return "invalid value for --test-isolation";
@@ -198,6 +214,12 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 		}
 		return undefined;
 	}
+
+	/** The variables that stand for an option (HandleEnvOptions() of node_options.cc). */
+	const fromEnv = (): void => {
+		for (const name of ["--pending-deprecation", "--preserve-symlinks", "--preserve-symlinks-main"]) if (env[`NODE_${name.slice(2).replaceAll("-", "_").toUpperCase()}`] === "1") given.set(name, true);
+		if (env.NODE_REDIRECT_WARNINGS && !given.get("--redirect-warnings")) given.set("--redirect-warnings", env.NODE_REDIRECT_WARNINGS);
+	};
 
 	let message = "";
 	/** The options an --env-file or a --config-file among those of the command line has. */
@@ -262,6 +284,7 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 	if (!error && lib && (nodeOptions || more)) {
 		// Once more, in the order they count: the last wins.
 		given.clear();
+		engine.clear();
 		info();
 		if (!inherited.has("NODE_OPTIONS")) error = parse([...(more?.config ?? [])], true);
 		try {
@@ -274,6 +297,7 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 	const taken = line.slice(0, line.length - args.length);
 	if (taken.at(-1) === "--") taken.pop();
 	error ??= check(args);
+	fromEnv();
 	if (error) message += `node: ${error}\n`;
 
 	const values = (): Record<string, Value> => {
@@ -293,7 +317,7 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 	};
 	let all: Record<string, Value> | undefined;
 	return {
-		args, execArgv: taken, message, failed: !!error,
+		args, execArgv: taken, engine, message, failed: !!error,
 		given: (name) => given.get(name),
 		option: (name) => (all ??= values())[name],
 		binding() {

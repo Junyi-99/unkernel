@@ -15,6 +15,7 @@
 // in; an asynchronous one is answered by a message.
 
 import type { HostCommand, HostCommandContext } from "../core/commands.ts";
+import type { EngineNeeds } from "./flags.ts";
 import { gather } from "./protocol.ts";
 import type { InitMessage } from "./runtime.ts";
 
@@ -29,7 +30,8 @@ export interface WorkerHandle {
 }
 
 export interface NodeCommandOptions {
-	spawn(): WorkerHandle;
+	/** `needs`: what the program's options ask of its worker (flags.ts); any will do without. */
+	spawn(needs?: EngineNeeds): WorkerHandle;
 }
 
 /** Bytes of one answer the worker's blocking channel holds; a bigger answer takes a second buffer. */
@@ -46,7 +48,7 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 	const sab = new SharedArrayBuffer(16 + CHANNEL);
 	const ctl = new Int32Array(sab, 0, 4);
 	const stash = new Map<number, Uint8Array>();
-	const w = opts.spawn();
+	let w = opts.spawn();
 	const out = ctx.stdout.getWriter();
 	const err = ctx.stderr.getWriter();
 	const stdin = ctx.stdin.getReader();
@@ -90,16 +92,28 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 
 		ctx.signal.addEventListener("abort", () => end(143));
 
-		w.onError((e) => {
-			err.write(`${e.stack ?? e.message}\n`).catch(swallow);
-			end(1);
-		});
-		w.onExit((c) => {
-			// Messages the worker posted before it ended are delivered first, but a turn later.
-			setTimeout(() => end(code ?? c ?? 0), 0);
-		});
-		w.onMessage((m) => {
+		const attach = (mine: WorkerHandle): void => {
+			mine.onError((e) => {
+				if (mine !== w) return;
+				err.write(`${e.stack ?? e.message}\n`).catch(swallow);
+				end(1);
+			});
+			mine.onExit((c) => {
+				// Messages the worker posted before it ended are delivered first, but a turn later.
+				if (mine === w) setTimeout(() => end(code ?? c ?? 0), 0);
+			});
+			mine.onMessage((m) => { if (mine === w) take(m); });
+		};
+		const take = (m: any): void => {
 			switch (m.t) {
+				case "again": {
+					// The options ask for another kind of worker (flags.ts): it starts over there.
+					const was = w;
+					attach((w = opts.spawn(m.needs)));
+					was.terminate();
+					w.post({ ...init, again: true });
+					break;
+				}
 				case "fs": {
 					if (m.sync) fsCall(m.op, m.args).then((a) => answer(m.id, a.errno, a.data), () => answer(m.id, EIO, new Uint8Array(0)));
 					else request(m.id, m.op, m.args);
@@ -142,6 +156,10 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 					// Process and socket service (svc.ts): the payloads are carried, not looked at.
 					ctx.svc?.send(m.data).catch(swallow);
 					break;
+				case "outfd":
+					// stdio.ts: in order with the "fs" requests. It hears of failures only.
+					fsCall(m.op, m.args).then((a) => { if (a.errno) w.post({ t: "outerr", fd: m.fd, errno: a.errno }); }, swallow);
+					break;
 				case "out":
 					(m.fd === 2 ? err : out).write(m.data).catch(swallow);
 					break;
@@ -152,13 +170,14 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 					code = m.code;
 					break;
 			}
-		});
+		};
 
 		ctx.svc?.onEvent((data) => w.post({ t: "svcev", data }));
 		const init: InitMessage = {
-			t: "init", argv: [...ctx.args], env: { ...ctx.env }, cwd: ctx.cwd, pid: ctx.pid, uid: ctx.uid, gid: ctx.gid,
-			isTTY: { ...ctx.isTTY }, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, ids: new SharedArrayBuffer(8),
+			t: "init", argv: [...ctx.args], argv0: ctx.argv0, env: { ...ctx.env }, cwd: ctx.cwd, pid: ctx.pid, uid: ctx.uid, gid: ctx.gid,
+			isTTY: { ...ctx.isTTY }, stdioTypes: ctx.stdioTypes, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, ids: new SharedArrayBuffer(8),
 		};
+		attach(w);
 		w.post(init);
 	});
 }

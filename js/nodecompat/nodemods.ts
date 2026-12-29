@@ -7,12 +7,15 @@
 // is compiled here too if a spec says so, or else the platform's. Each file in
 // modules/ describes one such module or a few that belong together.
 
+import type { LibOwner } from "./internals.ts";
 import type { NodeLib } from "./nodelib.ts";
 import type { Permission } from "./permission.ts";
 import type { Svc } from "./svc.ts";
 
 export interface ModuleDeps {
 	lib: NodeLib;
+	/** Node's internal/fs on the guest and the binding under it (nodefs.ts). */
+	guestFs?: { internal(id: string): any; binding: any };
 	/** A public built-in module as the program sees it. */
 	builtin(name: string): any;
 	/** The program's process. */
@@ -30,6 +33,12 @@ export interface ModuleDeps {
 	hold(d: number): void;
 	/** The guest's process and socket service; throws where the guest has none. */
 	svc(): Svc;
+	/** The bindings of the guest's process, and node:tty (processbinding.ts, stdio.ts). */
+	system(): { binding(name: string): unknown; tty(): unknown };
+	/** The process as the program is started. */
+	atStart: { arch: string; platform: string; version: string };
+	/** The other loaders with modules and bindings of their own (nodefs.ts, nodechild.ts). */
+	others: readonly LibOwner[];
 	/** internalBinding("permission"), in a program started with --permission. */
 	permission: Permission | undefined;
 	/** internalBinding("trace_events") for the program (traceevents.ts). */
@@ -68,32 +77,42 @@ export function createNodeModules(d: ModuleDeps, specs: readonly ModuleSpec[]) {
 	const unloaded = new Map(specs.flatMap((s) => Object.entries(s.unloaded ?? {})));
 	const bindings = new Map<string, unknown>();
 
-	const internalBinding = (name: string): any => {
+	const ownBinding = (name: string): unknown => {
 		if (!bindings.has(name)) {
 			let b: unknown;
-			for (const s of specs) if ((b = s.binding?.(name, d, load, internalBinding)) !== undefined) break;
-			bindings.set(name, b ?? (name === "options" ? d.optionsBinding() : d.lib.internalBinding(name)));
+			specs.some((s) => (b = s.binding?.(name, d, load, internalBinding)) !== undefined); // no iterator: a program may have taken Array's away
+			bindings.set(name, b ?? (name === "options" ? d.optionsBinding() : undefined));
 		}
 		return bindings.get(name);
 	};
-	const isCompiled = (id: string) => id === "internal/options" || specs.some((s) => s.compiled.test(id));
+	const internalBinding = (name: string): any => {
+		const b = ownBinding(name);
+		if (b !== undefined) return b;
+		const other = d.others.find((o) => o.binding?.(name) !== undefined);
+		return other ? other.binding!(name) : d.lib.internalBinding(name);
+	};
+	// While the program runs, which can put its own exec() in RegExp.prototype.
+	const { RegExpPrototypeExec: exec } = d.lib.primordials as { RegExpPrototypeExec(re: RegExp, s: string): unknown };
+	const isCompiled = (id: string) => id === "internal/options" || specs.some((s) => exec(s.compiled, id));
 	const load = (id: string): any => (!cache.has(id) && unloaded.get(id)) || require(id);
 	function require(id: string): any {
-		id = id.replace(/^node:/, "");
+		if (id.startsWith("node:")) id = id.slice(5);
+		let m = cache.get(id);
+		if (m) return m.exports;
 		const r = replaced.get(id);
 		if (r) {
 			if (!own.has(id)) own.set(id, r());
 			return own.get(id);
 		}
-		if (!isCompiled(id)) return (id.startsWith("internal/") ? undefined : d.builtin(id)) ?? d.lib.require(id);
-		let m = cache.get(id);
-		if (m) return m.exports;
+		if (!isCompiled(id)) return (id.startsWith("internal/") ? d.others.find((o) => o.owns(id))?.get(id) : d.builtin(id)) ?? d.lib.require(id);
 		m = { exports: {} };
 		cache.set(id, m);
 		try {
 			const fn = d.lib.compile(d.lib.source(id), ["exports", "require", "module", "process", "internalBinding", "primordials"], `node:${id}`);
-			fn(m.exports, load, m, d.process, internalBinding, d.lib.primordials);
-			for (const s of specs) s.started?.[id]?.(m.exports, d);
+			// Node reads what this one tells of the process before the program can change it.
+			const process = id === "internal/process/per_thread" ? Object.create(d.process, Object.getOwnPropertyDescriptors(d.atStart)) : d.process;
+			fn(m.exports, load, m, process, internalBinding, d.lib.primordials);
+			specs.forEach((s) => s.started?.[id]?.(m.exports, d));
 		} catch (e) {
 			cache.delete(id);
 			throw e;
@@ -105,5 +124,10 @@ export function createNodeModules(d: ModuleDeps, specs: readonly ModuleSpec[]) {
 		replaced.set(id, () => make(before?.()));
 	}
 
-	return { names, load: require, internalBinding, get: (name: string): any => (names.has(name) ? require(name) : undefined) };
+	return {
+		names, load: require, internalBinding,
+		get: (name: string): any => (names.has(name) ? require(name) : undefined),
+		/** What the program gets of these with --expose-internals (internals.ts). */
+		owner: { owns: isCompiled, get: require, binding: ownBinding } satisfies LibOwner,
+	};
 }

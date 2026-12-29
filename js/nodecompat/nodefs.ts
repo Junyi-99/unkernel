@@ -8,6 +8,7 @@
 // platform's own.
 
 import { createFsBinding, FS_CONSTANTS, uvError, type FsBindingDeps } from "./fsbinding.ts";
+import { programUtil } from "./libutil.ts";
 import type { NodeLib } from "./nodelib.ts";
 
 /**
@@ -18,7 +19,7 @@ export const FS_COMPILED = /^(fs|fs\/promises|path|internal\/fs\/.+|internal\/st
 
 const ERRNOS = { EPERM: 1, ENOENT: 2, EBADF: 9, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ENOSPC: 28, ENOSYS: 38 };
 
-export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "checkMode"> & {
+export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "checkMode" | "dropped"> & {
 	process: any;
 	option(name: string): any;
 	/** Puts more around the functions of the bindings: what a thread has open (workers.ts), permissions (permission.ts). */
@@ -27,8 +28,16 @@ export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "c
 	permission?: () => unknown;
 }) {
 	const validate = (value: unknown, name: string, max?: number) => (lib.require("internal/validators") as any).validateInt32(value, name, 0, max);
+	let told = false;
 	const binding = createFsBinding({
 		...d,
+		dropped(fd) {
+			d.process.emitWarning(`Closing file descriptor ${fd} on garbage collection`);
+			if (told) return;
+			told = true;
+			d.process.emitWarning("Closing a FileHandle object on garbage collection is deprecated. Please close FileHandle objects explicitly using FileHandle.prototype.close(). "
+				+ "In the future, an error will be thrown if a file descriptor is closed during garbage collection.", "DeprecationWarning", "DEP0137");
+		},
 		checkFd: (fd) => validate(fd, "fd"),
 		checkMode: (mode) => {
 			if (mode === undefined || mode === null) return 0;
@@ -70,32 +79,7 @@ export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "c
 		// Only what is on when given: the table of all options would be made for this at each start.
 		"internal/options": () => ({ ...lib.require("internal/options") as object, getOptionValue: d.option }),
 		// Deprecation warnings go to the program's process, not the platform's.
-		"internal/util": () => {
-			const util = lib.require("internal/util") as any;
-			const deprecate = (fn: Function, message: string, code?: string) => {
-				let warned = false;
-				return function (this: unknown, ...args: unknown[]) {
-					if (!warned) {
-						warned = true;
-						d.process.emitWarning(message, "DeprecationWarning", code);
-					}
-					return Reflect.apply(fn, this, args);
-				};
-			};
-			// The platform's would require the platform's modules: fs's opendir, from its own files.
-			const defineLazyProperties = (target: object, id: string, keys: string[], enumerable = true) => {
-				for (const key of keys) {
-					let value: unknown, known = false;
-					Object.defineProperty(target, key, {
-						enumerable, configurable: true,
-						get: () => (known ? value : ((known = true), (value = require(id)[key]))),
-						set: (v) => ((known = true), (value = v)),
-					});
-				}
-			};
-			const own = { deprecate, defineLazyProperties };
-			return Object.defineProperties(own, Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(util)).filter(([k]) => !Object.hasOwn(own, k))));
-		},
+		"internal/util": () => programUtil(lib, { process: d.process, require, internalBinding }),
 		// The errors of libuv: where the platform has no libuv, with the guest's names.
 		"internal/errors": () => {
 			const errors = lib.require("internal/errors") as any;
@@ -136,5 +120,14 @@ export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "c
 	};
 
 	const fs = require("fs");
-	return { fs, promises: require("fs/promises"), binding: binding.fs as any, dir: binding.fsDir as any, internal: require };
+	return {
+		fs, promises: require("fs/promises"), binding: binding.fs as any, dir: binding.fsDir as any, internal: require,
+		/** For the other loaders and the program (internals.ts). */
+		owner: {
+			owns: (id: string) => id.startsWith("internal/") && FS_COMPILED.test(id),
+			get: require,
+			binding: (name: string) => (/^fs($|_)/.test(name) ? internalBinding(name) : undefined),
+		},
+		createBlobFromFilePath: (path: string, options?: object) => require("internal/blob").createBlobFromFilePath(path, options),
+	};
 }

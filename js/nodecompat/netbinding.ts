@@ -11,11 +11,13 @@
 // Native code (TLS, HTTP/2) reads and writes native streams: nativeStream()
 // makes one of such a handle.
 
+import { asFromLoop } from "./nativecalls.ts";
+import { uvErrno } from "./processbinding.ts";
 import { Args } from "./protocol.ts";
 import type { ModuleDeps } from "./nodemods.ts";
-import { ERRNAMES, EV, FSOP, i32, readAddr, SVCOP, u32, type Addr, type ChanHandler, type Svc } from "./svc.ts";
+import { EV, FSOP, i32, readAddr, SVCOP, u32, type Addr, type ChanHandler, type Svc } from "./svc.ts";
 
-const E = { ENOENT: 2, EBADF: 9, EACCES: 13, EINVAL: 22, EPIPE: 32, EAFNOSUPPORT: 97, EADDRINUSE: 98, ENOTCONN: 107, ECANCELED: 125 };
+const E = { ENOENT: 2, EBADF: 9, EACCES: 13, EINVAL: 22, EPIPE: 32, ENAMETOOLONG: 36, EAFNOSUPPORT: 97, EADDRINUSE: 98, ENOTCONN: 107, ECANCELED: 125 };
 const UV_EOF = -4095;
 /** Credit the guest has for reading, renewed when half of it is used. */
 const GRANT = 128 * 1024;
@@ -25,15 +27,6 @@ const WINDOW = 256 * 1024;
 const OPT = { KEEPALIVE: 1, SET_TOS: 2, GET_TOS: 3 } as const;
 /** libuv's names of what a file descriptor can be, in the order of UDPFD's answer. */
 const FD_TYPES = ["TCP", "TTY", "UDP", "FILE", "PIPE", "UNKNOWN", "INVALID"];
-
-/** An errno of the guest's as the platform's libuv has it: Node's errors are made with the platform's names for them. */
-export function uvErrno(d: ModuleDeps): (errno: number) => number {
-	const uv = d.lib.internalBinding("uv") as Record<string, number>;
-	return (errno) => {
-		const name = ERRNAMES[errno]?.[0];
-		return (name && uv[`UV_${name}`]) || -errno || 0;
-	};
-}
 
 /** What came from the guest and is not with the program yet: bytes (and a socket that came with them), or the status that ends reading. */
 interface Incoming {
@@ -49,13 +42,27 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 	const { AsyncResource } = d.builtin("async_hooks") as typeof import("node:async_hooks");
 	const { setImmediate } = d.builtin("timers") as typeof import("node:timers");
 	const { owner_symbol } = (d.lib.require("internal/async_hooks") as any).symbols as { owner_symbol: symbol };
-	const uv = uvErrno(d);
+	const uv = uvErrno(d.lib);
+	/** Of an error of a socket: one of getaddrinfo()'s, or a path that is too long, is a bad argument (as in libuv). */
+	const uvSocket = (errno: number): number => uv(errno >= 1000 || errno === E.ENAMETOOLONG ? E.EINVAL : errno);
+	const { Signal } = d.lib.internalBinding("signal_wrap") as any;
+	/** Call back in the last phase of the loop, after all of setImmediate()'s, when handles of the platform's are closed too: one is. */
+	const atClosing = (cb: () => void): void => new Signal().close(cb);
 	// The platform's own array and request classes: native streams, which the same lib/ code handles, use them too.
 	const streams = d.lib.internalBinding("stream_wrap") as any;
 	const { WriteWrap, streamBaseState: state, kReadBytesOrError, kArrayBufferOffset, kBytesWritten, kLastWriteWasAsync, kLastWriteErr } = streams;
 	type Scope = InstanceType<typeof AsyncResource>;
-	/** The guest has said that it has no IPv6: not asked again. */
-	let noIPv6 = false;
+	let noIPv6: boolean | undefined;
+	/** Whether the guest has no IPv6, asked once: a socket of that family fails at once then. */
+	const lacksIPv6 = (): boolean => {
+		if (noIPv6 !== undefined) return noIPv6;
+		const svc = d.svc();
+		const id = svc.alloc({ event() {} });
+		const { errno } = svc.bind(id, 0, "::", 0, 0);
+		if (errno) svc.forget(id);
+		else svc.free(id);
+		return (noIPv6 = errno === E.EAFNOSUPPORT);
+	};
 
 	const nameTo = (a: Addr | undefined, out: Record<string, unknown>): number => {
 		if (!a?.family) return uv(E.ENOTCONN);
@@ -110,6 +117,7 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		#closed = false;
 		/** Why bind() failed, which libuv tells only later. */
 		#delayed = 0;
+		#wanted: { address: string; flags: number } | undefined;
 		#ref = true;
 		#held = false;
 		#connecting: { req: any; scope: Scope } | undefined;
@@ -139,7 +147,16 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		}
 
 		/** The channel, to send its socket to another process; 0: none. */
-		get id(): number { return this.#id; }
+		get id(): number {
+			// One whose port was taken is a socket all the same: who gets it finds that the port is not the one asked for.
+			if (this.#delayed && !this.#closed) {
+				const { address, flags } = this.#wanted!;
+				const errno = this.#delayed;
+				this.#delayed = 0;
+				if (this.bindTo(0, address, 0, flags)) this.#delayed = errno;
+			}
+			return this.#id;
+		}
 		#channel(): Svc {
 			const svc = d.svc();
 			if (!this.#id) this.#id = svc.alloc(this);
@@ -215,8 +232,8 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 			this.#id = this.#inflight = 0;
 			for (const { handle } of this.#incoming.splice(0)) (handle as LibuvStreamWrap | undefined)?.close();
 			this.#hold();
-			// libuv calls back in the last phase of its loop, first for the requests this cancels.
-			setImmediate(() => {
+			// First for the requests this cancels.
+			atClosing(() => {
 				const calls: Array<() => void> = [];
 				const cancel = (done: (status: number) => void) => calls.push(() => done(uv(E.ECANCELED)));
 				if (this.#connecting) cancel(this.#connected());
@@ -249,9 +266,10 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 			this.#forget();
 			if (kind === 0 && r.errno === E.EADDRINUSE) {
 				this.#delayed = r.errno;
+				this.#wanted = { address, flags };
 				return 0;
 			}
-			return uv(r.errno >= 1000 ? E.EINVAL : r.errno);
+			return uvSocket(r.errno);
 		}
 		listen(backlog: number): number {
 			if (this.#delayed) return uv(this.#delayed);
@@ -349,7 +367,7 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 			return 0;
 		}
 		/** Something came that nobody has asked for yet. */
-		hasPendingRead(): boolean { return this.#incoming.length > 0; }
+		hasPendingRead(): boolean { return this.#incoming.length > 0 || (!!this.#id && d.svc().arrived(this.#id)); }
 		useUserBuffer(buffer: Uint8Array): void { this.#userBuffer = buffer; }
 		#want(): void {
 			if (this.#over || !this.#id || this.#stdio === 0 || this.#credit >= GRANT / 2) return;
@@ -564,7 +582,7 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 				case EV.CONNERR: {
 					const errno = i32(p);
 					this.#forget();
-					if (this.#connecting) this.#connected()(uv(errno >= 1000 ? E.EINVAL : errno));
+					if (this.#connecting) this.#connected()(uvSocket(errno));
 					break;
 				}
 				case EV.ACCEPTED: {
@@ -591,9 +609,12 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		static native(handle: LibuvStreamWrap, failed: (status: number) => void): any {
 			const { JSStream } = d.lib.internalBinding("js_stream") as any;
 			const js = new JSStream();
-			// Not before the native code that asked has returned.
-			const later = (finish: (status: number) => void) => (status: number) => void setImmediate(finish, status);
+			// Not before the native code that asked has returned, but before anything else comes from the guest: until then
+			// TLS holds back what it has to write, and a shutdown() would leave that behind.
+			const later = (finish: (status: number) => void) => (status: number) => void d.process.nextTick(finish, status);
 			js.isClosing = () => handle.#closed;
+			// When the native code has let go of it, or is gone: the program reads again. (Without this Node aborts.)
+			js.onread = (buffer?: ArrayBufferLike) => handle.onread && handle.#scope.runInAsyncScope(handle.onread, handle, buffer);
 			js.onreadstart = () => handle.readStart();
 			js.onreadstop = () => handle.readStop();
 			js.onwrite = (req: any, buffers: Uint8Array[]) => {
@@ -608,9 +629,9 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 				return 0;
 			};
 			handle.#reader = {
-				data: (data) => js.readBuffer(data),
+				data: asFromLoop((data) => js.readBuffer(data)),
 				end(status) {
-					if (status === UV_EOF) return js.emitEOF();
+					if (status === UV_EOF) return asFromLoop(() => js.emitEOF())();
 					state[kReadBytesOrError] = status;
 					failed(status);
 				},
@@ -627,12 +648,10 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		}
 		bind(address: string, port: number, flags = 0): number { return this.bindTo(0, address, port, flags); }
 		bind6(address: string, port: number, flags = 0): number {
-			const e = noIPv6 ? uv(E.EAFNOSUPPORT) : this.bindTo(0, address, port, flags);
-			if (e === uv(E.EAFNOSUPPORT)) noIPv6 = true;
-			return e;
+			return lacksIPv6() ? uv(E.EAFNOSUPPORT) : this.bindTo(0, address, port, flags);
 		}
 		connect(req: unknown, address: string, port: number): number { return this.connectTo("TCPCONNECTWRAP", req, 0, address, port); }
-		connect6(req: unknown, address: string, port: number): number { return noIPv6 ? uv(E.EAFNOSUPPORT) : this.connect(req, address, port); }
+		connect6(req: unknown, address: string, port: number): number { return lacksIPv6() ? uv(E.EAFNOSUPPORT) : this.connect(req, address, port); }
 		getsockname(out: Record<string, unknown>): number { return this.name("local", out); }
 		getpeername(out: Record<string, unknown>): number { return this.name("remote", out); }
 		/** Seconds, as libuv's uv_tcp_keepalive_ex(), whose defaults for the last two these are. */

@@ -93,12 +93,18 @@ them).
   client. `http-serve.js` is a server for the guest's own tools:
   `node http-serve.js 3 & wget -qO- http://127.0.0.1:3000/hi`.
   `http-lat.js`: the latency of one round trip (not diffed).
+- `internals.js`: `--expose-internals`, V8's options (`flags.ts` says which
+  count, and what they do to other programs), vm modules, heap snapshots
+  (says ok or throws, not diffed).
 - `net-tls.js`: https and tls with a certificate (`CERT_DIR` holds
   `key.pem` and `cert.pem`; skipped without), and with `EXTERNAL=1` fetch,
   `https.get` and `dns.lookup` against example.com.
 
 Differences from Node that the diffs show or hide:
 
+- Startup snapshots (`--build-snapshot`, `--snapshot-blob`) are refused with
+  exit code 9, and `v8.setHeapSnapshotNearHeapLimit()` throws. There is no
+  `ShadowRealm`: its module loader would read the host's files.
 - A server that listens without a host gets `0.0.0.0` (`family: "IPv4"`),
   because the guest kernel has no IPv6; Node gives `::`.
 - `child_process` is Node's own lib (`nodechild.ts`; `NODECOMPAT_CP=own`
@@ -114,7 +120,9 @@ Differences from Node that the diffs show or hide:
 - Name lookup (`getaddrinfo`) blocks kwcmd while it runs, so a slow resolver
   delays other connections of the same program. `dns` has lookup and
   resolve4/resolve6 (answered by lookup, no TTL); other record types fail
-  with ENOTIMP. `http2`, `cluster` stay refused.
+  with ENOTIMP.
+- `http2` is Node's own over the platform's nghttp2 (`modules/http2.ts`);
+  refused in the browser, which has none.
 - `http` is a port of the HTTP/1.1 parts (`http.ts`), not Node's llhttp:
   no `insecureHTTPParser`, header-timeout limits or HTTP/2; trailers sent
   by a client are not supported. `tls` and `https` use the platform's TLS

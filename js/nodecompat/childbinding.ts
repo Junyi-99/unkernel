@@ -17,7 +17,6 @@ export interface ChildBindingDeps {
 	Duplex: typeof import("node:stream").Duplex;
 	nextTick(fn: () => void): void;
 	process: any;
-	cwd(): string;
 	unlink(path: string): void;
 	/** Write a guest file (input too big for a request goes through one). */
 	writeFile(path: string, data: Uint8Array): void;
@@ -237,6 +236,13 @@ export function createChildBinding(d: ChildBindingDeps) {
 	const pipeWrap = { Pipe, PipeConnectWrap: class PipeConnectWrap {}, constants: { SOCKET: 0, SERVER: 1, IPC: 2, UV_READABLE: 1, UV_WRITABLE: 2 } };
 
 	// -- process_wrap ------------------------------------------------------------------
+	// The environment variables of the program (not the platform's), when `env` is not given.
+	const getEnvPairs = (): string[] => Object.entries(d.process.env as Record<string, unknown>).filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${v}`);
+	/** As a child gets it; without `pairs` it is this process's. (Without a cwd it is this process's too: kwcmd's own.) */
+	const environment = (pairs = getEnvPairs()): Record<string, string> => Object.fromEntries(pairs.map((kv) => {
+		const i = kv.indexOf("=");
+		return i < 0 ? [kv, ""] : [kv.slice(0, i), kv.slice(i + 1)];
+	}));
 	const processConstants = { kProcessFlagDetached: 1, kProcessFlagWindowsHide: 2, kProcessFlagWindowsVerbatimArguments: 4 };
 
 	class Process implements ChanHandler {
@@ -251,11 +257,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 
 		spawn(file: string, args: string[], cwd: string | undefined, envPairs: string[] | undefined, stdio: StdioEntry[], flags: number, uid?: number, gid?: number): number {
 			d.allowed?.(file);
-			const env: Record<string, string> = {};
-			for (const kv of envPairs ?? []) {
-				const i = kv.indexOf("=");
-				env[i < 0 ? kv : kv.slice(0, i)] = i < 0 ? "" : kv.slice(i + 1);
-			}
+			const env = environment(envPairs);
 			if (!d.Pipe) {
 				// Node's own variables for its IPC: the guest's node (this runtime) is told the path instead.
 				delete env.NODE_CHANNEL_FD;
@@ -318,9 +320,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 				relays.push([relay, src, i]);
 			}
 			if (ipc) env.NODE_UNKERNEL_IPC = ipc.listen();
-			let dir = cwd ?? d.cwd();
-			if (!dir.startsWith("/")) dir = `${d.cwd()}/${dir}`;
-			const spec: SpawnSpec = { file, args, env, cwd: dir, detached: !!(flags & processConstants.kProcessFlagDetached), uid, gid, stdio: kinds, fds };
+			const spec: SpawnSpec = { file, args, env, cwd, detached: !!(flags & processConstants.kProcessFlagDetached), uid, gid, stdio: kinds, fds };
 			this.#id = svc.alloc(this);
 			const r = svc.spawn(this.#id, spec);
 			for (const fd of ends) svc.closeFd(fd);
@@ -411,8 +411,6 @@ export function createChildBinding(d: ChildBindingDeps) {
 			return this.#ref && this.#held;
 		}
 	}
-	// The environment variables of the program (not the platform's), when `env` is not given.
-	const getEnvPairs = (): string[] => Object.entries(d.process.env as Record<string, unknown>).filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${v}`);
 	const processWrap = { Process, constants: processConstants, getEnvPairs };
 
 	// -- spawn_sync ---------------------------------------------------------------------
@@ -420,11 +418,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 	const spawnSync = {
 		spawn(o: { file: string; args: string[]; cwd?: string; envPairs?: string[]; stdio?: StdioEntry[]; timeout?: number; maxBuffer?: number; killSignal?: number; detached?: boolean; uid?: number; gid?: number }) {
 			d.allowed?.(o.file);
-			const env: Record<string, string> = {};
-			for (const kv of o.envPairs ?? []) {
-				const i = kv.indexOf("=");
-				env[i < 0 ? kv : kv.slice(0, i)] = i < 0 ? "" : kv.slice(i + 1);
-			}
+			const env = environment(o.envPairs);
 			const stdio = o.stdio ?? [{ type: "pipe" }, { type: "pipe" }, { type: "pipe" }];
 			const kinds: [number, number, number] = [0, 0, 0];
 			const fds: Array<[number, number]> = [];
@@ -444,8 +438,6 @@ export function createChildBinding(d: ChildBindingDeps) {
 					}
 				}
 			}
-			let dir = o.cwd ?? d.cwd();
-			if (!dir.startsWith("/")) dir = `${d.cwd()}/${dir}`;
 			// Input that does not fit a request becomes the child's stdin file.
 			let inputFile: string | undefined;
 			if (input && input.length > 32 * 1024 && kinds[0] === 1) {
@@ -455,7 +447,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 			let r: ReturnType<Svc["spawnSync"]>;
 			try {
 				r = svc.spawnSync(
-					{ file: o.file, args: o.args, env, cwd: dir, detached: !!o.detached, uid: o.uid, gid: o.gid, stdio: kinds, fds },
+					{ file: o.file, args: o.args, env, cwd: o.cwd, detached: !!o.detached, uid: o.uid, gid: o.gid, stdio: kinds, fds },
 					{ timeout: o.timeout && o.timeout > 0 ? o.timeout : 0, killSignal: o.killSignal ?? 15, maxBuffer: !o.maxBuffer || o.maxBuffer === Infinity ? 0 : o.maxBuffer, input: inputFile ? undefined : input, inputFile },
 				);
 			} finally {
@@ -531,6 +523,6 @@ export function createChildBinding(d: ChildBindingDeps) {
 			return undefined;
 		},
 		/** `net`, for internal/child_process: it makes sockets over pipes and tells handles by class. */
-		net: { Socket: SocketFn, Server: class Server {} },
+		net: { Socket: SocketFn, Server: class Server {}, BoundSocket: class BoundSocket {} },
 	};
 }

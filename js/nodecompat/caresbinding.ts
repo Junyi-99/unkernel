@@ -2,11 +2,13 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // What Node's lib/dns.js gets from C++ (internalBinding 'cares_wrap',
 // src/cares_wrap.cc), on the guest: names are looked up by the guest's
-// getaddrinfo() and getnameinfo() (kwcmd.c LOOKUP, LOOKUPSERVICE).
+// getaddrinfo() and getnameinfo() (kwcmd.c LOOKUP, LOOKUPSERVICE), and
+// dns.Resolver asks name servers itself (dnsclient.ts).
 
+import { createChannelWrap } from "./dnsclient.ts";
 import { Args } from "./protocol.ts";
 import type { ModuleDeps } from "./nodemods.ts";
-import { uvErrno } from "./netbinding.ts";
+import { uvErrno } from "./processbinding.ts";
 import { FSOP, u32 } from "./svc.ts";
 
 /** getaddrinfo()'s errors to libuv's names of them. */
@@ -16,11 +18,11 @@ const EAI: Record<number, string> = {
 };
 const IPV4_FIRST = 1, IPV6_FIRST = 2;
 
-export function createCaresBinding(d: ModuleDeps) {
+export function createCaresBinding(d: ModuleDeps, require: (id: string) => any, internalBinding: (name: string) => any) {
 	const platform = d.lib.internalBinding("cares_wrap") as any;
 	const uv = d.lib.internalBinding("uv") as Record<string, number>;
 	const { AsyncResource } = d.builtin("async_hooks") as typeof import("node:async_hooks");
-	const errnoOf = uvErrno(d);
+	const errnoOf = uvErrno(d.lib);
 	const status = (errno: number): number => (errno < 1000 ? errnoOf(errno) : uv[EAI[errno - 1000] ?? "UV_EAI_FAIL"]!);
 	const dec = new TextDecoder();
 
@@ -35,6 +37,8 @@ export function createCaresBinding(d: ModuleDeps) {
 		...platform,
 		// The guest's getaddrinfo() has Linux's.
 		AI_ADDRCONFIG: 0x20, AI_ALL: 0x10, AI_V4MAPPED: 0x08,
+		ChannelWrap: createChannelWrap(d, require, internalBinding),
+		QueryReqWrap: class QueryReqWrap {},
 		GetAddrInfoReqWrap: class GetAddrInfoReqWrap {},
 		GetNameInfoReqWrap: class GetNameInfoReqWrap {},
 		getaddrinfo(req: unknown, hostname: string, family: 0 | 4 | 6, flags: number, order: number): number {

@@ -114,7 +114,7 @@ export interface SpawnSpec {
 
 export function spawnArgs(a: Args, s: SpawnSpec): void {
 	a.str(s.file).u32(s.args.length);
-	for (const x of s.args) a.str(x);
+	for (const x of s.args) a.str(String(x)); // an argument may be a number: C++ makes them strings
 	const env = Object.entries(s.env);
 	a.u32(env.length);
 	for (const [k, v] of env) a.str(`${k}=${v}`);
@@ -186,6 +186,8 @@ export interface Svc {
 	lookup(host: string, family: 0 | 4 | 6, flags?: number): Promise<Array<{ address: string; family: 4 | 6 }> | { errno: number }>;
 	/** Called with each SVCEVT payload (runtime.ts routes the host's messages here). */
 	onEvent(data: Uint8Array): void;
+	/** Whether something of what channel `id` reads (or its end) has come that onEvent() has not been called with. */
+	arrived(id: number): boolean;
 }
 
 export interface SocketAnswer { errno: number; local?: Addr; remote?: Addr }
@@ -198,6 +200,8 @@ export interface SvcDeps {
 	bridge: Bridge;
 	/** A channel number nothing else of the program has, its worker threads included (workers.ts). */
 	nextId?(): number;
+	/** The payloads for onEvent() that have come and wait for the program to be done with what it does. */
+	arrived?(): readonly Uint8Array[];
 }
 
 export function createSvc(deps: SvcDeps): Svc {
@@ -323,6 +327,7 @@ export function createSvc(deps: SvcDeps): Svc {
 			}
 			return out;
 		},
+		arrived: (id) => !!deps.arrived?.().some((m) => u32(m) === id && (m[4] === EV.DATA || m[4] === EV.EOF || m[4] === EV.STREAMERR)),
 		onEvent(data) {
 			if (data.length < 5) return;
 			const dv = new DataView(data.buffer, data.byteOffset, data.length);

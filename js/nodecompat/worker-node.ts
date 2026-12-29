@@ -8,6 +8,7 @@ import { CHILD_COMPILED } from "./nodechild.ts";
 import { FS_COMPILED } from "./nodefs.ts";
 import { LIB_HTTP, type NodeLib } from "./nodelib.ts";
 import { run, type InitMessage, type Port } from "./runtime.ts";
+import type { MessagePort } from "node:worker_threads";
 import type { WorkerBoot } from "./workers.ts";
 
 // No static import of a node: builtin here (also not of node:module, node:process, node:vm or node:worker_threads):
@@ -16,7 +17,7 @@ import type { WorkerBoot } from "./workers.ts";
 const real = process;
 const { createRequire, registerHooks } = process.getBuiltinModule("node:module");
 const vm = process.getBuiltinModule("node:vm");
-const { parentPort, workerData } = process.getBuiltinModule("node:worker_threads");
+const { parentPort, receiveMessageOnPort, workerData } = process.getBuiltinModule("node:worker_threads");
 const entryUrl = new URL(import.meta.url);
 const port = parentPort!;
 // Using the constant makes Node warn (on the host's stderr, not the guest's) that it is experimental.
@@ -30,11 +31,35 @@ process.emitWarning = function (this: unknown, w: any, ...rest: any[]) {
 const defaultLoader = vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER;
 const require = createRequire(import.meta.url);
 
-const asPort = (p: { postMessage(m: unknown, t?: any): void; on(e: "message", cb: (m: any) => void): unknown; ref(): void; unref(): void }): Port => ({
-	post: (m, t) => p.postMessage(m, t as any),
-	onMessage: (cb) => p.on("message", cb),
-	ref: (on) => (on ? p.ref() : p.unref()),
-});
+function asPort(p: MessagePort): Port {
+	const listeners: Array<(m: any) => void> = [];
+	/** Taken from the port by arrived(). */
+	const early: unknown[] = [];
+	const tell = (m: unknown) => listeners.forEach((cb) => cb(m)); // no iterator: a program may have taken Array's away
+	const flush = () => {
+		try {
+			while (early.length) tell(early.shift());
+		} finally { // after an error of the program's too
+			if (early.length) setImmediate(flush);
+		}
+	};
+	return {
+		post: (m, t) => p.postMessage(m, t as any),
+		onMessage(cb) {
+			if (listeners.push(cb) > 1) return;
+			p.on("message", (m) => {
+				if (!early.length) return tell(m);
+				early.push(m);
+				flush();
+			});
+		},
+		ref: (on) => (on ? p.ref() : p.unref()),
+		arrived() {
+			for (let m; (m = receiveMessageOnPort(p));) if (early.push(m.message) === 1) setImmediate(flush);
+			return early;
+		},
+	};
+}
 
 // Node's own lib/ for nodelib.ts: its sources and internal modules, which node.ts makes reachable with
 // --expose-internals. Loaded here, before the runtime registers its ESM hooks, which would take these
@@ -109,6 +134,21 @@ function start(p: Port, init: InitMessage): void {
 			importEsm: (url) => import(url),
 			requireEsm: (file) => require(file),
 			process: real,
+			engine: {
+				isOption(name) {
+					// Only V8's own help knows. It is asked for an option Node has none of, which is rare.
+					const help: string = real.getBuiltinModule("node:child_process").spawnSync(real.execPath, ["--v8-options"], { encoding: "utf8", env: {}, maxBuffer: 1 << 24 }).stdout ?? "";
+					return !help.includes("\n  --expose-gc ") || help.includes(`\n  ${name} `) || (name.startsWith("--no") && help.includes(`\n  --${name.slice(4)} `));
+				},
+				heapLimit: () => real.getBuiltinModule("node:v8").getHeapStatistics().heap_size_limit / 2 ** 20,
+				gc() {
+					const v8 = real.getBuiltinModule("node:v8");
+					v8.setFlagsFromString("--expose-gc");
+					const gc = vm.runInNewContext("gc");
+					v8.setFlagsFromString("--no-expose-gc");
+					return gc;
+				},
+			},
 			// This thread's own: Node gives each worker a copy, or shares its parent's.
 			env(vars, worker) {
 				const env = real.env as Record<string, string>;

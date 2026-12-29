@@ -11,7 +11,7 @@ import { createCaresBinding } from "../caresbinding.ts";
 import { createChildBinding } from "../childbinding.ts";
 import { createNetBinding, type NetBinding } from "../netbinding.ts";
 import type { ModuleDeps, ModuleSpec } from "../nodemods.ts";
-import { createTlsBinding } from "../tlsbinding.ts";
+import { createTlsBinding, createTlsCryptoBinding } from "../tlsbinding.ts";
 
 const bindings = new WeakMap<ModuleDeps, NetBinding>();
 /** The sockets' binding of a program, also for other modules that need native streams of them (nativeStream()). */
@@ -19,6 +19,26 @@ export function netBinding(d: ModuleDeps, require: (id: string) => any, internal
 	let b = bindings.get(d);
 	if (!b) bindings.set(d, (b = createNetBinding(d, require, internalBinding)));
 	return b;
+}
+
+/** internalBinding 'http_parser': the platform's, on the guest's sockets, and with the program's --max-http-header-size where a server or client has no limit of its own. */
+function createHttpBinding(d: ModuleDeps, guest: NetBinding): unknown {
+	const { JSStream } = d.lib.internalBinding("js_stream") as any;
+	const { TLSWrap } = d.lib.internalBinding("tls_wrap") as any;
+	const native = d.lib.internalBinding("http_parser") as any;
+	const limit = d.option("--max-http-header-size");
+	class HTTPParser extends native.HTTPParser {
+		initialize(type: number, resource: object, maxHeaderSize?: number, ...rest: unknown[]): void {
+			super.initialize(type, resource, maxHeaderSize || limit, ...rest);
+		}
+		/** Read from a stream itself. (Node aborts, here with the machine, on what is not a native one.) */
+		consume(handle: any): void {
+			if (handle instanceof guest.LibuvStreamWrap) super.consume(guest.nativeStream(handle, () => handle.onread?.()));
+			else if (handle instanceof JSStream || handle instanceof TLSWrap) super.consume(handle);
+			else throw new TypeError("not a stream the HTTP parser can read");
+		}
+	}
+	return { ...native, HTTPParser };
 }
 
 export const net: ModuleSpec = {
@@ -46,12 +66,14 @@ export const net: ModuleSpec = {
 			case "pipe_wrap":
 			case "stream_wrap": return netBinding(d, require, internalBinding)[name];
 			case "tls_wrap": return createTlsBinding(d, netBinding(d, require, internalBinding));
-			case "cares_wrap": return createCaresBinding(d);
+			case "crypto": return createTlsCryptoBinding(d);
+			case "http_parser": return createHttpBinding(d, netBinding(d, require, internalBinding));
+			case "cares_wrap": return createCaresBinding(d, require, internalBinding);
 			case "process_wrap":
 			case "spawn_sync": {
 				const fs = d.builtin("fs"), guest = netBinding(d, require, internalBinding);
 				const child = createChildBinding({
-					get svc() { return d.svc(); }, hold: d.hold, Buffer: d.builtin("buffer").Buffer, Duplex: d.builtin("stream").Duplex, nextTick: d.process.nextTick, process: d.process, cwd: d.cwd,
+					get svc() { return d.svc(); }, hold: d.hold, Buffer: d.builtin("buffer").Buffer, Duplex: d.builtin("stream").Duplex, nextTick: d.process.nextTick, process: d.process,
 					unlink: (path) => { try { fs.unlinkSync(path); } catch { /* gone already */ } }, writeFile: (path, data) => fs.writeFileSync(path, data),
 					net: () => require("net"), allowed: d.permission && ((file) => d.permission!.check("child", file)), Pipe: guest.Pipe, uv: guest.uv,
 				});

@@ -34,9 +34,14 @@
  *   guest -> host  10 ARG    one argument; the first is NAME
  *                  11 ENV    one KEY=VALUE (one longer than a frame is
  *                            left out)
+ *                  13 ARG0   argv[0] as it was given, where that is not
+ *                            NAME (a path, or the caller's own word)
  *                  1 START   after every ARG and ENV: u16 version (3), u16
  *                            ttys (bit 0 stdin, 1 stdout, 2 stderr is a
- *                            terminal), u16 rows, cols (of the first
+ *                            terminal; bits 3 to 5 what stdin is, 6 to 8
+ *                            stdout, 9 to 11 stderr: 0 not told, 1 a file
+ *                            or a device, 2 a pipe or UNIX socket, 3 a TCP
+ *                            socket, 4 anything else), u16 rows, cols (of the first
  *                            terminal among stdout, stderr, stdin; else
  *                            0), u32 pid, uid, gid, then the working
  *                            directory
@@ -120,6 +125,11 @@
  * that came with the next DATA. An address is u8 family (4, 6, 0 UNIX), u32 port, str.
  * Signals' numbers are Linux's.
  *
+ * What the process itself has or is, for the program's `process` and `os`
+ * (js/nodecompat/processbinding.ts), are FSREQ ops 60 to 68, listed at do_fs().
+ * A caught signal is a channel (op 66): an SVCEVT DATA, u8 0, u8 the number,
+ * for each one that came.
+ *
  * Datagram sockets are channels too, for js/nodecompat/udpbinding.ts: FSREQ
  * ops 40 UDPBIND, 41 UDPFD, 42 UDPCTL (and 43 IFADDRS), listed at do_fs(),
  * then SVCREQ ops
@@ -158,14 +168,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <grp.h>
+#include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/time.h>
 #include <sys/signalfd.h>
 #include <sys/uio.h>
+#include <sys/utsname.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -191,6 +205,7 @@
 #define T_ARG		10
 #define T_ENV		11
 #define T_EXEC		12
+#define T_ARG0		13
 #define T_FSREQ		16
 #define T_FSRESP	17
 #define T_SVCREQ	18
@@ -206,6 +221,8 @@ static const char *name = "kwcmd";
 /* The terminal as it was, while the host's command has it in raw mode (TTY, FSREQ op 31). */
 static struct termios tty_saved;
 static volatile sig_atomic_t tty_is_raw;
+
+static int want_stdin, in_eof;	/* a STDIN is not answered yet; stdin ended */
 
 static void tty_restore(void)
 {
@@ -420,7 +437,7 @@ static void write_all(int fd, const unsigned char *p, size_t len)
 	}
 }
 
-static int want_stdin, in_eof, resend_eof;
+static int resend_eof;
 
 /* As kwtty's (js/core/tty.ts TTY_SIGNALS). */
 static const struct { const char *name; int sig; } signals[] = {
@@ -913,7 +930,6 @@ static int op_spawnsync(struct rd *r, struct buf *b)
 	size_t inlen, inoff = 0;
 	struct buf ob[3] = { { 0 }, { 0 }, { 0 } };
 	int64_t deadline = 0, tick = 1;
-	int giveup;
 	char *ifile;
 	pid_t pid;
 
@@ -962,25 +978,17 @@ static int op_spawnsync(struct rd *r, struct buf *b)
 		open_rd += par[i] >= 0;
 	while (!exited || open_rd) {
 		struct pollfd p[3];
-		int n = 0, wait = -1;
+		int wait = -1, stop = 0;
 		int64_t now = mono_ms();
 
-		if (deadline && !(flags & 1)) {
+		if (deadline)
 			wait = deadline > now ? deadline - now : 0;
-		}
 		if (!exited && !open_rd && (wait < 0 || wait > tick))
 			wait = tick;	/* no pipe to wake on: look at the child now and then */
-		giveup = exited && (flags & 3);
-		if (giveup)
-			wait = 200;	/* killed, but a grandchild keeps a pipe: do not wait for it forever */
 		for (int i = 0; i < 3; i++) {
-			p[i].fd = -1;
-			p[i].events = 0;
-			if (par[i] >= 0) {
-				p[i].fd = par[i];
-				p[i].events = i ? POLLIN : POLLOUT;
-				n++;
-			}
+			p[i].fd = par[i];
+			p[i].events = i ? POLLIN : POLLOUT;
+			p[i].revents = 0;
 		}
 		if (poll(p, 3, wait) < 0 && errno != EINTR)
 			break;
@@ -991,15 +999,6 @@ static int op_spawnsync(struct rd *r, struct buf *b)
 				exited = 1;
 			else if (tick < 20)
 				tick *= 2;
-		}
-		if (deadline && !(flags & 1) && mono_ms() >= deadline) {
-			flags |= 1;
-			if (!exited)
-				kill(pid, ksig ? (int)ksig : SIGTERM);
-			deadline = mono_ms() + 200;
-		} else if (deadline && (flags & 1) && mono_ms() >= deadline && !exited) {
-			kill(pid, SIGKILL);
-			deadline = 0;
 		}
 		if (par[0] >= 0 && p[0].revents) {
 			ssize_t w = send(par[0], in + inoff, inlen - inoff, MSG_NOSIGNAL);
@@ -1015,19 +1014,17 @@ static int op_spawnsync(struct rd *r, struct buf *b)
 		for (int i = 1; i < 3; i++) {
 			if (par[i] < 0 || !p[i].revents)
 				continue;
-			if (bgrow(&ob[i], 16384)) {
+			if (bgrow(&ob[i], 65536)) {
 				rc = ENOMEM;
 				goto out;
 			}
-			ssize_t got = recv(par[i], ob[i].p + ob[i].len, 16384, 0);
+			ssize_t got = recv(par[i], ob[i].p + ob[i].len, 65536, 0);
 
 			if (got > 0) {
 				ob[i].len += got;
-				if (maxb && ob[i].len > maxb) {
-					ob[i].len = maxb;
+				if (maxb && ob[1].len + ob[2].len > maxb) {
 					flags |= 2;
-					if (!exited)
-						kill(pid, ksig ? (int)ksig : SIGTERM);
+					stop = 1;
 				}
 			} else if (got == 0 || (errno != EAGAIN && errno != EINTR)) {
 				close(par[i]);
@@ -1035,8 +1032,27 @@ static int op_spawnsync(struct rd *r, struct buf *b)
 				open_rd--;
 			}
 		}
-		if (giveup && !p[1].revents && !p[2].revents)
-			break;
+		if (deadline && mono_ms() >= deadline && (!exited || open_rd)) {
+			flags |= 1;
+			stop = 1;
+		}
+		if (stop) {
+			/*
+			 * As SyncProcessRunner::Kill(): one signal, the pipes closed
+			 * with what was read kept (more than maxBuffer too), and then
+			 * only the child is waited for.
+			 */
+			deadline = 0;
+			maxb = 0;
+			if (!exited)
+				kill(pid, ksig ? (int)ksig : SIGTERM);
+			for (int i = 0; i < 3; i++) {
+				if (par[i] >= 0)
+					close(par[i]);
+				par[i] = -1;
+			}
+			open_rd = 0;
+		}
 	}
 	if (!exited)
 		waitpid(pid, &status, 0);
@@ -1203,6 +1219,127 @@ static int op_tty(struct rd *r)
 	if (tcsetattr(0, TCSADRAIN, &t))
 		return errno;
 	tty_is_raw = 1;
+	return 0;
+}
+
+/* ---- What the process itself has or is ---- */
+
+static int op_signal(struct rd *r);
+
+/* Where this process's arguments are, for its title (as libuv does it); they were copied before the first one is set. */
+static char *title_at;
+static size_t title_max;
+
+/* EXECVE (op 65): this process becomes another program; the host's connection closes with it. */
+static int op_execve(struct rd *r)
+{
+	struct spawnreq q = { 0 };
+	int e = EINVAL;
+
+	q.file = rdstr_a(r);
+	q.argc = rd32(r);
+	if (r->bad || q.argc > r->left || !(q.argv = calloc(q.argc + 1, sizeof(char *)))) {
+		q.argc = 0;
+		goto out;
+	}
+	for (uint32_t i = 0; i < q.argc; i++)
+		q.argv[i] = rdstr_a(r);
+	q.envc = rd32(r);
+	if (r->bad || q.envc > r->left || !(q.envp = calloc(q.envc + 1, sizeof(char *)))) {
+		q.envc = 0;
+		goto out;
+	}
+	for (uint32_t i = 0; i < q.envc; i++)
+		q.envp[i] = rdstr_a(r);
+	if (r->bad)
+		goto out;
+	tty_restore();
+	signal(SIGPIPE, SIG_DFL);
+	signal(SIGXFSZ, SIG_DFL);
+	sigprocmask(SIG_SETMASK, &base_mask, NULL);
+	for (int i = 0; i < 3; i++)
+		fcntl(i, F_SETFD, 0);
+	execve(q.file, q.argv, q.envp);
+	e = errno;
+	sigprocmask(SIG_SETMASK, &par_mask, NULL);
+	signal(SIGPIPE, SIG_IGN);
+	signal(SIGXFSZ, SIG_IGN);
+out:
+	spawn_free(&q);
+	return e;
+}
+
+/* CREDS (op 62): u32 what (0 umask, 1 setuid, 2 seteuid, 3 setgid, 4 setegid, 5 setgroups), u32 n, n times u32 -> for umask u32, the one before. */
+static int op_creds(struct rd *r, struct buf *b)
+{
+	uint32_t what = rd32(r), n = rd32(r);
+	gid_t v[1024] = { 0 };
+
+	if (r->bad || n > sizeof(v) / sizeof(v[0]) || (what != 5 && n != 1))
+		return EINVAL;
+	for (uint32_t i = 0; i < n; i++)
+		v[i] = rd32(r);
+	if (r->bad)
+		return EINVAL;
+	switch (what) {
+	case 0:
+		return bput32(b, umask(v[0])) ? ENOMEM : 0;
+	case 1:
+		return setuid(v[0]) ? errno : 0;
+	case 2:
+		return seteuid(v[0]) ? errno : 0;
+	case 3:
+		return setgid(v[0]) ? errno : 0;
+	case 4:
+		return setegid(v[0]) ? errno : 0;
+	case 5:
+		return setgroups(n, v) ? errno : 0;
+	}
+	return EINVAL;
+}
+
+/* IDS (op 60): -> u32 ppid, uid, euid, gid, egid, umask, then the groups. */
+static int op_ids(struct buf *b)
+{
+	gid_t g[1024];
+	int n = getgroups(sizeof(g) / sizeof(g[0]), g);
+	mode_t m = umask(0);
+
+	umask(m);
+	if (n < 0)
+		return errno;
+	bput32(b, getppid());
+	bput32(b, getuid());
+	bput32(b, geteuid());
+	bput32(b, getgid());
+	bput32(b, getegid());
+	bput32(b, m);
+	for (int i = 0; i < n; i++)
+		bput32(b, g[i]);
+	return 0;
+}
+
+/* OUT (op 68): u32 fd, bytes: all of them, also where the descriptor does not block. */
+static int op_out(struct rd *r)
+{
+	int fd = rd32(r);
+
+	if (r->bad)
+		return EINVAL;
+	while (r->left) {
+		ssize_t n = write(fd, r->p, r->left);
+
+		if (n >= 0) {
+			r->p += n;
+			r->left -= n;
+		} else if (errno == EAGAIN) {
+			struct pollfd pf = { .fd = fd, .events = POLLOUT };
+
+			poll(&pf, 1, -1);
+		} else if (errno != EINTR) {
+			return errno;
+		}
+	}
 	return 0;
 }
 
@@ -1561,6 +1698,56 @@ static int do_fs(unsigned int op, struct rd *r, struct buf *b)
 
 		return r->bad ? EINVAL : fdatasync(fd) ? errno : 0;
 	}
+	case 60:	/* IDS: see op_ids() */
+		return op_ids(b);
+	case 61: {	/* UNAME: -> sysname, version, release, machine, nodename, each ended by a NUL */
+		struct utsname u;
+
+		if (uname(&u))
+			return errno;
+		bput(b, u.sysname, strlen(u.sysname) + 1);
+		bput(b, u.version, strlen(u.version) + 1);
+		bput(b, u.release, strlen(u.release) + 1);
+		bput(b, u.machine, strlen(u.machine) + 1);
+		bput(b, u.nodename, strlen(u.nodename) + 1);
+		return 0;
+	}
+	case 62:	/* CREDS: see op_creds() */
+		return op_creds(r, b);
+	case 63: {	/* PRIORITY: u32 set, i32 pid, i32 priority -> i32 the priority */
+		uint32_t set = rd32(r);
+		int pid = rd32(r), prio = rd32(r);
+
+		if (r->bad)
+			return EINVAL;
+		if (set)
+			return setpriority(PRIO_PROCESS, pid, prio) ? errno : 0;
+		errno = 0;
+		prio = getpriority(PRIO_PROCESS, pid);
+		return prio == -1 && errno ? errno : bput32(b, prio) ? ENOMEM : 0;
+	}
+	case 64:	/* TITLE: str */
+		if (rdstr(r, p1))
+			return EINVAL;
+		if (title_max) {
+			size_t n = strlen(p1);
+
+			if (n >= title_max)
+				n = title_max - 1;
+			memset(title_at, 0, title_max);
+			memcpy(title_at, p1, n);
+		}
+		prctl(PR_SET_NAME, p1);
+		return 0;
+	case 65:	/* EXECVE: str path, u32 argc, argc str, u32 envc, envc str; answered only when it failed */
+		return op_execve(r);
+	case 66:	/* SIGNAL: see op_signal() */
+		return op_signal(r);
+	case 67:	/* STDIN: u32 whether the STDIN that was not answered yet still waits for one */
+		want_stdin = !!rd32(r) && !in_eof;
+		return 0;
+	case 68:	/* OUT: see op_out() */
+		return op_out(r);
 	case 29:	/* LOOKUP: str host, u8 family -> (u8 family, u8 n, address)* */
 		return op_lookup(r, b);
 	case 26: {	/* CHDIR: str path (this process: what getcwd() says to the host's later relative opens) */
@@ -1585,8 +1772,19 @@ static void fs_request(const unsigned char *f, size_t len)
 	unsigned int op, e;
 	size_t off = 0;
 
+	static int started;
+
 	if (len < 6)
 		return;
+	if (!started) {
+		/* The host runs a program as Node does: it gets EPIPE and EFBIG rather than their signals, and finds 0 to 2 open. */
+		started = 1;
+		signal(SIGPIPE, SIG_IGN);
+		signal(SIGXFSZ, SIG_IGN);
+		for (int i = 0; i < 3; i++)
+			if (fcntl(i, F_GETFD) < 0 && errno == EBADF)
+				open("/dev/null", O_RDWR);
+	}
 	id = f[0] | f[1] << 8 | f[2] << 16 | (uint32_t)f[3] << 24;
 	op = f[4] | f[5] << 8;
 	bput32(&b, 0);
@@ -1624,6 +1822,7 @@ static void fs_request(const unsigned char *f, size_t len)
 #define CH_SOCK		2
 #define CH_LISTEN	3
 #define CH_WATCH	4
+#define CH_SIGNAL	8
 #define CH_DGRAM	5
 #define EV_DATA		3
 #define EV_EOF		4
@@ -1666,6 +1865,7 @@ struct chan {
 	struct sockaddr_storage cand[NCAND];
 	socklen_t candlen[NCAND];
 	int ncand, icand;
+	int signo;		/* CH_SIGNAL */
 	char name[NAME_MAX + 1];	/* CH_WATCH: the watched path's own name; a bound socket: its path */
 	int ipc;		/* sockets may come with what it reads */
 	int sfd;		/* a socket to send with the byte at `sat` of wq (-1) */
@@ -1882,6 +2082,44 @@ static void ensure_sigfd(void)
 	sigaddset(&par_mask, SIGCHLD);
 	sigaddset(&par_mask, SIGWINCH);
 	sigfd = signalfd(-1, &m, SFD_NONBLOCK | SFD_CLOEXEC);
+}
+
+/* The signals the program listens for, besides ensure_sigfd()'s, are blocked and reported by the signalfd; others do what they do. */
+static void signals_update(void)
+{
+	sigset_t m;
+
+	ensure_sigfd();
+	par_mask = base_mask;
+	sigemptyset(&m);
+	sigaddset(&m, SIGCHLD);
+	sigaddset(&m, SIGWINCH);
+	for (int i = 0; i < MAXCH; i++)
+		if (chans[i] && chans[i]->kind == CH_SIGNAL && !chans[i]->freed)
+			sigaddset(&m, chans[i]->signo);
+	for (int sig = 1; sig < NSIG; sig++)
+		if (sigismember(&m, sig) == 1)
+			sigaddset(&par_mask, sig);
+	signalfd(sigfd, &m, 0);
+	sigprocmask(SIG_SETMASK, &par_mask, NULL);
+}
+
+/* SIGNAL (FSREQ op 66): u32 channel, u32 number: until the channel is freed, that signal is an EV_DATA of it. */
+static int op_signal(struct rd *r)
+{
+	uint32_t id = rd32(r), sig = rd32(r);
+	struct chan *c;
+
+	if (r->bad || !sig || sig >= NSIG || sig == SIGKILL || sig == SIGSTOP)
+		return EINVAL;
+	if (chan_find(id))
+		return EEXIST;
+	c = chan_new(id, CH_SIGNAL);
+	if (!c)
+		return EMFILE;
+	c->signo = sig;
+	signals_update();
+	return 0;
 }
 
 /* WATCH (FSREQ op 39): u32 channel, str path; EV_WATCHED follows until the channel is freed. */
@@ -3214,6 +3452,8 @@ static void svc_request(const unsigned char *f, size_t len)
 		}
 		chan_close_fds(c);
 		c->freed = 1;
+		if (c->kind == CH_SIGNAL)
+			signals_update();
 		if (c->pid <= 0 || c->exited)
 			chan_release(c);
 		break;
@@ -3385,6 +3625,8 @@ static void __attribute__((noreturn)) exec_next(void)
 	char path[PATH_MAX];
 	int err = ENOENT;
 
+	signal(SIGPIPE, SIG_DFL);
+	signal(SIGXFSZ, SIG_DFL);
 	if (!p)
 		p = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 	for (;;) {
@@ -3458,6 +3700,28 @@ static void handle_input(void)
 	ilen -= off;
 }
 
+/* What a descriptor is, as libuv guesses it (START's ttys). */
+static unsigned int fd_kind(int fd)
+{
+	struct sockaddr_storage a;
+	socklen_t l = sizeof(a);
+	int type = 0;
+	struct stat st;
+
+	if (fstat(fd, &st) || S_ISREG(st.st_mode) || S_ISCHR(st.st_mode))
+		return 1;
+	if (S_ISFIFO(st.st_mode))
+		return 2;
+	if (!S_ISSOCK(st.st_mode) || getsockname(fd, (struct sockaddr *)&a, &l))
+		return 4;
+	l = sizeof(type);
+	if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l) || type != SOCK_STREAM)
+		return 4;
+	return a.ss_family == AF_UNIX ? 2 : a.ss_family == AF_INET || a.ss_family == AF_INET6 ? 3 : 4;
+}
+
+static const char *argv0;	/* as the caller gave it, before it became NAME */
+
 static int run(int argc, char **argv)
 {
 	unsigned char start[20 + 4096];
@@ -3486,6 +3750,8 @@ static int run(int argc, char **argv)
 			die(126, "argument %d is longer than %d bytes", i, MAX_PAYLOAD);
 		send_frame(T_ARG, argv[i], len);
 	}
+	if (argv0 && strcmp(argv0, argv[0]) && strlen(argv0) <= MAX_PAYLOAD)
+		send_frame(T_ARG0, argv0, strlen(argv0));
 	for (char **e = environ; e && *e; e++) {
 		size_t len = strlen(*e);
 
@@ -3495,6 +3761,8 @@ static int run(int argc, char **argv)
 	for (int i = 0; i < 3; i++)
 		if (isatty(i))
 			ttys |= 1 << i;
+	for (int i = 0; i < 3; i++)
+		ttys |= fd_kind(i) << (3 + 3 * i);
 	if (ioctl(1, TIOCGWINSZ, &ws) && ioctl(2, TIOCGWINSZ, &ws) && ioctl(0, TIOCGWINSZ, &ws))
 		memset(&ws, 0, sizeof(ws));
 	put16(start, KWCMD_VERSION);
@@ -3559,6 +3827,12 @@ static int run(int argc, char **argv)
 					put16(d + 2, w.ws_col);
 					evt(0, 13, d, 4);
 				}
+				for (int i = 0; i < MAXCH; i++) {
+					unsigned char d[2] = { 0, si.ssi_signo };
+
+					if (chans[i] && chans[i]->kind == CH_SIGNAL && (uint32_t)chans[i]->signo == si.ssi_signo)
+						evt(chans[i]->id, EV_DATA, d, 2);
+				}
 			}
 			reap_children();
 		}
@@ -3576,14 +3850,75 @@ static int run(int argc, char **argv)
 	}
 }
 
+/* Whether /run/kw/bin has a link of this name. */
+static int is_command(const char *n)
+{
+	char path[sizeof(KWCMD_DIR) + 1 + 256];
+
+	return valid_name(n) && snprintf(path, sizeof(path), "%s/%s", KWCMD_DIR, n) < (int)sizeof(path) && is_link(path);
+}
+
+/*
+ * The command where argv[0] names none: a caller may give any argv[0], and
+ * may have come through a link of its own to /run/kw/bin/NAME. The path that
+ * was executed is followed one link at a time until a name is a command's.
+ * NULL: none is.
+ */
+static char *command_run(void)
+{
+	static char path[PATH_MAX];
+	const char *p = (const char *)getauxval(AT_EXECFN);
+
+	if (!p || strlen(p) >= sizeof(path))
+		return NULL;
+	strcpy(path, p);
+	for (int i = 0; i < 40; i++) {
+		char to[PATH_MAX];
+		char *base = strrchr(path, '/');
+		ssize_t n;
+
+		base = base ? base + 1 : path;
+		if (is_command(base))
+			return base;
+		n = readlink(path, to, sizeof(to) - 1);
+		if (n <= 0)
+			return NULL;
+		to[n] = 0;
+		if (to[0] == '/')
+			base = path;
+		if ((size_t)(base - path) + n >= sizeof(path))
+			return NULL;
+		strcpy(base, to);
+	}
+	return NULL;
+}
+
 int main(int argc, char **argv)
 {
 	const char *base = argc ? strrchr(argv[0], '/') : NULL;
 
+	/* The arguments lie one after the other: their room is the title's, and what reads them has copies. */
+	if (argc) {
+		title_at = argv[0];
+		title_max = argv[argc - 1] + strlen(argv[argc - 1]) + 1 - argv[0];
+		for (int i = 0; i < argc; i++) {
+			char *copy = strdup(argv[i]);
+
+			if (!copy) {
+				title_max = 0;
+				break;
+			}
+			argv[i] = copy;
+		}
+		base = strrchr(argv[0], '/');
+	}
 	base = base ? base + 1 : argc ? argv[0] : "kwcmd";
 	if (strcmp(base, "kwcmd")) {
-		/* Through a link: the command is the name this was called by. */
-		name = argv[0] = (char *)base;
+		/* Through a link: the command is the name this was called by, or the link's. */
+		char *cmd = is_command(base) ? NULL : command_run();
+
+		argv0 = argv[0];
+		name = argv[0] = cmd ? cmd : (char *)base;
 		return run(argc, argv);
 	}
 	if (argc >= 2 && !strcmp(argv[1], "sync"))

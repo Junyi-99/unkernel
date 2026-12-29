@@ -69,6 +69,8 @@ export function createUdpBinding(d: ModuleDeps) {
 		#receiving = false;
 		#granted = false;
 		#taken = 0;
+		/** Another process has the socket too: one datagram at a time, or the guest would take here what is meant to be shared. */
+		#shared = false;
 		#parts: Uint8Array[] = [];
 		/** Received while the program was not receiving. */
 		#waiting: Array<() => void> = [];
@@ -81,6 +83,7 @@ export function createUdpBinding(d: ModuleDeps) {
 			this.#id = channel ?? this.#svc.alloc(this);
 			if (channel === undefined) return;
 			this.#svc.adopt(channel, this);
+			this.#shared = true;
 			this.#connected = !this.#ctl(CTL.PEERNAME).errno;
 		}
 		/** The channel, to send its socket to another process. */
@@ -176,6 +179,13 @@ export function createUdpBinding(d: ModuleDeps) {
 					o += b.length;
 				}
 				this.#deliver(() => {
+					if (this.#shared) {
+						this.#granted = false;
+						this.#taken = size + COST;
+						this.onmessage?.(size, this, data, toJs(from));
+						if (this.#receiving) this.#grant();
+						return;
+					}
 					this.#taken += size + COST;
 					if (this.#taken >= GRANT / 2) {
 						this.#svc.request(this.#id, SVCOP.RECV, new Args().u32(this.#taken));
@@ -184,6 +194,11 @@ export function createUdpBinding(d: ModuleDeps) {
 					this.onmessage?.(size, this, data, toJs(from));
 				});
 			}
+		}
+		#grant(): void {
+			if (this.#granted || this.#closed) return;
+			this.#granted = this.#used = true;
+			this.#svc.request(this.#id, SVCOP.RECV, new Args().u32(this.#shared ? this.#taken || 1 : GRANT));
 		}
 		#deliver(message: () => void): void {
 			if (this.#receiving) this.#async.runInAsyncScope(message);
@@ -238,10 +253,7 @@ export function createUdpBinding(d: ModuleDeps) {
 			if (this.#closed || this.#receiving) return 0;
 			this.#receiving = true;
 			this.#hold();
-			if (!this.#granted) {
-				this.#granted = this.#used = true;
-				this.#svc.request(this.#id, SVCOP.RECV, new Args().u32(GRANT));
-			}
+			this.#grant();
 			if (this.#waiting.length) d.process.nextTick(() => {
 				while (this.#receiving && this.#waiting.length) this.#deliver(this.#waiting.shift()!);
 			});

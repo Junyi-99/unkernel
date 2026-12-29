@@ -145,8 +145,9 @@ export class Args {
 		this.#parts.push(b);
 		return this;
 	}
-	str(v: string): this {
-		const e = this.#enc.encode(v);
+	/** Text, or bytes that need not be (a path given as a Buffer). */
+	str(v: string | Uint8Array): this {
+		const e = typeof v === "string" ? this.#enc.encode(v) : v;
 		this.u32(e.length);
 		this.#parts.push(e);
 		return this;
@@ -159,10 +160,11 @@ export class Args {
 		const n = this.#parts.reduce((a, p) => a + p.length, 0);
 		const out = new Uint8Array(n);
 		let o = 0;
-		for (const p of this.#parts) {
+		// Not by an iterator: a program may take Array's away, and still prints with this.
+		this.#parts.forEach((p) => {
 			out.set(p, o);
 			o += p.length;
-		}
+		});
 		return out;
 	}
 }
