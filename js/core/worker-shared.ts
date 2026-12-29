@@ -87,6 +87,7 @@
 import { xrgbToRgba, type DisplayFrame, type DisplayMode } from "./display.ts";
 import type { InputHost } from "./input.ts";
 import type { Kernel } from "./kernel.ts";
+import { SpinWait } from "./spin.ts";
 import { EVDEV_OP, type FromWorker, type ToWorker } from "./worker-protocol.ts";
 
 /** Which way the owner and the kernel talk: on one thread, or worker mode by messages or with shared memory. */
@@ -420,6 +421,8 @@ export interface SharedServerTarget {
 	shmRead?(seq: number, id: number, offset: number, length: number): void;
 	/** A vsock packet for the guest (VsockDevice.deliver); absent: the kernel has no vsock (packets are dropped). */
 	vsock?(pkt: Uint8Array): void;
+	/** Whether the guest sent vsock packets since the last call; those not posted yet are, now. */
+	vsockSent?(): boolean;
 }
 
 /** Apply one evdev call (EVDEV_OP) to an InputHost; worker-serve.ts uses it for "evdev" messages too. */
@@ -464,6 +467,9 @@ export class SharedServer {
 	#fcap = 0;
 	#back = 2;
 	#published = 0;
+	#spin = new SpinWait();
+	/** This idle wait came after a vsock packet of the guest's. */
+	#spun = false;
 	/** The display could not get a frame buffer: frames go by messages ("frame-want"). */
 	framesByMessage = false;
 
@@ -502,8 +508,23 @@ export class SharedServer {
 		if (this.#ctl[BELL] !== this.#seen || this.#wantPending) this.drain(true);
 	}
 
-	/** poll_oneoff is about to wait: true if input arrived meanwhile (it was drained; do not wait). */
-	idle(): boolean {
+	/**
+	 * poll_oneoff is about to wait: true if input arrived meanwhile (it was drained; do not wait).
+	 * After a vsock packet of the guest's the next one for it may be close: a host command's program
+	 * (nodecompat) makes one file system call after another. So it looks for that a little longer,
+	 * with IDLE still 0: the owner then writes the ring and posts nothing.
+	 */
+	idle(waitMs: number): boolean {
+		const t = this.#t;
+		if (t?.vsockSent?.()) {
+			this.#spun = true;
+			const c = this.#ctl, seen = this.#seen;
+			if (this.#spin.spin(() => Atomics.load(c, BELL) !== seen || t.kernel.irqPending(), waitMs)) {
+				this.#spun = false;
+				if (Atomics.load(c, BELL) !== seen) this.drain(true);
+				return true;
+			}
+		}
 		Atomics.store(this.#ctl, IDLE, 1);
 		if (Atomics.load(this.#ctl, BELL) === this.#seen) return false;
 		Atomics.store(this.#ctl, IDLE, 0);
@@ -513,6 +534,8 @@ export class SharedServer {
 
 	/** The idle wait ended. */
 	awake(): void {
+		if (this.#spun) this.#spin.slept();
+		this.#spun = false;
 		Atomics.store(this.#ctl, IDLE, 0);
 	}
 

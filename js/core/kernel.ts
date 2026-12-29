@@ -379,8 +379,8 @@ type Resolver = (task: bigint) => void;
 export interface KernelPoller {
 	/** Every monotonic clock_time_get: cheap when nothing is new. */
 	poll(): void;
-	/** poll_oneoff is about to wait: true if events arrived (handled; do not wait). */
-	idle(): boolean;
+	/** poll_oneoff is about to wait, for at most `waitMs`: true if events arrived (handled; do not wait). */
+	idle(waitMs: number): boolean;
 	/** That wait ended. */
 	awake(): void;
 }
@@ -638,6 +638,11 @@ export class Kernel {
 			const dv = this.dv();
 			dv.setUint32(this.irqAddr, dv.getUint32(this.irqAddr, true) | bits, true);
 		}
+	}
+
+	/** Whether another CPU has set bits in wasm_host_irqs. */
+	irqPending(): boolean {
+		return this.sharedMemory && this.irqAddr !== undefined && Atomics.load(this.i32(), this.irqAddr >> 2) !== 0;
 	}
 
 	/** Clear `bits` in wasm_host_irqs, as setIrqBits() sets them. */

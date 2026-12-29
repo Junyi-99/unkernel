@@ -504,14 +504,14 @@ export class WasiHost {
 					return ERRNO.SUCCESS;
 				}
 				// Events that arrived through a poller: handled, so do not wait (maybe no event at all, as after a wake).
-				if (k.poller?.idle()) {
+				let wait = Infinity;
+				for (const s of subs)
+					if (s.tag === EVENTTYPE_CLOCK) wait = Math.min(wait, Number(s.deadline! - w.clockNs(s.clock!)) / 1e6);
+				if (k.poller?.idle(wait)) {
 					w.writeEvents(out, nevents, w.ready(subs));
 					return ERRNO.SUCCESS;
 				}
 				k.stats.idles++;
-				let wait = Infinity;
-				for (const s of subs)
-					if (s.tag === EVENTTYPE_CLOCK) wait = Math.min(wait, Number(s.deadline! - w.clockNs(s.clock!)) / 1e6);
 				return new Promise<number>((resolve, reject) => {
 					let timer: ReturnType<typeof setTimeout> | null = null;
 					let settled = false;

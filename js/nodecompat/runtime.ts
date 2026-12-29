@@ -28,6 +28,7 @@ import { createResolver } from "./resolve.ts";
 import { runTask } from "./taskrun.ts";
 import { EV, FSOP, SIGNALS } from "./svc.ts";
 import { createProcessBindings, PROCOP, setupProcess, type ProcessDeps } from "./processbinding.ts";
+import { SpinWait } from "../core/spin.ts";
 import { createStdio } from "./stdio.ts";
 import { guestInterfaces } from "./udpbinding.ts";
 import { createPermission, guardFs, guardKeyStore, setupPermission } from "./permission.ts";
@@ -197,6 +198,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		if (was !== refs > 0) port.ref(refs > 0);
 	};
 
+	const answerWait = new SpinWait();
 	/** Post a request and block until the host answers it. */
 	const blocking = (message: { t: string; id: number }): Answer => {
 		const { id } = message;
@@ -205,7 +207,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		// Not every wake is this answer's. The host stores an answer and then wakes: who saw the answer before
 		// it slept may wait for the next one when that wake comes. And a stack overflow can keep a wait from
 		// starting, whose answer then comes during this one.
-		for (let seen = 0; seen !== id; seen = Atomics.load(ctl, 0)) Atomics.wait(ctl, 0, seen);
+		if (!answerWait.spin(() => Atomics.load(ctl, 0) === id)) {
+			for (let seen = Atomics.load(ctl, 0); seen !== id; seen = Atomics.load(ctl, 0)) Atomics.wait(ctl, 0, seen);
+			answerWait.slept();
+		}
 		const errno = ctl[1]!, len = ctl[2]!;
 		if (!ctl[3]) return { errno, data: new Uint8Array(init.sab, dataStart, len).slice() };
 		// Bigger than the channel: a buffer of the right size, filled by the host.

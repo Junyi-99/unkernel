@@ -298,7 +298,9 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		vsockIn++;
 		kernel.vsock.deliver(pkt);
 	};
+	let vsockSent = false;
 	const onVsockPacket = (pkt: Uint8Array) => {
+		vsockSent = true;
 		vsockBytes += pkt.length;
 		if (vsockOut.push(pkt) === 1) queueMicrotask(flushVsock);
 		if (vsockBytes >= 65536 || vsockOut.length >= 64) flushVsock();
@@ -520,6 +522,12 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		shared?.attach({
 			kernel: vm.kernel, write: (bytes) => vm.write(bytes), resize: (cols, rows) => vm.resize(cols, rows), evdev: vm.evdev,
 			vsock: spec.vsock ? (pkt) => deliverVsock(vm.kernel, pkt) : undefined,
+			vsockSent: () => {
+				const sent = vsockSent;
+				vsockSent = false;
+				if (sent) flushVsock();
+				return sent;
+			},
 			shmRead: spec.shm ? (seq, id, offset, length) => {
 				// Inside the clock import (or a kick): a copy now, the bytes transferred.
 				let data: Uint8Array;
