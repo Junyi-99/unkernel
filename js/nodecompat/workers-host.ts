@@ -70,10 +70,19 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 	let closed = false;
 
 	function open(port: PortLike, sab: SharedArrayBuffer): void {
+		if (!(port instanceof MessagePort && sab instanceof SharedArrayBuffer)) throw new TypeError("not a thread's");
 		const child: Child = { wid: nextWid++, port, sab, stash: new Map(), fds: new Set(), channels: new Set(), ended: false };
 		children.set(child.wid, child);
 		port.unref?.();
-		port.onmessage = (e) => onChild(child, e.data);
+		// The program can have made up what comes here.
+		port.onmessage = (e) => {
+			try {
+				onChild(child, e.data);
+			} catch {
+				end(child);
+				port.close();
+			}
+		};
 		port.addEventListener?.("close", () => end(child));
 	}
 
@@ -159,6 +168,10 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 				m.sync = true;
 				ask(0, { t: "fsmany", requests: m.requests });
 				break;
+			case "v8option":
+				m.sync = true;
+				ask(0, { t: "v8option", name: m.name });
+				break;
 			case "fetch": {
 				const data = child.stash.get(m.id);
 				child.stash.delete(m.id);
@@ -231,8 +244,13 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 		onMessage(cb) {
 			deliver = cb;
 			inner.onMessage((m) => {
-				if (m && m.t === "wk-open") open(m.port, m.sab);
-				else if (!m || !onChannel(undefined, m)) cb(m);
+				try {
+					if (m.t === "wk-open") return open(m.port, m.sab);
+					if (onChannel(undefined, m)) return;
+				} catch {
+					return inner.terminate(); // as above
+				}
+				cb(m);
 			});
 		},
 		onExit: (cb) => inner.onExit(cb),

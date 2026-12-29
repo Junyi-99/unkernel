@@ -100,6 +100,11 @@ them).
   client. `http-serve.js` is a server for the guest's own tools:
   `node http-serve.js 3 & wget -qO- http://127.0.0.1:3000/hi`.
   `http-lat.js`: the latency of one round trip (not diffed).
+- `confined.js`: what a program finds when it looks for a way to the host: the
+  constructors behind native objects, functions of the runtime caught by
+  changed prototypes, a thread started with a message of its own, names that
+  the whole process shares, nonsense sent to the host (says ok or throws, not
+  diffed). See "What keeps a program from the host".
 - `internals.js`: `--expose-internals`, V8's options (`flags.ts` says which
   count, and what they do to other programs), vm modules, heap snapshots
   (says ok or throws, not diffed).
@@ -107,7 +112,44 @@ them).
   `key.pem` and `cert.pem`; skipped without), and with `EXTERNAL=1` fetch,
   `https.get` and `dns.lookup` against example.com.
 
+### What keeps a program from the host
+
+On Node the program is a thread of the host's process, in one realm with the
+runtime. It can reach objects nobody gives it (the `constructor` of a native
+object, a replaced `Function.prototype.call`, a hook of async_hooks), so these
+have no power instead of being hidden:
+
+- `node.ts` starts the thread with Node's permission model on: C++ refuses files
+  (but for reading the runtime's own), processes, native modules, the inspector,
+  WASI, reports and OpenSSL engines.
+- `disarm.ts` runs before anything of the program and replaces what that does
+  not cover, by a list of what stays: sockets, signals, V8's flags, open
+  descriptors, `process.binding`, the platform's `Worker` (whose threads could
+  have other options). Threads of the program get the same start, and one with
+  other options ends at once.
+- `host.ts`, `workers-host.ts` and `flags.ts` check what a worker sends: the
+  program can have made it up.
+
+This is as good as V8 and Node are: the memory is one process's. A bug in V8, or
+a native object of Node's called in a way that lib/ never does (a failed CHECK),
+can end the host's process, and so can a program that uses all of its memory.
+A program sees some of the host: its processors, the memory and time the whole
+process uses, Node's version and path. For code that is hostile rather than
+untidy, run the host's process itself in a sandbox.
+
+Node's permission model is not a sandbox against hostile code either, by its own
+documentation; it is one of three layers here.
+
 Differences from Node that the diffs show or hide:
+
+- Options of V8's that it calls unfinished or for tests, `--allow-natives-syntax`
+  too, are taken without effect, as is `v8.setFlagsFromString()` but for
+  `--expose-gc`.
+- `WebSocket` and `EventSource` cannot connect: the platform's would, from the host.
+- `enableTrace` of TLS prints nothing: OpenSSL would, on the host's stderr.
+- `breakOnSigint` of vm and the REPL does not stop code that runs.
+- The REPL shows no previews: they need the inspector, which could read the
+  runtime's own variables.
 
 - Startup snapshots (`--build-snapshot`, `--snapshot-blob`) are refused with
   exit code 9, and `v8.setHeapSnapshotNearHeapLimit()` throws. There is no

@@ -36,6 +36,8 @@ export interface InternalsDeps {
 	builtin(name: string): any;
 	/** The names of the public modules, "node:" being part of those that need it. */
 	names(): readonly string[];
+	/** BuiltinModule of the program's loaders, where they are Node's (nodeloader.ts). */
+	builtinModule: (() => any) | undefined;
 	process: any;
 	/** fs.openAsBlob's, on the guest's files (nodefs.ts). */
 	createBlobFromFilePath: unknown;
@@ -94,14 +96,15 @@ export function createInternals(d: InternalsDeps) {
 	/** Bindings that are more than the owners or the platform have, or less. `own`: an owner's. */
 	const made: Record<string, (own: any) => unknown> = {
 		// The program's environment and user.
-		credentials: () => ({
+		credentials: (own) => own ?? ({
 			safeGetenv: (name: string) => d.process.env[name],
 			getTempDir: () => d.builtin("os").tmpdir(),
 			implementsPosixCredentials: true,
 			...some(d.process, ["getuid", "geteuid", "getgid", "getegid", "getgroups"]),
 		}),
 		process_methods: (own) => ({ ...some(own ?? lib.internalBinding("process_methods"), PROCESS_METHODS), cwd: () => d.process.cwd(), umask: (m?: number) => d.process.umask(m), chdir: (dir: string) => d.process.chdir(dir) }),
-		os: () => {
+		os: (own) => {
+			if (own) return own;
 			const os = d.builtin("os") as typeof import("node:os");
 			return {
 				getHostname: () => os.hostname(),
@@ -146,6 +149,7 @@ export function createInternals(d: InternalsDeps) {
 		},
 		"internal/blob": () => ({ ...(lib.require("internal/blob") as object), createBlobFromFilePath: d.createBlobFromFilePath }),
 		[REALM]: () => {
+			if (d.builtinModule) return { BuiltinModule: d.builtinModule(), internalBinding, require: requireFor };
 			const names = d.names();
 			const known = (id: string) => names.includes(id) || lib.source(id) !== undefined;
 			const withoutScheme = (id: string) => names.includes(id) || id.startsWith("internal/");

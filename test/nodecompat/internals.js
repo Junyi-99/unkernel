@@ -22,7 +22,7 @@ if (process.argv[2] === "exposed") {
 	// The guest's files.
 	assert.strictEqual(internalBinding("fs").existsSync(__filename), true);
 	// Nothing of the host's.
-	for (const name of ["worker", "report", "inspector", "wasi"]) assert.throws(() => internalBinding(name), { code: "ERR_UNSUPPORTED_BUILTIN" }, name);
+	for (const name of ["worker", "inspector", "wasi"]) assert.throws(() => internalBinding(name), { code: "ERR_UNSUPPORTED_BUILTIN" }, name);
 	assert.strictEqual(internalBinding("process_methods").dlopen, undefined);
 	return;
 }
@@ -40,9 +40,11 @@ assert.strictEqual(typeof process.binding("fs").open, "function");
 
 ok("function", "--expose-gc", "-p", "typeof gc");
 ok("undefined", "-p", "typeof gc");
-ok("number", "--allow-natives-syntax", "-p", "typeof %GetOptimizationStatus(() => {})");
-// Not for the next program.
-assert.match(run("-p", "%GetOptimizationStatus(() => {})").stderr, /SyntaxError/);
+// Taken without effect: these functions of V8's can break its memory, and the process is the host's.
+ok("1", "--allow-natives-syntax", "-p", "1");
+assert.match(run("--allow-natives-syntax", "-p", "%GetOptimizationStatus(() => {})").stderr, /SyntaxError/);
+assert.match(run("-p", "require('v8').setFlagsFromString('--allow-natives-syntax'); eval('%GetOptimizationStatus(() => {})')").stderr, /SyntaxError/);
+ok("function", "-p", "require('v8').setFlagsFromString('--expose-gc'); typeof require('vm').runInNewContext('gc')");
 ok("3", "--stack-trace-limit=3", "-p", "Error.stackTraceLimit");
 ok("function undefined", "--experimental-vm-modules", "-p", "typeof require('vm').SourceTextModule + ' ' + typeof ShadowRealm");
 ok("undefined", "-p", "typeof require('vm').SourceTextModule");

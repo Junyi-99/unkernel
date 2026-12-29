@@ -8,24 +8,34 @@
 // - Limits of memory and stack are a worker's own: the program gets another
 //   worker, started with them, as for some options of Node's. A limit of memory below the usual one has no
 //   effect: V8 may abort the whole process, the kernel, where it is reached.
-// - Flags of the language (HELD) are the whole process's. They are set before
-//   the program's worker starts, as they count when its globals are made, and
-//   taken back when the last program with them ends; until then the programs
-//   that run at the same time are parsed with them too, which matters to those
-//   only that use what the flag allows.
-// - Others are taken and have no effect. Most cannot change once there is an
-//   isolate (--minor-ms, --jitless), or would crash the kernel with them.
-//   --harmony-shadow-realm is one of them although it could be set: Node's
-//   module loader inside a ShadowRealm reads the host's files, with nothing to
-//   hook it. So is --harmony-struct: a worker started with it needs a heap
-//   that is shared since the first isolate, and V8 ends the kernel's process.
+// - Those of the language that V8 calls complete (HELD) are the whole
+//   process's. They are set before the program's worker starts, as they count
+//   when its globals are made, and taken back when the last program with them
+//   ends; until then the programs that run at the same time are parsed with
+//   them too, which matters to those only that use what the flag allows.
+// - Others are taken and have no effect: what V8 calls unfinished or for
+//   tests (--harmony-temporal, --js-*, --allow-natives-syntax), whose bugs
+//   would be open to a program in the host's process; what cannot change once
+//   there is an isolate (--minor-ms, --jitless); what would end the process
+//   (--harmony-struct) or read the host's files (--harmony-shadow-realm).
 
 import type { ProgramOptions } from "./options.ts";
 
-const HELD = /^--(allow-natives-syntax|harmony(-(?!(shadow-realm|struct)$).+)?|js-.+)$/;
+/**
+ * What V8 calls completed, and does not have on yet. (Its help says "in progress / experimental" of others: Temporal,
+ * decorators, structs. Bugs in those are no security bugs to V8, and the process is the host's.)
+ */
+const HELD = new Set(["--harmony", "--js-staging", "--harmony-remove-intl-locale-info-getters"]);
+
+const NO_FRAME = "--no-async-context-frame";
 
 /** Options of Node's that modules of the platform's own lib/ ask for (crypto, buffer, promises), and that make globals. */
 const LIBS = ["--pending-deprecation", "--unhandled-rejections", "--experimental-websocket", "--experimental-global-navigator"];
+
+/** Those a worker gets, as they are written: no others, which could undo what confines it (node.ts). */
+const ALLOWED = new Set([
+	NO_FRAME, ...LIBS.flatMap((name) => [name, `--no-${name.slice(2)}`]), ...["strict", "warn", "none", "throw", "warn-with-error-codes"].map((mode) => `--unhandled-rejections=${mode}`),
+]);
 
 /** What a program needs of its worker from the start. */
 export interface EngineNeeds {
@@ -43,7 +53,7 @@ export function engineNeeds(options: ProgramOptions, heapLimit: () => number): E
 		const n = Number(value);
 		if (typeof value === "boolean") {
 			const on = name, off = `--no-${name.slice(2)}`;
-			if (HELD.test(name)) flags.push(value ? [on, off] : [off, on]);
+			if (value && HELD.has(name)) flags.push([on, off]);
 		} else if (!(n > 0)) continue;
 		else if (name === "--max-old-space-size") {
 			if (n > heapLimit()) limits.maxOldGenerationSizeMb = n;
@@ -55,10 +65,24 @@ export function engineNeeds(options: ProgramOptions, heapLimit: () => number): E
 		else if (name === "--stack-size") limits.stackSizeMb = Math.max((n + 192) / 1024, 1);
 	}
 	// Whether AsyncLocalStorage is on V8's frames or on async_hooks: read when lib/ is loaded.
-	const execArgv = options.given("--async-context-frame") === false ? ["--no-async-context-frame"] : [];
+	const execArgv = options.given("--async-context-frame") === false ? [NO_FRAME] : [];
 	for (const name of LIBS) {
 		const value = options.given(name);
 		if (value !== undefined) execArgv.push(value === true ? name : value === false ? `--no-${name.slice(2)}` : `${name}=${value}`);
 	}
 	return flags.length || execArgv.length || Object.keys(limits).length ? { flags, execArgv, limits } : undefined;
+}
+
+/** What the host makes of a program's needs: the program can have sent them itself, and they decide what its worker may do. */
+export function checkedNeeds(asked: any, heapLimit: number): EngineNeeds {
+	const flags: EngineNeeds["flags"] = [], limits: EngineNeeds["limits"] = {};
+	for (const name of HELD) if (Array.isArray(asked?.flags) && asked.flags.some((f: unknown) => Array.isArray(f) && f[0] === name)) flags.push([name, `--no-${name.slice(2)}`]);
+	const limit = (name: keyof EngineNeeds["limits"], least: number) => {
+		const n = asked?.limits?.[name];
+		if (typeof n === "number" && n > 0 && n < 2 ** 31) limits[name] = Math.max(n, least);
+	};
+	limit("maxOldGenerationSizeMb", heapLimit);
+	limit("maxYoungGenerationSizeMb", 3);
+	limit("stackSizeMb", 1);
+	return { flags, limits, execArgv: Array.isArray(asked?.execArgv) ? asked.execArgv.filter((o: unknown) => typeof o === "string" && ALLOWED.has(o)) : [] };
 }

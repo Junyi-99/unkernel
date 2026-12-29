@@ -43,6 +43,8 @@ export interface ModuleDeps {
 	permission: Permission | undefined;
 	/** internalBinding("trace_events") for the program (traceevents.ts). */
 	traceBinding(internalBinding: (name: string) => any): unknown;
+	/** V8's --expose-gc, where the platform lets us. */
+	exposeGc?(on: boolean): void;
 	/** internalBinding("worker") for the program, over the platform's (workers.ts). */
 	workerBinding(native: unknown): unknown;
 }
@@ -58,6 +60,8 @@ export interface ModuleSpec {
 	native?: true;
 	/** Modules to give instead of the platform's or the guest's, to what is compiled here. `before`: what one of an earlier spec gives. */
 	replaced?(d: ModuleDeps, require: (id: string) => any, internalBinding: (name: string) => any): Record<string, (before?: any) => unknown>;
+	/** Ids that are compiled elsewhere (nodeloader.ts). */
+	elsewhere?: { ids: RegExp; load(id: string): any };
 	/** What the modules compiled here get for a public one that the program has not loaded (all of it would cost them more than they ask of it). */
 	unloaded?: Record<string, unknown>;
 	/** internalBinding(name) for what is compiled here; undefined: the platform's. */
@@ -91,20 +95,36 @@ export function createNodeModules(d: ModuleDeps, specs: readonly ModuleSpec[]) {
 		const other = d.others.find((o) => o.binding?.(name) !== undefined);
 		return other ? other.binding!(name) : d.lib.internalBinding(name);
 	};
-	// While the program runs, which can put its own exec() in RegExp.prototype.
+	// While the program runs, which can put its own exec() in RegExp.prototype, and its own iterator in Array's (no for-of here).
 	const { RegExpPrototypeExec: exec } = d.lib.primordials as { RegExpPrototypeExec(re: RegExp, s: string): unknown };
-	const isCompiled = (id: string) => id === "internal/options" || specs.some((s) => exec(s.compiled, id));
+	/** The first spec for which `pattern` gives one that matches. The program finds RegExp.$1 and the like empty after it. */
+	const matching = (id: string, pattern: (s: ModuleSpec) => RegExp | undefined): ModuleSpec | undefined => {
+		const found = specs.find((s) => {
+			const p = pattern(s);
+			return p && exec(p, id);
+		});
+		exec(/^/, "");
+		return found;
+	};
+	const isCompiled = (id: string) => id === "internal/options" || !!matching(id, (s) => s.compiled);
+	const elsewhere = (id: string) => matching(id, (s) => s.elsewhere?.ids)?.elsewhere;
 	const load = (id: string): any => (!cache.has(id) && unloaded.get(id)) || require(id);
 	function require(id: string): any {
 		if (id.startsWith("node:")) id = id.slice(5);
 		let m = cache.get(id);
 		if (m) return m.exports;
+		const other = elsewhere(id);
+		if (other) return other.load(id);
 		const r = replaced.get(id);
 		if (r) {
 			if (!own.has(id)) own.set(id, r());
 			return own.get(id);
 		}
-		if (!isCompiled(id)) return (id.startsWith("internal/") ? d.others.find((o) => o.owns(id))?.get(id) : d.builtin(id)) ?? d.lib.require(id);
+		if (!isCompiled(id)) {
+			const theirs = id.startsWith("internal/") ? d.others.find((o) => o.owns(id))?.get(id) : d.builtin(id);
+			exec(/^/, "");
+			return theirs ?? d.lib.require(id);
+		}
 		m = { exports: {} };
 		cache.set(id, m);
 		try {
@@ -112,7 +132,7 @@ export function createNodeModules(d: ModuleDeps, specs: readonly ModuleSpec[]) {
 			// Node reads what this one tells of the process before the program can change it.
 			const process = id === "internal/process/per_thread" || id === "os" ? Object.create(d.process, Object.getOwnPropertyDescriptors(d.atStart)) : d.process;
 			fn(m.exports, load, m, process, internalBinding, d.lib.primordials);
-			specs.forEach((s) => s.started?.[id]?.(m.exports, d));
+			specs.forEach((s) => s.started?.[id]?.(m!.exports, d));
 		} catch (e) {
 			cache.delete(id);
 			throw e;

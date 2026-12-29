@@ -30,8 +30,10 @@ export interface WorkerHandle {
 }
 
 export interface NodeCommandOptions {
-	/** `needs`: what the program's options ask of its worker (flags.ts); any will do without. */
+	/** `needs`: what the program's options ask of its worker (flags.ts), as the worker says: to be checked. Any will do without. */
 	spawn(needs?: EngineNeeds): WorkerHandle;
+	/** Whether the engine has an option of that name. */
+	isEngineOption?(name: string): Promise<boolean>;
 }
 
 /** Bytes of one answer the worker's blocking channel holds; a bigger answer takes a second buffer. */
@@ -105,7 +107,15 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 				// Messages the worker posted before it ended are delivered first, but a turn later.
 				if (mine === w) setTimeout(() => end(code ?? c ?? 0), 0);
 			});
-			mine.onMessage((m) => { if (mine === w) take(m); });
+			mine.onMessage((m) => {
+				if (mine !== w) return;
+				// The program can get at the worker's port. What makes no sense ends it, and nothing else.
+				try {
+					take(m);
+				} catch {
+					end(1);
+				}
+			});
 		};
 		/** What the program wrote while the guest was still writing: it goes together then, or before what comes next. */
 		let output: { op: number; fd: number; parts: Uint8Array[]; bytes: number } | undefined;
@@ -134,6 +144,7 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 			if (output && (m.t !== "outfd" || m.fd !== output.fd || output.bytes + m.args.length > MAX_OUTPUT)) flushOutput();
 			switch (m.t) {
 				case "again": {
+					if (init.again) break;
 					// The options ask for another kind of worker (flags.ts): it starts over there.
 					const was = w;
 					try {
@@ -144,7 +155,8 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 					}
 					attach(w);
 					was.terminate();
-					w.post({ ...init, again: true });
+					init.again = true;
+					w.post(init);
 					break;
 				}
 				case "fs": {
@@ -174,6 +186,11 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 						},
 						() => reply(EIO, new Uint8Array(0)),
 					);
+					break;
+				}
+				case "v8option": {
+					const reply = (known: boolean) => (typeof m.id === "number" ? answer(m.id, known ? 0 : EIO, new Uint8Array(0)) : w.post({ t: "fsres", id: m.id, errno: known ? 0 : EIO, data: new Uint8Array(0) }));
+					(opts.isEngineOption?.(String(m.name)) ?? Promise.resolve(true)).then(reply, () => reply(true));
 					break;
 				}
 				case "fetch": {
@@ -212,6 +229,7 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 		const init: InitMessage = {
 			t: "init", argv: [...ctx.args], argv0: ctx.argv0, env: { ...ctx.env }, cwd: ctx.cwd, pid: ctx.pid, uid: ctx.uid, gid: ctx.gid,
 			isTTY: { ...ctx.isTTY }, stdioTypes: ctx.stdioTypes, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, ids: new SharedArrayBuffer(8),
+			scope: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""),
 		};
 		attach(w);
 		w.post(init);

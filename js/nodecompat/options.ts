@@ -15,6 +15,7 @@ interface Info {
 	envVarSettings: number;
 	type: number;
 	defaultIsTrue: boolean;
+	helpText?: string;
 }
 interface Table {
 	options: Map<string, Info>;
@@ -154,6 +155,8 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 				args.unshift(...alias.slice(1));
 				expanded ||= alias.length > 1;
 			}
+			// Another name for the same option.
+			name = /^Legacy alias for (--\S+)$/.exec(options.get(name)?.helpText ?? "")?.[1] ?? name;
 			const option = options.get(name);
 			if (inEnv && (!option || option.envVarSettings !== 0)) return notInEnv(original);
 			if (!negated) for (const other of IMPLIES[name] ?? []) given.set(other, true);
@@ -194,6 +197,8 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 	/** CheckOptions() of node_options.cc. */
 	function check(args: string[]): string | undefined {
 		const has = (name: string) => !!given.get(name);
+		const trace = given.get("--trace-require-module");
+		if (trace !== undefined && trace !== "all" && trace !== "no-node-modules") return "invalid value for --trace-require-module";
 		const both = (a: string, b: string) => `either ${a} or ${b} can be used, not both`;
 		if (given.has("--use-largepages") && !["off", "on", "silent"].includes(given.get("--use-largepages") as string)) return "invalid value for --use-largepages";
 		// They make or start from an image of an engine's heap, which a worker cannot do.

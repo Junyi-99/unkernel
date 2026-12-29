@@ -49,7 +49,17 @@ export const v8: ModuleSpec = {
 				d.permission?.check("fs.write", d.cwd());
 				throw Object.assign(new Error("v8.setHeapSnapshotNearHeapLimit() is not supported by nodecompat: the engine would write the host's files"), { code: "ERR_UNSUPPORTED_OPERATION" });
 			};
-			return { ...(d.lib.internalBinding(name) as object), setHeapSnapshotNearHeapLimit: refuse };
+			return {
+				...(d.lib.internalBinding(name) as object), setHeapSnapshotNearHeapLimit: refuse,
+				// Flags are the whole process's, the kernel's too, and some let a program break V8's memory: they have no
+				// effect. But for gc(), which a program gets with one and a new context right after it.
+				setFlagsFromString(flags: string) {
+					const on = /^--expose[-_]gc$/.test(flags.trim());
+					if (!on || !d.exposeGc) return;
+					d.exposeGc(true);
+					setImmediate(() => d.exposeGc!(false)).unref();
+				},
+			};
 		}
 		// Where coverage is written is the host's: none.
 		if (name === "profiler") return { setCoverageDirectory() {}, setSourceMapCacheGetter() {}, takeCoverage() {}, stopCoverage() {} };

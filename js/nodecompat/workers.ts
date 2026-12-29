@@ -13,8 +13,9 @@
 //   lib/internal/worker.js: Worker            (here, on the guest)
 //     -> WorkerImpl: the platform's, started with the runtime's entry; the
 //        message that names the script (LOAD_SCRIPT) is changed on its way
-//     -> the platform's lib/internal/main/worker_thread.js runs that entry
-//     -> worker-node.ts finds `workerData.__nodecompat`, runtime.ts the rest
+//     -> the platform's lib/internal/main/worker_thread.js loads
+//        worker-node.ts, by the --require that all threads have (disarm.ts)
+//     -> that finds `workerData.__nodecompat`, runtime.ts the rest
 
 import type { InitMessage, Platform, Port } from "./runtime.ts";
 import type { TraceLog } from "./traceevents.ts";
@@ -95,18 +96,16 @@ function platformLimits(asked: Float64Array, native: any): Float64Array {
 /** internalBinding("worker") for the program. `native` is the platform's. */
 export function createWorkerBinding(e: WorkersEnv, native: any): any {
 	const { plat, init } = e;
-	const real = plat.process;
+	const { startThread, invalidOptions } = plat.threads!;
 	const { MessageChannel } = plat.require("worker_threads");
-	const entry: string = plat.require("url").fileURLToPath(plat.workerEntry);
 
 	/** The platform's object for a thread, as lib/internal/worker.js drives it. */
 	const WorkerImpl = function (_url: unknown, env: Record<string, string> | null | undefined, execArgv: string[] | undefined, limits: Float64Array, trackUnmanagedFds: boolean, internal: boolean, name: string): any {
 		if (!internal) e.allowed();
 		// Node itself says which options it does not take, from an object that is never started.
 		if (execArgv || env?.NODE_OPTIONS) {
-			const probe = new native.Worker(null, env?.NODE_OPTIONS ? { NODE_OPTIONS: env.NODE_OPTIONS } : null, execArgv, limits, false, false, name);
-			if (probe.invalidExecArgv || probe.invalidNodeOptions) return probe;
-			probe.messagePort.close();
+			const invalid = invalidOptions(execArgv, env?.NODE_OPTIONS, limits);
+			if (invalid.invalidExecArgv || invalid.invalidNodeOptions) return invalid;
 		}
 		// undefined: the environment is the parent's own (SHARE_ENV); null: a copy of it.
 		const own: Record<string, string> = {}, vars: Record<string, string> = {};
@@ -117,7 +116,7 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 			if (mine && env === undefined) delete from[k];
 		}
 		const asked = limits.slice();
-		const handle = new native.Worker(null, env === undefined ? undefined : vars, real.execArgv, platformLimits(limits, native), true, false, name);
+		const handle = startThread(env === undefined ? undefined : vars, platformLimits(limits, native), true, name);
 		// What the program asked for, and V8's own choice of the rest.
 		const { getResourceLimits } = handle;
 		handle.getResourceLimits = () => getResourceLimits.call(handle).map((mb: number, i: number) => (asked[i]! > 0 ? asked[i] : mb));
@@ -132,7 +131,7 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 			const boot: WorkerBoot = {
 				init: {
 					t: "init", argv: [m.filename, ...m.argv ?? []], env: own, cwd: e.cwd(), pid: init.pid, uid: init.uid, gid: init.gid,
-					isTTY: { stdin: false, stdout: false, stderr: false }, rows: init.rows, cols: init.cols, sab, svc: init.svc, ids: init.ids,
+					isTTY: { stdin: false, stdout: false, stderr: false }, rows: init.rows, cols: init.cols, sab, svc: init.svc, ids: init.ids, scope: init.scope,
 					worker: {
 						threadId, doEval: m.doEval, execArgv: (execArgv ?? e.proc.execArgv).map(String), data: dataCh.port1, cwdCounter: m.cwdCounter, cwdSeen, trackUnmanagedFds, resourceLimits: asked, trace: e.trace(),
 					},
@@ -147,7 +146,8 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 				throw err;
 			}
 			post.call(port, {
-				...m, argv: undefined, filename: entry, doEval: false, environmentData: undefined, mainThreadPort: unused.port1,
+				// (The runtime is there by --require, whatever this says.)
+				...m, argv: undefined, filename: "", doEval: "classic", environmentData: undefined, mainThreadPort: unused.port1,
 				workerData: { __nodecompat: boot },
 			}, [hostCh.port1, dataCh.port1, unused.port1, m.publicPort]);
 			// The host serves this worker's requests on the other end.

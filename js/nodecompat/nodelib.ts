@@ -16,6 +16,8 @@ export interface NodeLib {
 	internalBinding(name: string): unknown;
 	primordials: unknown;
 	compile(code: string, params: string[], filename: string): Function;
+	/** Compile it now for the first compile() of the same. */
+	ahead?(code: string, params: string[], filename: string): void;
 }
 
 /** The modules compiled from source. */
