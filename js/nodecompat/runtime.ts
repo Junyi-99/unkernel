@@ -473,6 +473,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		readFile: (f) => { try { return fs.readFileSync(f, "utf8") as string; } catch { return undefined; } },
 		unlink: (f) => { try { fs.unlinkSync(f); } catch { /* gone already */ } },
 		writeFile: (f, data) => { fs.writeFileSync(f, data); },
+		compiled: (name) => loader.compiled(name),
 	});
 
 	// -- globals ----------------------------------------------------------------
@@ -586,7 +587,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		// Node's own lib/ on the guest (nodemods.ts), where the platform has it.
 		const moduleLib = plat.nodeLib ?? plat.fsLib;
 		const modules = moduleLib && createNodeModules({ lib: moduleLib, builtin, process: proc, cwd: () => cwd, hold, svc: guest.svc, option: options.option, optionsBinding: options.binding, evalString: (code, print) => loader.evalString(code, print) },
-			MODULES.filter((m) => !m.option || given(m.option)));
+			MODULES.filter((m) => (!m.option || given(m.option)) && (!m.native || plat.nodeLib)));
 		/** Whether a module is the platform's own (one that has no `nodeLib` keeps its own of those made here too). */
 		const isPlatforms = (name: string) => PASSTHROUGH.has(name) && !(plat.nodeLib && modules?.names.has(name));
 		// A module that would reach the host: it loads (packages require such modules without using them, as npm does
@@ -789,6 +790,8 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			},
 			/** An internal module of Node's lib/, on the guest (nodemods.ts). */
 			internal: (id: string): any => modules?.load(id),
+			/** A public module that is Node's own lib/ on the guest. */
+			compiled: (name: string): any => modules?.get(name),
 			/** The global console, as Node's bootstrap makes it. */
 			console(): any {
 				const c = modules?.load("internal/console/global");
@@ -836,6 +839,12 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		delete env.NODE_UNKERNEL_IPC;
 		guest.ipcChild(ipc);
 	}
+	if (env.NODE_CHANNEL_FD && !init.worker) {
+		const fd = parseInt(env.NODE_CHANNEL_FD, 10), mode = env.NODE_CHANNEL_SERIALIZATION_MODE || "json";
+		delete env.NODE_CHANNEL_FD;
+		delete env.NODE_CHANNEL_SERIALIZATION_MODE;
+		guest.forkChild(fd, mode);
+	}
 	const guarded = (fn: () => void): void => {
 		try {
 			fn();
@@ -858,8 +867,14 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		if (script === undefined && fsLib && !init.worker && (terminal || given("--interactive"))) loader.internal("internal/main/repl");
 		else if (evalCode !== undefined) {
 			loader.evalString(evalCode, !init.worker && !!given("--print"));
-		} else if (script !== undefined) loader.runMain(script);
-		else if (args.length || !init.isTTY.stdin) {
+		} else if (script !== undefined) {
+			if (env.NODE_UNIQUE_ID && !init.worker) {
+				// A worker of node:cluster (as lib's initializeClusterIPC).
+				loader.builtin("cluster")._setupWorker();
+				delete env.NODE_UNIQUE_ID;
+			}
+			loader.runMain(script);
+		} else if (args.length || !init.isTTY.stdin) {
 			// `node -`, or `node` with a stdin that is not a terminal: the script is stdin's, run like -e.
 			const chunks: Uint8Array[] = [];
 			stdinStream.on("data", (c: Uint8Array) => chunks.push(c));

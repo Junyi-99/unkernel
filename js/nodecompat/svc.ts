@@ -9,12 +9,12 @@
 // This file is the only one that knows the wire format; childproc.ts,
 // net.ts, dns.ts build Node's modules on it.
 
-import { Args, type RawStat } from "./protocol.ts";
+import { Args, OP, type RawStat } from "./protocol.ts";
 import type { Answer, Bridge } from "./guestfs.ts";
 
-export const SVCOP = { CONNECT: 2, LISTEN: 3, WRITE: 4, WEOF: 5, READ: 6, FREE: 8, CLOSERD: 9, SEND: 10, RECV: 11 } as const;
-export const EV = { DATA: 3, EOF: 4, EXIT: 5, WACK: 6, CONNECTED: 7, CONNERR: 8, LISTENING: 9, LISTENERR: 10, ACCEPTED: 11, STREAMERR: 12, WINSIZE: 13, WATCHED: 14, DGRAM: 15, SENT: 16, DGRAMERR: 17 } as const;
-export const FSOP = { SPAWNSYNC: 27, KILL: 28, LOOKUP: 29, SPAWN: 30, TTY: 31, WATCH: 39, UDPBIND: 40, UDPFD: 41, UDPCTL: 42, IFADDRS: 43 } as const;
+export const SVCOP = { CONNECT: 2, LISTEN: 3, WRITE: 4, WEOF: 5, READ: 6, FREE: 8, CLOSERD: 9, SEND: 10, RECV: 11, WRITEFD: 15, RDSTOP: 16, SETOPT: 20, RESET: 21 } as const;
+export const EV = { DATA: 3, EOF: 4, EXIT: 5, WACK: 6, CONNECTED: 7, CONNERR: 8, LISTENING: 9, LISTENERR: 10, ACCEPTED: 11, STREAMERR: 12, WINSIZE: 13, WATCHED: 14, DGRAM: 15, SENT: 16, DGRAMERR: 17, HANDLE: 20 } as const;
+export const FSOP = { SPAWNSYNC: 27, KILL: 28, LOOKUP: 29, SPAWN: 30, TTY: 31, WATCH: 39, UDPBIND: 40, UDPFD: 41, UDPCTL: 42, IFADDRS: 43, PAIR: 45, BIND: 46, LISTEN: 47, OPEN: 48, DUPFD: 49, CHANFD: 50, SOCKOPT: 51, LOOKUPSERVICE: 52 } as const;
 
 /** Data bytes per frame (a frame is at most 65535 bytes, the header of a request 6). */
 const CHUNK = 60000;
@@ -156,22 +156,42 @@ export interface Svc {
 	/** Watch a path on channel `id` (EV.WATCHED): an errno (0: watching). */
 	watch(id: number, path: string): number;
 	connect(id: number, kind: 0 | 1, host: string, port: number): void;
-	listen(id: number, kind: 0 | 1, host: string, port: number, backlog: number): void;
-	write(id: number, stream: number, data: Uint8Array): void;
+	/** `flags`: BIND. */
+	listen(id: number, kind: 0 | 1, host: string, port: number, backlog: number, flags?: number): void;
+	/** With `handle`, a channel, its socket goes along (only on the IPC channels of pair() and open()). */
+	write(id: number, stream: number, data: Uint8Array, handle?: number): void;
 	weof(id: number, stream: number): void;
 	read(id: number, stream: number, n: number): void;
+	/** Take back what read() granted and is not used. */
+	readStop(id: number, stream: number): void;
 	closeRead(id: number, stream: number): void;
 	free(id: number): void;
 	/** A request on a channel, and a blocking one: for the modules with operations of their own (udpbinding.ts). */
 	request(id: number, op: number, a: Args): void;
 	call(op: number, a: Args): Answer;
+	callAsync(op: number, a: Args): Promise<Answer>;
 	spawnSync(s: SpawnSpec, opts: { timeout?: number; killSignal?: number; maxBuffer?: number; input?: Uint8Array; inputFile?: string }): SyncResult;
+	/** An IPC channel on `id`: the descriptor of its other end, for a child (then closeFd()). */
+	pair(id: number): { fd: number; errno: number };
+	/** A descriptor of a socket channel's, for a child too. */
+	dupFd(id: number): { fd: number; errno: number };
+	closeFd(fd: number): void;
+	/** Sockets made at once, on channel `id`: bound to a path or an address, listening (one of bind(), open() or EV.HANDLE), from an open descriptor. */
+	bind(id: number, kind: 0 | 1, host: string, port: number, flags: number): SocketAnswer;
+	listenOn(id: number, backlog: number): SocketAnswer;
+	open(id: number, fd: number, ipc: boolean): SocketAnswer;
 	/** kill(2) in the guest: an errno (0: done). */
 	kill(pid: number, sig: number): number;
-	lookup(host: string, family: 0 | 4 | 6): Promise<Array<{ address: string; family: 4 | 6 }> | { errno: number }>;
+	/** `flags`: getaddrinfo's, as Linux has them. */
+	lookup(host: string, family: 0 | 4 | 6, flags?: number): Promise<Array<{ address: string; family: 4 | 6 }> | { errno: number }>;
 	/** Called with each SVCEVT payload (runtime.ts routes the host's messages here). */
 	onEvent(data: Uint8Array): void;
 }
+
+export interface SocketAnswer { errno: number; local?: Addr; remote?: Addr }
+
+/** Flags of bind() and listen(): libuv's UV_TCP_IPV6ONLY and UV_TCP_REUSEPORT, and a path others may read or write. */
+export const BIND = { IPV6ONLY: 1, REUSEPORT: 2, READABLE: 4, WRITABLE: 8 } as const;
 
 export interface SvcDeps {
 	post(data: Uint8Array): void;
@@ -192,6 +212,18 @@ export function createSvc(deps: SvcDeps): Svc {
 		deps.post(f);
 	};
 	const noArgs = () => new Args();
+	/** The calls a guest of protocol version 3 may not have yet. */
+	const newer = (op: number, a: Args): Answer => {
+		const r = deps.bridge.sync(op, a.done());
+		if (r.errno === 38) throw Object.assign(new Error("this needs a newer guest: its kwcmd cannot pass sockets between processes (fork, cluster): update the base image"), { code: "ERR_UNSUPPORTED_OPERATION" });
+		return r;
+	};
+	const descriptor = (r: Answer) => ({ errno: r.errno, fd: r.errno ? -1 : i32(r.data) });
+	const socket = (r: Answer): SocketAnswer => {
+		if (r.errno) return { errno: r.errno };
+		const [local, o] = readAddr(r.data, 0);
+		return { errno: 0, local, remote: readAddr(r.data, o)[0] };
+	};
 
 	return {
 		alloc(h) {
@@ -217,17 +249,24 @@ export function createSvc(deps: SvcDeps): Svc {
 		connect(id, kind, host, port) {
 			request(id, SVCOP.CONNECT, new Args().u8(kind).str(host).u32(port));
 		},
-		listen(id, kind, host, port, backlog) {
-			request(id, SVCOP.LISTEN, new Args().u8(kind).str(host).u32(port).u32(backlog));
+		listen(id, kind, host, port, backlog, flags = 0) {
+			request(id, SVCOP.LISTEN, new Args().u8(kind).str(host).u32(port).u32(backlog).u32(flags));
 		},
-		write(id, stream, data) {
-			for (let o = 0; o < data.length; o += CHUNK) request(id, SVCOP.WRITE, new Args().u8(stream).bytes(data.subarray(o, o + CHUNK)));
+		write(id, stream, data, handle) {
+			for (let o = 0; o < data.length; o += CHUNK) {
+				const part = data.subarray(o, o + CHUNK);
+				if (handle !== undefined && !o) request(id, SVCOP.WRITEFD, new Args().u32(handle).u8(stream).bytes(part));
+				else request(id, SVCOP.WRITE, new Args().u8(stream).bytes(part));
+			}
 		},
 		weof(id, stream) {
 			request(id, SVCOP.WEOF, new Args().u8(stream));
 		},
 		read(id, stream, n) {
 			request(id, SVCOP.READ, new Args().u8(stream).u32(n));
+		},
+		readStop(id, stream) {
+			request(id, SVCOP.RDSTOP, new Args().u8(stream));
 		},
 		closeRead(id, stream) {
 			request(id, SVCOP.CLOSERD, new Args().u8(stream));
@@ -238,6 +277,7 @@ export function createSvc(deps: SvcDeps): Svc {
 		},
 		request,
 		call: (op, a) => deps.bridge.sync(op, a.done()),
+		callAsync: (op, a) => deps.bridge.async(op, a.done()),
 		spawnSync(s, opts) {
 			const a = new Args();
 			spawnArgs(a, s);
@@ -259,11 +299,19 @@ export function createSvc(deps: SvcDeps): Svc {
 			const stderr = d.slice(o + 4, o + 4 + n2);
 			return { spawnErrno: 0, pid, status: how ? null : val, signal: how ? signalName(val) : null, timedOut: !!(flags & 1), overflow: !!(flags & 2), stdout, stderr };
 		},
+		pair: (id) => descriptor(newer(FSOP.PAIR, new Args().u32(id))),
+		dupFd: (id) => descriptor(newer(FSOP.DUPFD, new Args().u32(id))),
+		closeFd(fd) {
+			deps.bridge.sync(OP.CLOSE, new Args().u32(fd).done());
+		},
+		bind: (id, kind, host, port, flags) => socket(newer(FSOP.BIND, new Args().u32(id).u8(kind).str(host).u32(port).u32(flags))),
+		listenOn: (id, backlog) => socket(newer(FSOP.LISTEN, new Args().u32(id).u32(backlog))),
+		open: (id, fd, ipc) => socket(newer(FSOP.OPEN, new Args().u32(id).u32(fd).u8(ipc ? 1 : 0))),
 		kill(pid, sig) {
 			return deps.bridge.sync(FSOP.KILL, new Args().u32(pid).u32(sig).done()).errno;
 		},
-		async lookup(host, family) {
-			const r: Answer = await deps.bridge.async(FSOP.LOOKUP, new Args().str(host).u8(family).done());
+		async lookup(host, family, flags = 0) {
+			const r: Answer = await deps.bridge.async(FSOP.LOOKUP, new Args().str(host).u8(family).u32(flags).done());
 			if (r.errno) return { errno: r.errno };
 			const out: Array<{ address: string; family: 4 | 6 }> = [];
 			for (let o = 0; o < r.data.length;) {
@@ -277,7 +325,10 @@ export function createSvc(deps: SvcDeps): Svc {
 			if (data.length < 5) return;
 			const dv = new DataView(data.buffer, data.byteOffset, data.length);
 			const id = dv.getUint32(0, true);
-			handlers.get(id)?.event(data[4]!, data.subarray(5));
+			const h = handlers.get(id);
+			if (h) h.event(data[4]!, data.subarray(5));
+			// A socket for a channel that was closed meanwhile.
+			else if (data[4] === EV.ACCEPTED || data[4] === EV.HANDLE) request(u32(data, 5), SVCOP.FREE, noArgs());
 		},
 	};
 }
@@ -342,9 +393,9 @@ export class Pipe {
 		this.#id = id;
 		this.#stream = stream;
 	}
-	/** Send `data`; cb runs when the guest has room for more. */
-	write(data: Uint8Array, cb: () => void): void {
-		this.#svc.write(this.#id, this.#stream, data);
+	/** Send `data` (with the socket of channel `handle`: Svc.write); cb runs when the guest has room for more. */
+	write(data: Uint8Array, cb: () => void, handle?: number): void {
+		this.#svc.write(this.#id, this.#stream, data, handle);
 		this.#inflight += data.length;
 		if (this.#inflight < WINDOW) cb();
 		else this.#waiter = cb;

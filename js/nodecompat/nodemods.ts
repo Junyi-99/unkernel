@@ -36,10 +36,14 @@ export interface ModuleSpec {
 	option?: string;
 	/** The ids of lib/ compiled here: `names`, and internal ones that reach what is the guest's or keep state of a program. */
 	compiled: RegExp;
+	/** Needs native bindings only Node has: not for the browser, where the module refuses when used. */
+	native?: true;
 	/** Modules to give instead of the platform's or the guest's, to what is compiled here. */
 	replaced?(d: ModuleDeps, require: (id: string) => any): Record<string, () => unknown>;
+	/** What the modules compiled here get for a public one that the program has not loaded (all of it would cost them more than they ask of it). */
+	unloaded?: Record<string, unknown>;
 	/** internalBinding(name) for what is compiled here; undefined: the platform's. */
-	binding?(name: string, d: ModuleDeps, require: (id: string) => any): unknown;
+	binding?(name: string, d: ModuleDeps, require: (id: string) => any, internalBinding: (name: string) => any): unknown;
 }
 
 /** Built-in modules there are only as node:NAME. */
@@ -50,16 +54,18 @@ export function createNodeModules(d: ModuleDeps, specs: readonly ModuleSpec[]) {
 	const cache = new Map<string, { exports: any }>();
 	const own = new Map<string, unknown>();
 	const replaced = new Map<string, () => unknown>();
+	const unloaded = new Map(specs.flatMap((s) => Object.entries(s.unloaded ?? {})));
 	const bindings = new Map<string, unknown>();
 
-	const internalBinding = (name: string): unknown => {
+	const internalBinding = (name: string): any => {
 		if (!bindings.has(name)) {
 			let b: unknown;
-			for (const s of specs) if ((b = s.binding?.(name, d, require)) !== undefined) break;
+			for (const s of specs) if ((b = s.binding?.(name, d, load, internalBinding)) !== undefined) break;
 			bindings.set(name, b ?? (name === "options" ? d.optionsBinding() : d.lib.internalBinding(name)));
 		}
 		return bindings.get(name);
 	};
+	const load = (id: string): any => (!cache.has(id) && unloaded.get(id)) || require(id);
 	function require(id: string): any {
 		id = id.replace(/^node:/, "");
 		const r = replaced.get(id);
@@ -74,14 +80,14 @@ export function createNodeModules(d: ModuleDeps, specs: readonly ModuleSpec[]) {
 		cache.set(id, m);
 		try {
 			const fn = d.lib.compile(d.lib.source(id), ["exports", "require", "module", "process", "internalBinding", "primordials"], `node:${id}`);
-			fn(m.exports, require, m, d.process, internalBinding, d.lib.primordials);
+			fn(m.exports, load, m, d.process, internalBinding, d.lib.primordials);
 		} catch (e) {
 			cache.delete(id);
 			throw e;
 		}
 		return m.exports;
 	}
-	for (const s of specs) for (const [id, make] of Object.entries(s.replaced?.(d, require) ?? {})) replaced.set(id, make);
+	for (const s of specs) for (const [id, make] of Object.entries(s.replaced?.(d, load) ?? {})) replaced.set(id, make);
 
 	return { names, load: require, get: (name: string): any => (names.has(name) ? require(name) : undefined) };
 }

@@ -8,11 +8,12 @@ import { createChildProcess } from "./childproc.ts";
 import { createDns } from "./dns.ts";
 import { createFetch } from "./fetch.ts";
 import { createHttp } from "./http.ts";
+import { Args } from "./protocol.ts";
 import { createNet } from "./net.ts";
 import { createNodeChildProcess } from "./nodechild.ts";
 import { createNodeHttp, type NodeLib } from "./nodelib.ts";
 import { createTls } from "./tls.ts";
-import { createSvc, EV, type Svc } from "./svc.ts";
+import { createSvc, EV, FSOP, type Svc } from "./svc.ts";
 import type { Bridge } from "./guestfs.ts";
 
 export interface GuestNetDeps {
@@ -29,10 +30,14 @@ export interface GuestNetDeps {
 	writeFile(path: string, data: Uint8Array): void;
 	/** The guest's node:fs, for a platform's own node:tls. */
 	fs: unknown;
+	/** One of these modules as Node's own lib/ has it (modules/net.ts); undefined where the platform cannot run it. */
+	compiled(name: string): any;
 }
 
 /** The names builtin() answers for. */
 export const GUEST_MODULES = ["child_process", "net", "dns", "dns/promises", "http", "https", "tls", "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server"] as const;
+
+const ENOSYS = 38;
 
 export function createGuestNet(d: GuestNetDeps) {
 	let svc: Svc | undefined;
@@ -52,6 +57,13 @@ export function createGuestNet(d: GuestNetDeps) {
 		return cache.get(name);
 	};
 	const plat = d.plat;
+	// Node's own net and all that is built on it, where the platform can run it and the guest's kwcmd has what it needs;
+	// the modules written here elsewhere, or with NODECOMPAT_NET=own in the environment (to compare the two).
+	let isNode: boolean | undefined;
+	const node = (name: string): any => {
+		isNode ??= !!plat.nodeLib && d.process.env.NODECOMPAT_NET !== "own" && (!d.available || need().call(FSOP.CHANFD, new Args().u32(0).u8(0)).errno !== ENOSYS);
+		return isNode ? d.compiled(name) : undefined;
+	};
 	const net = () => lazy("net", () => createNet({
 		svc: need(), hold: d.hold, Buffer: plat.require("buffer").Buffer, EventEmitter: plat.require("events").EventEmitter,
 		Duplex: plat.require("stream").Duplex, host: plat.require("net"), addAbortSignal: plat.require("stream").addAbortSignal,
@@ -91,8 +103,10 @@ export function createGuestNet(d: GuestNetDeps) {
 		/** The process and socket service itself (nodemods.ts). */
 		svc: need,
 		/** The guest-network fetch to install as the global one. */
-		fetch: (hostFetch: typeof fetch) => createFetch({ http: http().http, https: http().https, zlib: plat.require("zlib"), Readable: plat.require("stream").Readable, hostFetch }),
+		fetch: (hostFetch: typeof fetch) => createFetch({ http: node("http") ?? http().http, https: () => node("https") ?? http().https(), zlib: plat.require("zlib"), Readable: plat.require("stream").Readable, hostFetch }),
 		builtin(name: string): any {
+			const m = node(name);
+			if (m) return m;
 			switch (name) {
 				case "child_process": return ownNode() ? nodeCp() : cp().module;
 				case "net": return net();
@@ -135,6 +149,10 @@ export function createGuestNet(d: GuestNetDeps) {
 		/** In a forked child: the IPC channel to the parent. */
 		ipcChild(path: string): void {
 			cp().ipcChild(path);
+		},
+		/** The same where the parent runs Node's own child_process, or is a real Node: over an inherited descriptor. */
+		forkChild(fd: number, serialization: string): void {
+			(node("child_process") ?? nodeCp())._forkChild(fd, serialization);
 		},
 	};
 }

@@ -7,6 +7,7 @@
 // socket in the guest: the child connects to the path in NODE_UNKERNEL_IPC
 // and both ends speak lines of JSON, which is Node's own "json" serialization.
 
+import type { NetBinding } from "./netbinding.ts";
 import { errnoError, i32, Pipe as WritePipe, Pump, signalName, u32, EV, type ChanHandler, type Svc, type SpawnSpec } from "./svc.ts";
 
 export interface ChildBindingDeps {
@@ -22,6 +23,18 @@ export interface ChildBindingDeps {
 	writeFile(path: string, data: Uint8Array): void;
 	/** net.ts's createServer, for fork's IPC. */
 	net(): any;
+	/** netbinding.ts's Pipe, where Node's own net runs: then a child can have any number of pipes, sockets as its stdio, and Node's own IPC. */
+	Pipe?: NetBinding["Pipe"];
+	/** An errno of the guest's as the platform has it (netbinding.ts); without it, as Linux has it. */
+	uv?(errno: number): number;
+}
+
+/** What a child's process needs of the pipes to it. */
+interface ChildPipe {
+	attach(id: number, stream: number, ended: () => void): void;
+	event(kind: number, p: Uint8Array): void;
+	fail(): void;
+	readonly stdioEnded: boolean;
 }
 
 const E = { ESRCH: 3, EBADF: 9, EINVAL: 22, EPIPE: 32, ENOBUFS: 105, ETIMEDOUT: 110, ENOTSUP: 95 };
@@ -39,7 +52,7 @@ interface StdioEntry {
 }
 
 export function createChildBinding(d: ChildBindingDeps) {
-	const { svc, Buffer: Buf } = d;
+	const { svc, Buffer: Buf, uv = (errno) => -errno } = d;
 	const streamBaseState = new Int32Array(5);
 	let seq = 0;
 
@@ -88,8 +101,8 @@ export function createChildBinding(d: ChildBindingDeps) {
 		get stdin(): boolean {
 			return this.#stream === 0;
 		}
-		get ended(): boolean {
-			return this.#ended || this.#closed;
+		get stdioEnded(): boolean {
+			return this.stdin || this.#ended || this.#closed;
 		}
 
 		// -- stdio ----------------------------------------------------------------
@@ -108,23 +121,18 @@ export function createChildBinding(d: ChildBindingDeps) {
 				});
 		}
 		/** The channel's events for this pipe. */
-		data(p: Uint8Array): void {
-			this.#pump?.data(p);
-		}
-		eof(): void {
-			this.#pump?.end();
-		}
-		acked(n: number): void {
-			this.#out?.acked(n);
-		}
-		broke(errno: number): void {
-			if (this.#out) {
+		event(kind: number, p: Uint8Array): void {
+			if (kind === EV.DATA) this.#pump?.data(p.subarray(1));
+			else if (kind === EV.EOF) this.#pump?.end();
+			else if (kind === EV.WACK) this.#out?.acked(u32(p));
+			else if (this.#out) {
 				this.#out.broken();
-				this.onerror?.(errnoError(errno, "write"));
+				this.onerror?.(errnoError(i32(p, 1), "write"));
 			} else this.#pump?.end();
 		}
 		/** The spawn failed: nothing will come. */
 		fail(): void {
+			if (this.stdin) return;
 			this.#ended = true;
 			this.ondata?.(null);
 		}
@@ -233,7 +241,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 		onexit: ((code: number, signal: string) => void) | undefined;
 		pid: number | undefined;
 		#id = 0;
-		#pipes: Array<Pipe | undefined> = [];
+		#pipes: Array<ChildPipe | undefined> = [];
 		#exited = false;
 		#freed = false;
 		#held = false;
@@ -245,17 +253,35 @@ export function createChildBinding(d: ChildBindingDeps) {
 				const i = kv.indexOf("=");
 				env[i < 0 ? kv : kv.slice(0, i)] = i < 0 ? "" : kv.slice(i + 1);
 			}
-			// Node's own variables for its IPC: the guest's node (this runtime) is told the path instead.
-			delete env.NODE_CHANNEL_FD;
-			delete env.NODE_CHANNEL_SERIALIZATION_MODE;
+			if (!d.Pipe) {
+				// Node's own variables for its IPC: the guest's node (this runtime) is told the path instead.
+				delete env.NODE_CHANNEL_FD;
+				delete env.NODE_CHANNEL_SERIALIZATION_MODE;
+			}
 			const kinds: [number, number, number] = [0, 0, 0];
 			const fds: Array<[number, number]> = [];
-			const pipes: Array<Pipe | undefined> = [];
+			const pipes: Array<ChildPipe | undefined> = [];
+			/** The child's ends of the pipes made here. */
+			const ends: number[] = [];
+			const give = (i: number, fd: number) => {
+				if (i < 3) kinds[i] = 2;
+				fds.push([i, fd]);
+			};
 			const relays: Array<[Pipe, Pipe, number]> = [];
 			let ipc: Pipe | undefined;
 			for (let i = 0; i < stdio.length; i++) {
 				const s = stdio[i]!;
 				if (s.type === "ignore") continue;
+				if (d.Pipe && (s.ipc || i > 2) && s.handle && s.type !== "wrap") {
+					const fd: number = s.handle.pair();
+					if (fd < 0) {
+						for (const end of ends) svc.closeFd(end);
+						return fd;
+					}
+					ends.push(fd);
+					give(i, fd);
+					continue;
+				}
 				if (s.ipc) {
 					ipc = s.handle;
 					continue;
@@ -273,12 +299,15 @@ export function createChildBinding(d: ChildBindingDeps) {
 						kinds[i] = 2;
 						continue;
 					}
-					if (i < 3) kinds[i] = 2;
-					fds.push([i, fd]);
+					give(i, fd);
 					continue;
 				}
 				// 'wrap': another child's pipe, which this child's stdio is joined to.
 				const src = s.handle;
+				if (d.Pipe) {
+					give(i, src.share ? src.share() : src.fd);
+					continue;
+				}
 				if (s.type !== "wrap" || !(src instanceof Pipe) || src.isIpc || i > 2) return -E.EINVAL;
 				const relay = new Pipe(Pipe.SOCKET);
 				kinds[i] = 1;
@@ -291,15 +320,18 @@ export function createChildBinding(d: ChildBindingDeps) {
 			const spec: SpawnSpec = { file, args, env, cwd: dir, detached: !!(flags & processConstants.kProcessFlagDetached), uid, gid, stdio: kinds, fds };
 			this.#id = svc.alloc(this);
 			const r = svc.spawn(this.#id, spec);
+			for (const fd of ends) svc.closeFd(fd);
 			if (r.errno) {
 				svc.forget(this.#id);
 				this.#freed = true;
 				// EBADF is the caller's mistake: Node throws.
 				if (r.errno === E.EBADF) throw errnoError(r.errno, "spawn");
 				// What libuv leaves behind: pipes that end at once.
-				d.nextTick(() => pipes.forEach((p, i) => i > 0 && p?.fail()));
+				const fail = () => pipes.forEach((p) => p?.fail());
+				if (d.Pipe) fail();
+				else d.nextTick(fail);
 				ipc?.close();
-				return -r.errno;
+				return uv(r.errno);
 			}
 			this.pid = r.pid;
 			this.#pipes = pipes;
@@ -325,20 +357,18 @@ export function createChildBinding(d: ChildBindingDeps) {
 		event(kind: number, p: Uint8Array): void {
 			switch (kind) {
 				case EV.DATA:
-					this.#pipes[p[0]!]?.data(p.subarray(1));
-					break;
 				case EV.EOF:
-					this.#pipes[p[0]!]?.eof();
-					break;
 				case EV.STREAMERR:
-					this.#pipes[p[0]!]?.broke(i32(p, 1));
+					this.#pipes[p[0]!]?.event(kind, p);
 					break;
 				case EV.WACK:
-					this.#pipes[0]?.acked(u32(p));
+					this.#pipes[0]?.event(kind, p);
 					break;
 				case EV.EXIT: {
 					const how = p[0]!, val = i32(p, 1);
 					this.#exited = true;
+					// Node's own pipes keep the program for themselves.
+					if (d.Pipe) this.#release();
 					this.onexit?.(how ? 0 : val, how ? signalName(val) : "");
 					this.#maybeFree();
 					break;
@@ -350,7 +380,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 		#maybeFree(): void {
 			if (this.#freed || !this.#exited) return;
 			// (Its stdin is written by whoever owns the pipe, which may be another child.)
-			if (!this.#pipes.every((p, i) => i === 0 || !p || p.ended)) return;
+			if (!this.#pipes.every((p) => !p || p.stdioEnded)) return;
 			this.#freed = true;
 			svc.free(this.#id);
 			this.#release();
@@ -360,8 +390,8 @@ export function createChildBinding(d: ChildBindingDeps) {
 			this.#held = false;
 		}
 		kill(sig: number): number {
-			if (this.pid === undefined || this.#exited) return -E.ESRCH;
-			return -svc.kill(this.pid, sig);
+			if (this.pid === undefined || this.#exited) return uv(E.ESRCH);
+			return uv(svc.kill(this.pid, sig));
 		}
 		close(cb?: () => void): void {
 			if (cb) d.nextTick(cb);
@@ -398,7 +428,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 			for (let i = 0; i < stdio.length; i++) {
 				const s = stdio[i]!;
 				if (s.type === "pipe" || s.type === "overlapped") {
-					if (i > 2) return { error: -E.ENOTSUP, status: null, signal: null, output: null, pid: 0 };
+					if (i > 2) return { error: uv(E.ENOTSUP), status: null, signal: null, output: null, pid: 0 };
 					kinds[i] = 1;
 					if (i === 0 && s.input) input = new Uint8Array(s.input.buffer, s.input.byteOffset, s.input.byteLength);
 				} else if (s.type === "inherit" || s.type === "fd") {
@@ -427,11 +457,11 @@ export function createChildBinding(d: ChildBindingDeps) {
 			} finally {
 				if (inputFile) d.unlink(inputFile);
 			}
-			if (r.spawnErrno) return { error: -r.spawnErrno, status: null, signal: null, output: null, pid: 0 };
+			if (r.spawnErrno) return { error: uv(r.spawnErrno), status: null, signal: null, output: null, pid: 0 };
 			const out = (b: Uint8Array, piped: boolean) => (piped ? Buf.from(b) : null);
 			const res: any = { pid: r.pid, status: r.status, signal: r.signal, output: [null, out(r.stdout, kinds[1] === 1), out(r.stderr, kinds[2] === 1)] };
-			if (r.timedOut) res.error = -E.ETIMEDOUT;
-			else if (r.overflow) res.error = -E.ENOBUFS;
+			if (r.timedOut) res.error = uv(E.ETIMEDOUT);
+			else if (r.overflow) res.error = uv(E.ENOBUFS);
 			return res;
 		},
 	};

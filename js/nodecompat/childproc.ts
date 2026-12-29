@@ -585,12 +585,14 @@ export function createChildProcess(d: ProcDeps) {
 		sock.once("connect", () => {
 			ready = true;
 			for (const [line, cb] of queue.splice(0)) sock.write(line, cb ? () => cb(null) : undefined);
+			sync();
 		});
 		setupIpc(target, sock);
 		const realSend = target.channel.send;
 		target.channel.send = (msg: unknown, cb?: (e: Error | null) => void) => {
 			if (ready) return realSend(msg, cb);
 			queue.push([`${JSON.stringify(msg)}\n`, cb as any]);
+			sock.ref(); // the program does not end before it is sent
 			return true;
 		};
 		target.send = (msg: unknown, handle?: unknown, _opts?: unknown, cb?: (e: Error | null) => void) => {
@@ -599,7 +601,7 @@ export function createChildProcess(d: ProcDeps) {
 		};
 		target.disconnect = () => target.channel.disconnect();
 		sock.unref();
-		const sync = () => (target.listenerCount("message") + target.listenerCount("disconnect") > 0 ? sock.ref() : sock.unref());
+		const sync = () => (queue.length || target.listenerCount("message") + target.listenerCount("disconnect") > 0 ? sock.ref() : sock.unref());
 		target.on("newListener", (ev: string) => {
 			if (ev === "message" || ev === "disconnect") process.nextTick(sync);
 		});

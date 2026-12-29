@@ -94,19 +94,30 @@
  * can bound what it has in flight. SVCREQ ops (str: u32 length, bytes):
  *   (SPAWN is FSREQ op 30, u32 channel then the arguments of op 27 below,
  *             so that its answer, the pid or an errno, is at once)
- *   2 CONNECT u8 kind (0 TCP, 1 UNIX), str host or path, u32 port: DNS here
- *   3 LISTEN  u8 kind, str host or path ("": any), u32 port, u32 backlog
+ *   2 CONNECT u8 kind (0 TCP, 1 UNIX), str host or path, u32 port: DNS here;
+ *             the socket is a new one, or the channel's (FSREQ op 46)
+ *   3 LISTEN  u8 kind, str host or path ("": any), u32 port, u32 backlog,
+ *             then maybe u32 flags (BIND_*)
  *   4 WRITE   u8 stream, bytes
  *   5 WEOF    u8 stream: no more writes (stdin ends; a socket's FIN)
  *   6 READ    u8 stream, u32 n: grant n more bytes of credit
- *   8 FREE    close all of it (a process is not killed, but still reaped)
+ *   8 FREE    close all of it (a process is not killed, but still reaped),
+ *             a socket after what was written to it is out
  *   9 CLOSERD u8 stream: no more reading of the stream
+ *   15 WRITEFD u32 channel, u8 stream, bytes: WRITE to an IPC channel (FSREQ
+ *             ops 45, 48) with that channel's socket (SCM_RIGHTS). One waits at
+ *             a time: another goes without its socket, as when a process has no
+ *             room for one, and Node's IPC sends that message again
+ *   16 RDSTOP u8 stream: take back the credit granted
+ *   20 SETOPT an option of a socket, as sock_option() has it
+ *   21 RESET  FREE, with an RST instead of a FIN
  * SVCEVT kinds: 3 DATA u8 stream,
  * bytes; 4 EOF u8 stream; 5 EXIT u8 how (0 exit, 1 signal), i32 status or
  * signal number (of a process started by op 30); 6 WACK u32 bytes written; 7 CONNECTED local, remote; 8
  * CONNERR i32 errno; 9 LISTENING local; 10 LISTENERR i32; 11 ACCEPTED u32
  * channel, local, remote; 12 STREAMERR u8 stream, i32 errno (then the
- * stream is over). An address is u8 family (4, 6, 0 UNIX), u32 port, str.
+ * stream is over), u8 1 if it is writing that failed; 20 HANDLE u32 channel, u8 SO_TYPE, local, remote: a socket
+ * that came with the next DATA. An address is u8 family (4, 6, 0 UNIX), u32 port, str.
  * Signals' numbers are Linux's.
  *
  * Datagram sockets are channels too, for js/nodecompat/udpbinding.ts: FSREQ
@@ -141,6 +152,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -612,7 +624,7 @@ static sigset_t par_mask;	/* this process's (SIGCHLD is blocked once there are a
 static int sigfd = -1;
 
 /* A string argument, allocated. */
-static char *rdstr_a(struct rd *r)
+static char *rdstr_n(struct rd *r, size_t *len)
 {
 	uint32_t n = rd32(r);
 	char *d;
@@ -630,7 +642,14 @@ static char *rdstr_a(struct rd *r)
 	d[n] = 0;
 	r->p += n;
 	r->left -= n;
+	if (len)
+		*len = n;
 	return d;
+}
+
+static char *rdstr_a(struct rd *r)
+{
+	return rdstr_n(r, NULL);
 }
 
 #define SPAWN_MAPS	32
@@ -796,9 +815,15 @@ static pid_t do_spawn(const struct spawnreq *q, int par[3])
 			else if (dup2(chd[i], i) < 0)
 				goto child_fail;
 		}
-		for (uint32_t m = 0; m < q->maps; m++)
-			if (dup2(from[m], q->map[m].to) < 0)
+		for (uint32_t m = 0; m < q->maps; m++) {
+			int to = q->map[m].to, fl;
+
+			if (dup2(from[m], to) < 0)
 				goto child_fail;
+			/* One of our sockets as its stdio: what most programs read and write blocks (libuv does this too). */
+			if (to < 3 && (fl = fcntl(to, F_GETFL)) >= 0 && (fl & O_NONBLOCK))
+				fcntl(to, F_SETFL, fl & ~O_NONBLOCK);
+		}
 		if (q->cwd && q->cwd[0] && chdir(q->cwd))
 			goto child_fail;
 		if (q->gid != 0xffffffffu && setgid(q->gid))
@@ -1046,7 +1071,11 @@ static int op_kill(struct rd *r)
 	return r->bad ? EINVAL : kill(pid, sig) ? errno : 0;
 }
 
-/* LOOKUP (op 29): str host, u8 family (0 any, 4, 6) -> (u8 family, u8 len, address)*; a failure is 1000 + the getaddrinfo error. */
+/*
+ * LOOKUP (op 29): str host, u8 family (0 any, 4, 6), then maybe u32 AI_
+ * flags -> (u8 family, u8 len, address)*; a failure is 1000 + the
+ * getaddrinfo error.
+ */
 static int op_lookup(struct rd *r, struct buf *b)
 {
 	char host[PATH_MAX];
@@ -1056,6 +1085,10 @@ static int op_lookup(struct rd *r, struct buf *b)
 	if (rdstr(r, host) || !r->left)
 		return EINVAL;
 	fam = r->p[0];
+	r->p++;
+	r->left--;
+	if (r->left)
+		hints.ai_flags = rd32(r) & (AI_ADDRCONFIG | AI_V4MAPPED | AI_ALL);
 	hints.ai_family = fam == 4 ? AF_INET : fam == 6 ? AF_INET6 : AF_UNSPEC;
 	rc = getaddrinfo(host, NULL, &hints, &res);
 	if (rc)
@@ -1082,8 +1115,41 @@ static int op_lookup(struct rd *r, struct buf *b)
 	return 0;
 }
 
+/* LOOKUPSERVICE (op 52): str address, u32 port -> str host, str service; a failure as LOOKUP's. */
+static int op_lookupservice(struct rd *r, struct buf *b)
+{
+	char addr[PATH_MAX], host[NI_MAXHOST], serv[NI_MAXSERV], ps[16];
+	struct addrinfo hints = { .ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICHOST | AI_NUMERICSERV }, *res;
+	const char *out[2] = { host, serv };
+	int rc;
+
+	if (rdstr(r, addr))
+		return EINVAL;
+	snprintf(ps, sizeof(ps), "%u", rd32(r));
+	if (r->bad)
+		return EINVAL;
+	rc = getaddrinfo(addr, ps, &hints, &res);
+	if (rc)
+		return 1000 + (rc < 0 ? -rc : rc);
+	rc = getnameinfo(res->ai_addr, res->ai_addrlen, host, sizeof(host), serv, sizeof(serv), NI_NAMEREQD);
+	freeaddrinfo(res);
+	if (rc)
+		return 1000 + (rc < 0 ? -rc : rc);
+	for (int i = 0; i < 2; i++)
+		if (bput32(b, strlen(out[i])) || bput(b, out[i], strlen(out[i])))
+			return ENOMEM;
+	return 0;
+}
+
 static int op_spawn(struct rd *r, struct buf *b);
 static int op_watch(struct rd *r);
+static int op_chanfd(struct rd *r, struct buf *b);
+static int op_sockopt(struct rd *r, struct buf *b);
+static int op_pair(struct rd *r, struct buf *b);
+static int op_bind(struct rd *r, struct buf *b);
+static int op_listen(struct rd *r, struct buf *b);
+static int op_open(struct rd *r, struct buf *b);
+static int op_dupfd(struct rd *r, struct buf *b);
 static int op_udpbind(struct rd *r);
 static int op_udpfd(struct rd *r, struct buf *b);
 static int op_udpctl(struct rd *r, struct buf *b);
@@ -1466,6 +1532,22 @@ static int do_fs(unsigned int op, struct rd *r, struct buf *b)
 	}
 	case 39:	/* WATCH: see op_watch() */
 		return op_watch(r);
+	case 45:	/* PAIR: see op_pair() */
+		return op_pair(r, b);
+	case 46:	/* BIND: see op_bind() */
+		return op_bind(r, b);
+	case 47:	/* LISTEN: see op_listen() */
+		return op_listen(r, b);
+	case 48:	/* OPEN: see op_open() */
+		return op_open(r, b);
+	case 49:	/* DUPFD: see op_dupfd() */
+		return op_dupfd(r, b);
+	case 50:	/* CHANFD: see op_chanfd() */
+		return op_chanfd(r, b);
+	case 51:	/* SOCKOPT: see op_sockopt() */
+		return op_sockopt(r, b);
+	case 52:	/* LOOKUPSERVICE: see op_lookupservice() */
+		return op_lookupservice(r, b);
 	case 40:	/* UDPBIND: see op_udpbind() */
 		return op_udpbind(r);
 	case 41:	/* UDPFD: see op_udpfd() */
@@ -1557,6 +1639,11 @@ static void fs_request(const unsigned char *f, size_t len)
 #define EV_DGRAM	15
 #define EV_SENT		16
 #define EV_DGRAMERR	17
+#define EV_HANDLE	20
+#define BIND_V6ONLY	1	/* libuv's UV_TCP_IPV6ONLY and UV_TCP_REUSEPORT */
+#define BIND_REUSEPORT	2
+#define BIND_READABLE	4	/* a path others may read (UV_READABLE), write */
+#define BIND_WRITABLE	8
 #define READ_MAX	60000
 #define BACKLOG_MAX	(1u << 20)	/* queued toward the host: stop reading above this */
 #define CREDIT_MAX	(4u << 20)
@@ -1574,11 +1661,15 @@ struct chan {
 	unsigned char *wq;	/* writes the fd did not take yet */
 	size_t wlen, woff;
 	int weof;
+	int drain;		/* freed by the host: closes once what was written is out */
 	int connecting;
 	struct sockaddr_storage cand[NCAND];
 	socklen_t candlen[NCAND];
 	int ncand, icand;
-	char name[NAME_MAX + 1];	/* CH_WATCH: the watched path's own name */
+	char name[NAME_MAX + 1];	/* CH_WATCH: the watched path's own name; a bound socket: its path */
+	int ipc;		/* sockets may come with what it reads */
+	int sfd;		/* a socket to send with the byte at `sat` of wq (-1) */
+	size_t sat;
 	struct dgram *dg;	/* CH_DGRAM */
 };
 
@@ -1607,7 +1698,7 @@ static struct chan *chan_new(uint32_t id, int kind)
 				return NULL;
 			c->id = id;
 			c->kind = kind;
-			c->wfd = -1;
+			c->wfd = c->sfd = -1;
 			for (int j = 0; j < 3; j++)
 				c->rfd[j] = -1;
 			chans[i] = c;
@@ -1631,6 +1722,11 @@ static void chan_close_fds(struct chan *c)
 	if (c->wfd >= 0)
 		close(c->wfd);
 	c->wfd = -1;
+	if (c->sfd >= 0)
+		close(c->sfd);
+	c->sfd = -1;
+	if (c->kind != CH_WATCH && c->name[0])
+		unlink(c->name);	/* as libuv does */
 	free(c->wq);
 	c->wq = NULL;
 	c->wlen = c->woff = 0;
@@ -1668,6 +1764,16 @@ static void evt_stream(uint32_t chan, unsigned int kind, int stream, int err)
 	t[0] = stream;
 	put32(t + 1, err);
 	evt(chan, kind, t, kind == EV_STREAMERR ? 5 : 1);
+}
+
+/* Stream 0 did not take what was written: STREAMERR, and u8 1 to tell it from a failed read. */
+static void evt_werr(uint32_t chan, int err)
+{
+	unsigned char t[6] = { 0 };
+
+	put32(t + 1, err);
+	t[5] = 1;
+	evt(chan, EV_STREAMERR, t, 6);
 }
 
 /* u8 family (4, 6, 0 UNIX), u32 port, str */
@@ -2423,7 +2529,7 @@ static int connect_next(struct chan *c, int last_err)
 {
 	while (c->icand < c->ncand) {
 		int i = c->icand++;
-		int fd = sock_open(&c->cand[i]);
+		int fd = c->rfd[0] >= 0 ? c->rfd[0] : sock_open(&c->cand[i]);	/* one that is bound (BIND) */
 
 		if (fd < 0) {
 			last_err = errno;
@@ -2436,24 +2542,23 @@ static int connect_next(struct chan *c, int last_err)
 		}
 		last_err = errno;
 		close(fd);
+		c->rfd[0] = c->wfd = -1;
 	}
 	return last_err ? last_err : ECONNREFUSED;
 }
 
-static int fill_addr(struct sockaddr_storage *sa, socklen_t *len, int kind, const char *host, unsigned int port)
+/* The address of a UNIX socket: a path, or an abstract name (its first byte 0). */
+static int fill_addr(struct sockaddr_storage *sa, socklen_t *len, const char *path, size_t n)
 {
-	memset(sa, 0, sizeof(*sa));
-	if (kind == 1) {
-		struct sockaddr_un *u = (void *)sa;
+	struct sockaddr_un *u = (void *)sa;
 
-		if (strlen(host) >= sizeof(u->sun_path))
-			return ENAMETOOLONG;
-		u->sun_family = AF_UNIX;
-		strcpy(u->sun_path, host);
-		*len = sizeof(*u);
-		return 0;
-	}
-	return -1;
+	memset(sa, 0, sizeof(*sa));
+	if (n >= sizeof(u->sun_path))
+		return ENAMETOOLONG;
+	u->sun_family = AF_UNIX;
+	memcpy(u->sun_path, path, n);
+	*len = n && !path[0] ? offsetof(struct sockaddr_un, sun_path) + n : sizeof(*u);
+	return 0;
 }
 
 static void svc_connect(uint32_t id, struct rd *r)
@@ -2461,6 +2566,7 @@ static void svc_connect(uint32_t id, struct rd *r)
 	char *host;
 	unsigned int kind, port;
 	struct chan *c;
+	size_t n = 0;
 	int rc;
 
 	if (r->left < 1)
@@ -2468,20 +2574,23 @@ static void svc_connect(uint32_t id, struct rd *r)
 	kind = r->p[0];
 	r->p++;
 	r->left--;
-	host = rdstr_a(r);
+	host = rdstr_n(r, &n);
 	port = rd32(r);
-	if (!host || r->bad || chan_find(id)) {
+	/* The channel is there already when its socket was bound. */
+	c = chan_find(id);
+	if (!host || r->bad || (c && (c->kind != CH_SOCK || c->rfd[0] < 0 || c->ncand))) {
 		free(host);
 		return;
 	}
-	c = chan_new(id, CH_SOCK);
+	if (!c)
+		c = chan_new(id, CH_SOCK);
 	if (!c) {
 		free(host);
 		evt_i32(id, EV_CONNERR, EMFILE);
 		return;
 	}
 	if (kind == 1) {
-		rc = fill_addr(&c->cand[0], &c->candlen[0], 1, host, port);
+		rc = fill_addr(&c->cand[0], &c->candlen[0], host, n);
 		c->ncand = rc ? 0 : 1;
 	} else {
 		struct addrinfo hints = { .ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV }, *res, *a;
@@ -2492,6 +2601,7 @@ static void svc_connect(uint32_t id, struct rd *r)
 		if (rc) {
 			free(host);
 			evt_i32(id, EV_CONNERR, 1000 + (rc < 0 ? -rc : rc));
+			chan_close_fds(c);
 			chan_release(c);
 			return;
 		}
@@ -2509,6 +2619,7 @@ static void svc_connect(uint32_t id, struct rd *r)
 		rc = connect_next(c, 0);
 	if (rc) {
 		evt_i32(id, EV_CONNERR, rc);
+		chan_close_fds(c);
 		chan_release(c);
 	}
 }
@@ -2523,62 +2634,25 @@ static void sock_connected(struct chan *c)
 	evt(c->id, EV_CONNECTED, t, n);
 }
 
-static void svc_listen(uint32_t id, struct rd *r)
+/* A socket bound to a path (kind 1) or a host ("": any) and port: 0, an errno, or 1000 + getaddrinfo()'s. */
+static int bind_socket(struct chan *c, int kind, const char *host, size_t n, unsigned int port, unsigned int flags)
 {
-	char *host;
-	unsigned int kind, port, backlog;
-	struct chan *c;
 	struct sockaddr_storage sa;
 	socklen_t len = 0;
-	int fd = -1, err = 0, one = 1;
+	int fd, err, one = 1, v6only = !!(flags & BIND_V6ONLY);
 
-	if (r->left < 1)
-		return;
-	kind = r->p[0];
-	r->p++;
-	r->left--;
-	host = rdstr_a(r);
-	port = rd32(r);
-	backlog = rd32(r);
-	if (!host || r->bad || chan_find(id)) {
-		free(host);
-		return;
-	}
-	c = chan_new(id, CH_LISTEN);
-	if (!c) {
-		free(host);
-		evt_i32(id, EV_LISTENERR, EMFILE);
-		return;
-	}
+	memset(&sa, 0, sizeof(sa));
 	if (kind == 1) {
-		err = fill_addr(&sa, &len, 1, host, port);
-		if (!err) {
-			fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-			if (fd < 0)
-				err = errno;
-		}
+		err = fill_addr(&sa, &len, host, n);
+		if (err)
+			return err;
 	} else if (!host[0]) {
 		/* Any address: IPv6 with IPv4 mapped if the kernel has IPv6, else IPv4. */
 		struct sockaddr_in6 *a6 = (void *)&sa;
-		int zero = 0;
 
-		memset(&sa, 0, sizeof(sa));
-		fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-		if (fd >= 0) {
-			a6->sin6_family = AF_INET6;
-			a6->sin6_port = htons(port);
-			len = sizeof(*a6);
-			setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
-		} else {
-			struct sockaddr_in *a4 = (void *)&sa;
-
-			fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-			if (fd < 0)
-				err = errno;
-			a4->sin_family = AF_INET;
-			a4->sin_port = htons(port);
-			len = sizeof(*a4);
-		}
+		a6->sin6_family = AF_INET6;
+		a6->sin6_port = htons(port);
+		len = sizeof(*a6);
 	} else {
 		struct addrinfo hints = { .ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE | AI_NUMERICSERV }, *res;
 		char ps[16];
@@ -2586,41 +2660,352 @@ static void svc_listen(uint32_t id, struct rd *r)
 
 		snprintf(ps, sizeof(ps), "%u", port);
 		rc = getaddrinfo(host, ps, &hints, &res);
-		if (rc) {
-			err = 1000 + (rc < 0 ? -rc : rc);
-		} else {
-			memcpy(&sa, res->ai_addr, res->ai_addrlen);
-			len = res->ai_addrlen;
-			fd = socket(res->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-			if (fd < 0)
-				err = errno;
-			freeaddrinfo(res);
-		}
+		if (rc)
+			return 1000 + (rc < 0 ? -rc : rc);
+		memcpy(&sa, res->ai_addr, res->ai_addrlen);
+		len = res->ai_addrlen;
+		freeaddrinfo(res);
 	}
-	free(host);
-	if (!err) {
-		if (kind != 1)
-			setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-		if (bind(fd, (struct sockaddr *)&sa, len) || listen(fd, backlog ? backlog : 511))
-			err = errno;
+	fd = socket(sa.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0 && kind != 1 && !host[0]) {
+		struct sockaddr_in *a4 = (void *)&sa;
+
+		memset(&sa, 0, sizeof(sa));
+		a4->sin_family = AF_INET;
+		a4->sin_port = htons(port);
+		len = sizeof(*a4);
+		fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	}
-	if (err) {
-		if (fd >= 0)
-			close(fd);
-		evt_i32(id, EV_LISTENERR, err);
-		chan_release(c);
-		return;
+	if (fd < 0)
+		return errno;
+	if (sa.ss_family == AF_INET6)
+		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+	if (kind != 1)
+		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	if (((flags & BIND_REUSEPORT) && setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one))) ||
+	    bind(fd, (struct sockaddr *)&sa, len)) {
+		err = errno;
+		close(fd);
+		return err;
+	}
+	if (kind == 1) {
+		struct stat st;
+
+		strcpy(c->name, host);
+		if ((flags & (BIND_READABLE | BIND_WRITABLE)) && !stat(host, &st))
+			chmod(host, (st.st_mode & 07777) | (flags & BIND_READABLE ? 0444 : 0) | (flags & BIND_WRITABLE ? 0222 : 0));
 	}
 	c->rfd[0] = fd;
-	{
-		unsigned char t[ADDR_MAX];
-		struct sockaddr_storage loc;
-		socklen_t l = sizeof(loc);
+	return 0;
+}
 
-		memset(&loc, 0, sizeof(loc));
-		getsockname(fd, (struct sockaddr *)&loc, &l);
-		evt(id, EV_LISTENING, t, put_addr(t, &loc));
+static void svc_listen(uint32_t id, struct rd *r)
+{
+	char *host;
+	size_t n = 0;
+	unsigned int kind, port, backlog, flags;
+	struct chan *c;
+	unsigned char t[2 * ADDR_MAX];
+	int err;
+
+	if (r->left < 1)
+		return;
+	kind = r->p[0];
+	r->p++;
+	r->left--;
+	host = rdstr_n(r, &n);
+	port = rd32(r);
+	backlog = rd32(r);
+	flags = r->left ? rd32(r) : 0;
+	if (!host || r->bad || chan_find(id)) {
+		free(host);
+		return;
 	}
+	c = chan_new(id, CH_LISTEN);
+	err = c ? bind_socket(c, kind, host, n, port, flags) : EMFILE;
+	free(host);
+	if (!err && listen(c->rfd[0], backlog ? backlog : 511))
+		err = errno;
+	if (err) {
+		evt_i32(id, EV_LISTENERR, err);
+		if (c) {
+			chan_close_fds(c);
+			chan_release(c);
+		}
+		return;
+	}
+	/* (The remote address there is none of is not looked at.) */
+	put_addrs(t, c->rfd[0], NULL);
+	evt(id, EV_LISTENING, t, 6 + t[5]);
+}
+
+/* PAIR (FSREQ op 45): u32 channel -> i32 fd. A socket pair for a child's IPC: one end is the channel, the other a descriptor for SPAWN, closed by the host. */
+static int op_pair(struct rd *r, struct buf *b)
+{
+	uint32_t id = rd32(r);
+	struct chan *c;
+	int sv[2];
+
+	if (r->bad)
+		return EINVAL;
+	if (chan_find(id))
+		return EEXIST;
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv))
+		return errno;
+	c = chan_new(id, CH_SOCK);
+	if (!c) {
+		close(sv[0]);
+		close(sv[1]);
+		return EMFILE;
+	}
+	fd_nonblock(sv[0]);
+	c->rfd[0] = c->wfd = sv[0];
+	c->ipc = 1;
+	bput32(b, sv[1]);
+	return 0;
+}
+
+/* The answer of the ops below: the socket's local and remote addresses. */
+static int put_socket(struct chan *c, struct buf *b)
+{
+	unsigned char t[2 * ADDR_MAX];
+
+	bput(b, t, put_addrs(t, c->rfd[0], NULL));
+	return 0;
+}
+
+/* BIND (FSREQ op 46): u32 channel, u8 kind, str host or path, u32 port, u32 flags (BIND_*) -> local, remote. A socket that does not listen yet. */
+static int op_bind(struct rd *r, struct buf *b)
+{
+	uint32_t id = rd32(r), port, flags;
+	unsigned int kind;
+	struct chan *c;
+	char *host;
+	size_t n = 0;
+	int err;
+
+	if (r->bad || r->left < 1)
+		return EINVAL;
+	kind = r->p[0];
+	r->p++;
+	r->left--;
+	host = rdstr_n(r, &n);
+	port = rd32(r);
+	flags = rd32(r);
+	c = host && !r->bad && !chan_find(id) ? chan_new(id, CH_SOCK) : NULL;
+	if (!c) {
+		free(host);
+		return r->bad ? EINVAL : EMFILE;
+	}
+	err = bind_socket(c, kind, host, n, port, flags);
+	free(host);
+	if (err) {
+		chan_release(c);
+		return err;
+	}
+	return put_socket(c, b);
+}
+
+/* LISTEN (FSREQ op 47): u32 channel (of BIND, OPEN or a HANDLE event), u32 backlog -> local, remote. It accepts from now on. */
+static int op_listen(struct rd *r, struct buf *b)
+{
+	struct chan *c = chan_find(rd32(r));
+	uint32_t backlog = rd32(r);
+
+	if (r->bad || !c || (c->kind != CH_SOCK && c->kind != CH_LISTEN) || c->rfd[0] < 0)
+		return EBADF;
+	if (listen(c->rfd[0], backlog ? backlog : 511))
+		return errno;
+	c->kind = CH_LISTEN;
+	c->wfd = -1;
+	return put_socket(c, b);
+}
+
+/* OPEN (FSREQ op 48): u32 channel, i32 fd, u8 whether it is an IPC channel -> local, remote. The stream socket `fd` becomes the channel's. */
+static int op_open(struct rd *r, struct buf *b)
+{
+	uint32_t id = rd32(r);
+	int fd = (int)rd32(r), type = 0;
+	socklen_t l = sizeof(type);
+	struct chan *c;
+
+	if (r->bad || r->left < 1 || chan_find(id))
+		return EINVAL;
+	if (fd < 0 || fd == s || fd == sigfd)
+		return EBADF;
+	for (int i = 0; i < MAXCH; i++)
+		if (chans[i] && (chans[i]->rfd[0] == fd || chans[i]->wfd == fd))
+			return EBADF;
+	if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l))
+		return errno;
+	if (type != SOCK_STREAM)
+		return EINVAL;
+	c = chan_new(id, CH_SOCK);
+	if (!c)
+		return EMFILE;
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
+	fd_nonblock(fd);
+	c->rfd[0] = c->wfd = fd;
+	c->ipc = r->p[0];
+	return put_socket(c, b);
+}
+
+/* DUPFD (FSREQ op 49): u32 channel -> i32 fd: a descriptor of its socket for SPAWN, closed by the host. */
+static int op_dupfd(struct rd *r, struct buf *b)
+{
+	struct chan *c = chan_find(rd32(r));
+	int fd;
+
+	if (r->bad || !c || c->rfd[0] < 0)
+		return EBADF;
+	fd = fcntl(c->rfd[0], F_DUPFD_CLOEXEC, 3);
+	if (fd < 0)
+		return errno;
+	bput32(b, fd);
+	return 0;
+}
+
+/* CHANFD (FSREQ op 50): u32 channel, u8 stream -> i32 fd: this process's own descriptor of it, which stays the channel's. */
+static int op_chanfd(struct rd *r, struct buf *b)
+{
+	struct chan *c = chan_find(rd32(r));
+	int fd;
+
+	if (r->bad || r->left < 1 || r->p[0] > 2 || !c)
+		return EBADF;
+	fd = c->rfd[r->p[0]] >= 0 ? c->rfd[r->p[0]] : r->p[0] == 0 ? c->wfd : -1;
+	if (fd < 0)
+		return EBADF;
+	bput32(b, fd);
+	return 0;
+}
+
+/*
+ * SOCKOPT (FSREQ op 51; SVCREQ op 20 without an answer): u32 channel, u8
+ * what, arguments -> i32 value. 1 keep-alive: u32 on, idle, interval
+ * (seconds), count; 2 set the type of service: u32; 3 get it.
+ */
+static int sock_option(struct chan *c, struct rd *r, int *value)
+{
+	unsigned int what;
+	int fd, v6, v, family = 0;
+	socklen_t l = sizeof(family);
+
+	if (r->left < 1)
+		return EINVAL;
+	what = r->p[0];
+	r->p++;
+	r->left--;
+	fd = c->wfd >= 0 ? c->wfd : c->rfd[0];
+	if (fd < 0)
+		return EBADF;
+	if (what == 1) {
+		int on = rd32(r), idle = rd32(r), interval = rd32(r), count = rd32(r);
+
+		if (r->bad)
+			return EINVAL;
+		if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)))
+			return errno;
+		if (on && ((idle && setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle))) ||
+			   (interval && setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval))) ||
+			   (count && setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count)))))
+			return errno;
+		return 0;
+	}
+	if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &l))
+		return errno;
+	v6 = family == AF_INET6;
+	if (what == 2) {
+		v = rd32(r);
+		if (r->bad)
+			return EINVAL;
+		return setsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? IPV6_TCLASS : IP_TOS, &v, sizeof(v)) ? errno : 0;
+	}
+	l = sizeof(*value);
+	if (what == 3)
+		return getsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? IPV6_TCLASS : IP_TOS, value, &l) ? errno : 0;
+	return EINVAL;
+}
+
+static int op_sockopt(struct rd *r, struct buf *b)
+{
+	struct chan *c = chan_find(rd32(r));
+	int value = 0, e;
+
+	if (r->bad || !c)
+		return EBADF;
+	e = sock_option(c, r, &value);
+	if (!e)
+		bput32(b, value);
+	return e;
+}
+
+/* A socket another process sent: a channel of the guest's choosing, like an accepted connection's. */
+static void handle_new(struct chan *from, int fd)
+{
+	unsigned char t[5 + 2 * ADDR_MAX];
+	int type = 0, family;
+	socklen_t l = sizeof(type);
+	struct chan *c = NULL;
+	uint32_t id = 0x80000000u | (++acc_id & 0x7fffffffu);
+
+	/* Only sockets can be sent (libuv's rule too). */
+	if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l))
+		type = 0;
+	if (type == SOCK_STREAM)
+		c = chan_new(id, CH_SOCK);
+	else if (fd_type(fd, &family) == 2 && dgram_add(id, fd, family, &c))
+		c = NULL;
+	if (!c) {
+		close(fd);
+		return;
+	}
+	fd_nonblock(fd);
+	c->rfd[0] = fd;
+	if (type == SOCK_STREAM)
+		c->wfd = fd;
+	put32(t, c->id);
+	t[4] = type;
+	evt(from->id, EV_HANDLE, t, 5 + put_addrs(t + 5, fd, NULL));
+}
+
+#define HANDLES_MAX	4	/* Node sends one at a time */
+
+/* recv(), and the sockets that come with it. */
+static ssize_t recv_handles(struct chan *c, void *p, size_t len)
+{
+	union { struct cmsghdr h; char b[CMSG_SPACE(HANDLES_MAX * sizeof(int))]; } ctl;
+	struct iovec v = { p, len };
+	struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = &ctl, .msg_controllen = sizeof(ctl) };
+	ssize_t n = recvmsg(c->rfd[0], &m, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+
+	for (struct cmsghdr *h = n < 0 ? NULL : CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+		int fds = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+
+		if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS)
+			continue;
+		for (int i = 0; i < fds; i++) {
+			int fd;
+
+			memcpy(&fd, CMSG_DATA(h) + i * sizeof(int), sizeof(int));
+			handle_new(c, fd);
+		}
+	}
+	return n;
+}
+
+/* send() with a socket. */
+static ssize_t send_handle(int to, const void *p, size_t len, int fd)
+{
+	union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } ctl = { 0 };
+	struct iovec v = { (void *)p, len };
+	struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = &ctl, .msg_controllen = sizeof(ctl) };
+
+	ctl.h.cmsg_level = SOL_SOCKET;
+	ctl.h.cmsg_type = SCM_RIGHTS;
+	ctl.h.cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(&ctl.h), &fd, sizeof(int));
+	return sendmsg(to, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 
 static void do_accept(struct chan *l)
@@ -2659,9 +3044,16 @@ static void chan_flush_w(struct chan *c)
 	size_t done = 0;
 
 	while (c->wfd >= 0 && c->woff < c->wlen) {
-		ssize_t n = send(c->wfd, c->wq + c->woff, c->wlen - c->woff, MSG_NOSIGNAL);
+		int with = c->sfd >= 0 && c->woff == c->sat;
+		size_t end = c->sfd >= 0 && !with ? c->sat : c->wlen;
+		ssize_t n = with ? send_handle(c->wfd, c->wq + c->woff, end - c->woff, c->sfd)
+				 : send(c->wfd, c->wq + c->woff, end - c->woff, MSG_NOSIGNAL | MSG_DONTWAIT);
 
 		if (n > 0) {
+			if (with) {
+				close(c->sfd);
+				c->sfd = -1;
+			}
 			c->woff += n;
 			done += n;
 			continue;
@@ -2671,7 +3063,10 @@ static void chan_flush_w(struct chan *c)
 		/* The stream is broken: the rest is dropped (and acknowledged, so the host does not wait for it). */
 		done += c->wlen - c->woff;
 		c->woff = c->wlen;
-		evt_stream(c->id, EV_STREAMERR, 0, n < 0 ? errno : EPIPE);
+		if (c->sfd >= 0)
+			close(c->sfd);
+		c->sfd = -1;
+		evt_werr(c->id, n < 0 ? errno : EPIPE);
 		c->weof = 0;
 	}
 	if (c->woff >= c->wlen) {
@@ -2699,7 +3094,7 @@ static void svc_write(struct chan *c, struct rd *r)
 
 			put32(t, r->left - 1);
 			evt(c->id, EV_WACK, t, 4);
-			evt_stream(c->id, EV_STREAMERR, 0, EPIPE);
+			evt_werr(c->id, EPIPE);
 		}
 		return;
 	}
@@ -2747,6 +3142,24 @@ static void svc_request(const unsigned char *f, size_t len)
 	case 4:		/* WRITE */
 		svc_write(c, &r);
 		break;
+	case 15: {	/* WRITEFD */
+		struct chan *o = chan_find(rd32(&r));
+
+		if (r.left < 2)
+			break;
+		if (c->woff == c->wlen)
+			c->woff = c->wlen = 0;
+		if (o && o->rfd[0] >= 0 && c->wfd >= 0 && c->sfd < 0) {
+			c->sfd = fcntl(o->rfd[0], F_DUPFD_CLOEXEC, 3);
+			c->sat = c->wlen;
+		}
+		svc_write(c, &r);
+		break;
+	}
+	case 16:	/* RDSTOP */
+		if (r.left && r.p[0] < 3)
+			c->credit[r.p[0]] = 0;
+		break;
 	case 5:		/* WEOF */
 		if (c->wfd >= 0) {
 			c->weof = 1;
@@ -2775,7 +3188,30 @@ static void svc_request(const unsigned char *f, size_t len)
 			c->dg->credit = c->dg->credit + n > CREDIT_MAX ? CREDIT_MAX : c->dg->credit + n;
 		break;
 	}
+	case 20: {	/* SETOPT */
+		int value;
+
+		sock_option(c, &r, &value);
+		break;
+	}
+	case 21: {	/* RESET */
+		struct linger l = { 1, 0 };
+
+		if (c->kind != CH_SOCK)
+			break;
+		if (c->rfd[0] >= 0)
+			setsockopt(c->rfd[0], SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+		chan_close_fds(c);
+		chan_release(c);
+		break;
+	}
 	case 8:		/* FREE */
+		if (c->kind == CH_SOCK && !c->connecting && c->wfd >= 0 && c->woff < c->wlen) {
+			/* As a kernel's own buffer: what was written still goes out. */
+			c->drain = 1;
+			c->credit[0] = 0;
+			break;
+		}
 		chan_close_fds(c);
 		c->freed = 1;
 		if (c->pid <= 0 || c->exited)
@@ -2910,16 +3346,21 @@ static void chan_ready(struct pollfd *p, struct pe *pe, int n)
 				err = connect_next(c, err);
 				if (err) {
 					evt_i32(c->id, EV_CONNERR, err);
+					chan_close_fds(c);
 					chan_release(c);
 				}
 			}
 		} else if (role == 3) {
 			chan_flush_w(c);
+			if (c->drain && c->woff >= c->wlen) {
+				chan_close_fds(c);
+				chan_release(c);
+			}
 		} else {
 			size_t want = c->credit[role] > READ_MAX ? READ_MAX : c->credit[role];
 			ssize_t n2;
 
-			n2 = recv(c->rfd[role], buf + 6, want, 0);
+			n2 = c->ipc ? recv_handles(c, buf + 6, want) : recv(c->rfd[role], buf + 6, want, MSG_DONTWAIT);
 			if (n2 > 0) {
 				c->credit[role] -= n2;
 				put32(buf, c->id);
@@ -3103,6 +3544,8 @@ static int run(int argc, char **argv)
 				queue(T_EOF, 0);
 			}
 		}
+		/* Before the children are reaped: what one wrote, and its streams' ends, come before its exit (as with libuv). */
+		chan_ready(p + 3, pe, nc);
 		if (p[2].revents) {
 			struct signalfd_siginfo si;
 
@@ -3119,7 +3562,6 @@ static int run(int argc, char **argv)
 			}
 			reap_children();
 		}
-		chan_ready(p + 3, pe, nc);
 		if (p[0].revents & (POLLIN | POLLHUP | POLLERR)) {
 			ssize_t n = recv(s, in + ilen, sizeof(in) - ilen, 0);
 

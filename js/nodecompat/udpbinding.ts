@@ -58,7 +58,7 @@ export function createUdpBinding(d: ModuleDeps) {
 	class UDP implements ChanHandler {
 		declare onmessage: ((nread: number, handle: UDP, data?: Uint8Array, rinfo?: object) => void) | undefined;
 		#svc = service();
-		#id = this.#svc.alloc(this);
+		#id: number;
 		#async = new AsyncResource("UDPWRAP", { requireManualDestroy: true });
 		/** The guest has heard of the channel. */
 		#used = false;
@@ -76,6 +76,15 @@ export function createUdpBinding(d: ModuleDeps) {
 		#sends: Array<{ req: SendWrap; size: number; async: InstanceType<typeof AsyncResource> | undefined }> = [];
 		#sendSize = 0;
 
+		/** `channel`: of a socket another process sent (EV.HANDLE). */
+		constructor(channel?: number) {
+			this.#id = channel ?? this.#svc.alloc(this);
+			if (channel === undefined) return;
+			this.#svc.adopt(channel, this);
+			this.#connected = !this.#ctl(CTL.PEERNAME).errno;
+		}
+		/** The channel, to send its socket to another process. */
+		get id(): number { return this.#closed ? 0 : this.#id; }
 		#call(op: number, a: Args) {
 			if (this.#closed) return { errno: E.EBADF, data: new Uint8Array() };
 			this.#used = true;
