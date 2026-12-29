@@ -110,7 +110,7 @@ export function createNodeModules(d: ModuleDeps, specs: readonly ModuleSpec[]) {
 		try {
 			const fn = d.lib.compile(d.lib.source(id), ["exports", "require", "module", "process", "internalBinding", "primordials"], `node:${id}`);
 			// Node reads what this one tells of the process before the program can change it.
-			const process = id === "internal/process/per_thread" ? Object.create(d.process, Object.getOwnPropertyDescriptors(d.atStart)) : d.process;
+			const process = id === "internal/process/per_thread" || id === "os" ? Object.create(d.process, Object.getOwnPropertyDescriptors(d.atStart)) : d.process;
 			fn(m.exports, load, m, process, internalBinding, d.lib.primordials);
 			specs.forEach((s) => s.started?.[id]?.(m.exports, d));
 		} catch (e) {

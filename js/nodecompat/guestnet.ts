@@ -50,7 +50,7 @@ export function createGuestNet(d: GuestNetDeps) {
 	const need = (): Svc => {
 		if (!d.available) throw Object.assign(new Error("this needs a newer guest: its kwcmd has no process and socket service (protocol version 3): update the base image"), { code: "ERR_UNSUPPORTED_BUILTIN" });
 		if (!svc) {
-			svc = createSvc({ post: (data) => d.port.post({ t: "svc", data }, [data.buffer]), bridge: d.bridge, nextId: d.nextId, arrived: () => (d.port.arrived?.() ?? []).filter((m) => m.t === "svcev").map((m) => m.data) });
+			svc = createSvc({ post: (data) => d.port.post({ t: "svc", data }, [data.buffer]), bridge: d.bridge, nextId: d.nextId, tell: d.nextId && ((m) => d.port.post(m)), arrived: () => (d.port.arrived?.() ?? []).filter((m) => m.t === "svcev").map((m) => m.data) });
 			d.port.onMessage((m) => {
 				if (m.t === "svcev") svc!.onEvent(m.data);
 			});

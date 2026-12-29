@@ -186,8 +186,11 @@ export interface Svc {
 	lookup(host: string, family: 0 | 4 | 6, flags?: number): Promise<Array<{ address: string; family: 4 | 6 }> | { errno: number }>;
 	/** Called with each SVCEVT payload (runtime.ts routes the host's messages here). */
 	onEvent(data: Uint8Array): void;
-	/** Whether something of what channel `id` reads (or its end) has come that onEvent() has not been called with. */
-	arrived(id: number): boolean;
+	/** Give a channel up for another thread to claim(), which gets its events from now on. What has been read of it is the caller's. */
+	pass(id: number): void;
+	claim(id: number, h: ChanHandler): void;
+	/** What channel `id` has read (or that it has ended) that has come and onEvent() has not been called with yet. */
+	pending(id: number): Uint8Array[];
 }
 
 export interface SocketAnswer { errno: number; local?: Addr; remote?: Addr }
@@ -200,6 +203,8 @@ export interface SvcDeps {
 	bridge: Bridge;
 	/** A channel number nothing else of the program has, its worker threads included (workers.ts). */
 	nextId?(): number;
+	/** Tell the host about a channel that goes from one thread of the program to another (workers-host.ts); undefined where there are none. */
+	tell?(message: { t: "wk-pass" | "wk-chan"; id: number } | { t: "wk-late"; data: Uint8Array }): void;
 	/** The payloads for onEvent() that have come and wait for the program to be done with what it does. */
 	arrived?(): readonly Uint8Array[];
 }
@@ -208,15 +213,14 @@ export function createSvc(deps: SvcDeps): Svc {
 	const handlers = new Map<number, ChanHandler>();
 	let next = 1;
 	const dec = new TextDecoder();
-	const request = (id: number, op: number, a: Args) => {
-		const body = a.done();
+	const frame = (id: number, op: number, body: Uint8Array): Uint8Array => {
 		const f = new Uint8Array(5 + body.length);
-		const dv = new DataView(f.buffer);
-		dv.setUint32(0, id, true);
+		new DataView(f.buffer).setUint32(0, id, true);
 		f[4] = op;
 		f.set(body, 5);
-		deps.post(f);
+		return f;
 	};
+	const request = (id: number, op: number, a: Args) => deps.post(frame(id, op, a.done()));
 	const noArgs = () => new Args();
 	/** The calls a guest of protocol version 3 may not have yet. */
 	const newer = (op: number, a: Args): Answer => {
@@ -242,6 +246,15 @@ export function createSvc(deps: SvcDeps): Svc {
 		},
 		forget(id) {
 			handlers.delete(id);
+		},
+		pass(id) {
+			// A connection a server took in the meantime is the other thread's.
+			handlers.set(id, { event: (kind, p) => { if (kind === EV.ACCEPTED) deps.tell!({ t: "wk-late", data: frame(id, kind, p) }); } });
+			deps.tell!({ t: "wk-pass", id });
+		},
+		claim(id, h) {
+			handlers.set(id, h);
+			deps.tell!({ t: "wk-chan", id });
 		},
 		spawn(id, s) {
 			const a = new Args().u32(id);
@@ -327,7 +340,7 @@ export function createSvc(deps: SvcDeps): Svc {
 			}
 			return out;
 		},
-		arrived: (id) => !!deps.arrived?.().some((m) => u32(m) === id && (m[4] === EV.DATA || m[4] === EV.EOF || m[4] === EV.STREAMERR)),
+		pending: (id) => (deps.arrived?.() ?? []).filter((m) => u32(m) === id && (m[4] === EV.DATA || m[4] === EV.EOF || m[4] === EV.STREAMERR)),
 		onEvent(data) {
 			if (data.length < 5) return;
 			const dv = new DataView(data.buffer, data.byteOffset, data.length);

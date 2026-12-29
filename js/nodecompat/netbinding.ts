@@ -12,6 +12,7 @@
 // makes one of such a handle.
 
 import { asFromLoop } from "./nativecalls.ts";
+import { track, untrack } from "./handles.ts";
 import { uvErrno } from "./processbinding.ts";
 import { Args } from "./protocol.ts";
 import type { ModuleDeps } from "./nodemods.ts";
@@ -19,6 +20,8 @@ import { EV, FSOP, i32, readAddr, SVCOP, u32, type Addr, type ChanHandler, type 
 
 const E = { ENOENT: 2, EBADF: 9, EACCES: 13, EINVAL: 22, EPIPE: 32, ENAMETOOLONG: 36, EAFNOSUPPORT: 97, EADDRINUSE: 98, ENOTCONN: 107, ECANCELED: 125 };
 const UV_EOF = -4095;
+/** The most the guest reads at once (READ_MAX in guest/src/kwcmd.c). */
+const CHUNK = 60000;
 /** Credit the guest has for reading, renewed when half of it is used. */
 const GRANT = 128 * 1024;
 /** What may be on its way to the guest before a write counts as waiting: libuv's writes are done when the kernel's buffer took them. */
@@ -43,6 +46,16 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 	const { setImmediate } = d.builtin("timers") as typeof import("node:timers");
 	const { owner_symbol } = (d.lib.require("internal/async_hooks") as any).symbols as { owner_symbol: symbol };
 	const uv = uvErrno(d.lib);
+	const { nodeTiming } = (d.builtin("perf_hooks") as typeof import("node:perf_hooks")).performance;
+	/**
+	 * Which turn the event loop is in. The host's messages come in one as long as
+	 * there are any, also the answers to what the program just wrote; libuv asks
+	 * the sockets once a turn, so that setImmediate()'s callbacks run in between.
+	 */
+	const turn = (): number => nodeTiming.uvMetricsInfo.loopCount;
+	/** The handles with something for a later turn; what comes meanwhile for others waits behind it, to keep the order. */
+	let waiting = 0;
+	const providers = (d.lib.internalBinding("async_wrap") as any).Providers as Record<string, number>;
 	/** Of an error of a socket: one of getaddrinfo()'s, or a path that is too long, is a bad argument (as in libuv). */
 	const uvSocket = (errno: number): number => uv(errno >= 1000 || errno === E.ENAMETOOLONG ? E.EINVAL : errno);
 	const { Signal } = d.lib.internalBinding("signal_wrap") as any;
@@ -101,7 +114,10 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		bytesRead = 0;
 		bytesWritten = 0;
 
+		/** Its name among the program's handles (handles.ts). */
+		readonly resource: string;
 		#scope: Scope;
+		#provider: string;
 		#ipc: boolean;
 		/** The channel; 0: none (yet). */
 		#id = 0;
@@ -132,6 +148,8 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		#incoming: Incoming[] = [];
 		#handle: unknown;
 		#scheduled = false;
+		/** The turn of the loop in which all there was has been read: more is for the next one. */
+		#turn = -1;
 		#userBuffer: Uint8Array | undefined;
 		#reader: Reader | undefined;
 		// writing
@@ -141,9 +159,12 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		#writes: Array<{ at: number; done(status: number): void }> = [];
 		#shutdown: ((status: number) => void) | undefined;
 
-		constructor(provider: string, ipc = false) {
+		constructor(provider: string, resource: string, ipc = false) {
+			this.resource = resource;
+			this.#provider = provider;
 			this.#scope = new AsyncResource(provider, { requireManualDestroy: true });
 			this.#ipc = ipc;
+			track(this);
 		}
 
 		/** The channel, to send its socket to another process; 0: none. */
@@ -175,6 +196,34 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 			this.#open = true;
 			return this;
 		}
+		/** Give the socket up, for another thread of the program: what its take() needs. */
+		release(): object {
+			const svc = d.svc(), id = this.#id;
+			if (this.#credit) {
+				// The answer to anything asked now comes after all that was read.
+				svc.readStop(id, 0);
+				svc.call(FSOP.CHANFD, new Args().u32(id).u8(0));
+				this.#reading = false;
+				for (const m of svc.pending(id)) this.event(m[4]!, m.subarray(5));
+			}
+			const state = { id, local: this.#local, remote: this.#remote, open: this.#open, incoming: this.#incoming.splice(0).map(({ data, status }) => ({ data: data?.slice(), status })) };
+			svc.pass(id);
+			this.#closed = true;
+			this.#id = 0;
+			this.#hold();
+			this.#scope.emitDestroy();
+			return state;
+		}
+		take({ id, local, remote, open, incoming }: any): this {
+			d.svc().claim(id, this);
+			this.#id = id;
+			this.#local = local;
+			this.#remote = remote;
+			this.#open = open;
+			this.#incoming = incoming;
+			this.#over = incoming.at(-1)?.status !== undefined;
+			return this;
+		}
 		/** As libuv: a handle keeps the program running while it reads or listens, unless unref'd; a request always does. */
 		#hold(): void {
 			const on = !this.#closed && ((this.#ref && (this.#listening || (this.#reading && !this.#ended))) || !!this.#connecting || !!this.#shutdown || this.#inflight > 0);
@@ -191,7 +240,12 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 
 		// -- of every handle -------------------------------------------------------------
 		getAsyncId(): number { return this.#scope.asyncId(); }
-		getProviderType(): number { return 0; }
+		getProviderType(): number { return providers[this.#provider] ?? 0; }
+		/** http's agent uses the socket for another request: to async_hooks it is a new one. */
+		asyncReset(): void {
+			this.#scope.emitDestroy();
+			this.#scope = new AsyncResource(this.#provider, { requireManualDestroy: true });
+		}
 		ref(): void {
 			this.#ref = true;
 			this.#hold();
@@ -227,6 +281,7 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		#close(free: () => void, cb: (() => void) | undefined): void {
 			if (this.#closed) return;
 			this.#closed = true;
+			untrack(this);
 			free();
 			this.#reading = this.#listening = this.#open = false;
 			this.#id = this.#inflight = 0;
@@ -335,6 +390,8 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 			this.#arrived({ status: UV_EOF });
 		}
 		get stdioEnded(): boolean { return this.#closed || this.#stdio === 0 || this.#over; }
+		/** Whether something that came is told only in a later turn. */
+		get late(): boolean { return this.#scheduled && this.#reading; }
 		/** Make a pair of sockets: the descriptor of the other one for a child, or a negative errno. */
 		pair(): number {
 			const { fd, errno } = this.#channel().pair(this.#id);
@@ -367,7 +424,7 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 			return 0;
 		}
 		/** Something came that nobody has asked for yet. */
-		hasPendingRead(): boolean { return this.#incoming.length > 0 || (!!this.#id && d.svc().arrived(this.#id)); }
+		hasPendingRead(): boolean { return this.#incoming.length > 0 || (!!this.#id && d.svc().pending(this.#id).length > 0); }
 		useUserBuffer(buffer: Uint8Array): void { this.#userBuffer = buffer; }
 		#want(): void {
 			if (this.#over || !this.#id || this.#stdio === 0 || this.#credit >= GRANT / 2) return;
@@ -381,21 +438,40 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		}
 		#arrived(item: Incoming): void {
 			if (item.status !== undefined) this.#over = true;
-			if (this.#reading && !this.#incoming.length && !this.#scheduled) this.#deliver(item);
+			// The end of a pipe is told at once: libuv sees that the other side hung up.
+			const later = waiting > 0 || (this.#turn === turn() && (!item.status || this instanceof TCP));
+			if (this.#reading && !later && !this.#incoming.length && !this.#scheduled) this.#deliver(item);
 			else this.#incoming.push(item);
+			if (this.#reading && later) this.#schedule();
 			if (this.#reading) this.#want();
 		}
 		/** What came while the program did not read, in turns of the loop's own. */
 		#schedule(): void {
 			if (this.#scheduled) return;
 			this.#scheduled = true;
+			waiting++;
 			setImmediate(() => {
 				this.#scheduled = false;
+				waiting--;
 				if (!this.#reading) return;
-				const item = this.#incoming.shift();
+				const item = this.#next();
 				if (this.#incoming.length) this.#schedule();
 				if (item) this.#deliver(item);
 			});
+		}
+		/** What one read gives: small pieces that came one after the other are one by now. */
+		#next(): Incoming | undefined {
+			const all = this.#incoming;
+			let n = 0, size = 0;
+			while (n < all.length && all[n]!.data && !all[n]!.handle && size + all[n]!.data!.length <= CHUNK) size += all[n++]!.data!.length;
+			if (n < 2) return all.shift();
+			const data = new Uint8Array(size);
+			let at = 0;
+			for (const { data: part } of all.splice(0, n)) {
+				data.set(part!, at);
+				at += part!.length;
+			}
+			return { data };
 		}
 		#deliver({ data, handle, status = 0 }: Incoming): void {
 			if (!data) {
@@ -405,6 +481,7 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 				else this.#read(status, 0);
 				return;
 			}
+			if (data.length < CHUNK) this.#turn = turn();
 			if (this.#reader) {
 				this.bytesRead += data.length;
 				return this.#reader.data(data);
@@ -433,8 +510,8 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		}
 
 		// -- writing ---------------------------------------------------------------------
-		/** What is not written yet. */
-		get writeQueueSize(): number { return this.#inflight; }
+		/** What is not written yet, as #send() counts it. */
+		get writeQueueSize(): number { return this.#inflight < WINDOW ? 0 : this.#inflight; }
 		/** Send bytes, with the socket of the channel `handle` if there is one: a negative errno, 0: done, 1: `done` will be called. */
 		#send(data: Uint8Array, done: () => (status: number) => void, handle?: number): number {
 			if (this.#closed || !this.#open) return uv(E.EBADF);
@@ -476,7 +553,7 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		}
 		shutdown(req: any): number {
 			if (this.#closed || !this.#open) return uv(E.ENOTCONN);
-			this.#finish(this.#completion("SHUTDOWNWRAP", req, (status) => [status]));
+			this.#finish(this.#completion("SHUTDOWNWRAP", req, (status) => [status, this, undefined]));
 			return 0;
 		}
 		/** Nothing more is written; `done` when all is. */
@@ -644,7 +721,7 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		static SOCKET = 0;
 		static SERVER = 1;
 		constructor(type: number) {
-			super(type === TCP.SERVER ? "TCPSERVERWRAP" : "TCPWRAP");
+			super(type === TCP.SERVER ? "TCPSERVERWRAP" : "TCPWRAP", type === TCP.SERVER ? "TCPServerWrap" : "TCPSocketWrap");
 		}
 		bind(address: string, port: number, flags = 0): number { return this.bindTo(0, address, port, flags); }
 		bind6(address: string, port: number, flags = 0): number {
@@ -666,7 +743,7 @@ export function createNetBinding(d: ModuleDeps, require: (id: string) => any, in
 		static IPC = 2;
 		#path = "";
 		constructor(type: number) {
-			super(type === Pipe.SERVER ? "PIPESERVERWRAP" : "PIPEWRAP", type === Pipe.IPC);
+			super(type === Pipe.SERVER ? "PIPESERVERWRAP" : "PIPEWRAP", "PipeWrap", type === Pipe.IPC);
 		}
 		bind(path: string): number {
 			const e = this.bindTo(1, path, 0, 0);

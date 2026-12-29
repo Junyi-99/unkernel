@@ -65,6 +65,8 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 	const routes = new Map<string, Route>();
 	/** Channels of the service that are a nested worker's. */
 	const owners = new Map<number, Child>();
+	/** Channels on their way from one thread to another, with the events that have come for them. */
+	const passing = new Map<number, any[]>();
 	let closed = false;
 
 	function open(port: PortLike, sab: SharedArrayBuffer): void {
@@ -76,14 +78,44 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 	}
 
 	const closeFd = (fd: number) => deliver?.({ t: "fs", id: "closed", op: OP.CLOSE, args: new Args().u32(fd).done(), sync: false });
-	const own = (child: Child, id: number) => {
-		owners.set(id, child);
-		child.channels.add(id);
+	/** `child` undefined: the thread the host started. */
+	const own = (child: Child | undefined, id: number) => {
+		owners.get(id)?.channels.delete(id);
+		if (child) {
+			owners.set(id, child);
+			child.channels.add(id);
+		} else owners.delete(id);
+		const events = passing.get(id);
+		passing.delete(id);
+		for (const m of events ?? []) event(m);
 	};
 	const disown = (child: Child, id: number) => {
 		owners.delete(id);
 		child.channels.delete(id);
 	};
+	/** An event of the process and socket service, for the thread whose channel it is. */
+	function event(m: any, transfer?: Transferable[]): void {
+		const id = u32(m.data);
+		const events = passing.get(id);
+		if (events) return void events.push(m);
+		const owner = owners.get(id);
+		// A connection a server of a thread's took, or a socket sent to it, is that thread's too.
+		if (m.data[4] === EV.ACCEPTED || m.data[4] === EV.HANDLE) own(owner, u32(m.data, 5));
+		(owner ? owner.port.postMessage.bind(owner.port) : inner.post.bind(inner))(m, transfer);
+	}
+	/** What a thread says about channels: this one is mine, I give this one up (svc.ts pass()), this came to me for another's. */
+	function onChannel(child: Child | undefined, m: any): boolean {
+		if (m.t === "wk-chan") own(child, m.id);
+		else if (m.t === "wk-pass") {
+			// (Not if the one that gets it was faster.)
+			if (owners.get(m.id) !== child) return true;
+			child?.channels.delete(m.id);
+			owners.delete(m.id);
+			passing.set(m.id, []);
+		} else if (m.t === "wk-late") event({ t: "svcev", data: m.data });
+		else return false;
+		return true;
+	}
 	function end(child: Child): void {
 		if (child.ended) return;
 		child.ended = true;
@@ -100,6 +132,7 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 	}
 
 	function onChild(child: Child, m: any): void {
+		if (onChannel(child, m)) return;
 		const ask = (op: number, message: object) => {
 			const key = `w${child.wid}:${m.id}`;
 			routes.set(key, { child, id: m.id, sync: !!m.sync, op });
@@ -108,9 +141,6 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 		switch (m.t) {
 			case "wk-open":
 				open(m.port, m.sab);
-				break;
-			case "wk-chan":
-				own(child, m.id);
 				break;
 			case "wk-fd":
 				// A descriptor it does not own (trackUnmanagedFds: false, or sent to another thread), or does from now on.
@@ -178,7 +208,7 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 				ctl[3] = 1;
 			}
 		}
-		Atomics.store(ctl, 0, 1);
+		Atomics.store(ctl, 0, r.id);
 		Atomics.notify(ctl, 0);
 	}
 
@@ -190,15 +220,7 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 				if (r && !closed) answer(r, msg);
 				return;
 			}
-			if (msg && msg.t === "svcev") {
-				const owner = owners.get(u32(msg.data));
-				if (owner) {
-					// A connection a server of the worker's took, or a socket sent to it, is the worker's too.
-					if (msg.data[4] === EV.ACCEPTED || msg.data[4] === EV.HANDLE) own(owner, u32(msg.data, 5));
-					owner.port.postMessage(msg, transfer);
-					return;
-				}
-			}
+			if (msg && msg.t === "svcev") return event(msg, transfer);
 			if (msg && typeof msg.wid === "number") {
 				const { wid, ...rest } = msg;
 				children.get(wid)?.port.postMessage(rest, transfer);
@@ -210,7 +232,7 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 			deliver = cb;
 			inner.onMessage((m) => {
 				if (m && m.t === "wk-open") open(m.port, m.sab);
-				else cb(m);
+				else if (!m || !onChannel(undefined, m)) cb(m);
 			});
 		},
 		onExit: (cb) => inner.onExit(cb),

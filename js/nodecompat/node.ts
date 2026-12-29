@@ -76,7 +76,13 @@ export function nodeCommand(options: NodeOptions = {}): HostCommand {
 	return createNodeCommand({
 		spawn(needs): WorkerHandle {
 			const release = needs && hold(needs.flags);
-			const w = needs ? start(needs).worker : take();
+			let w: Worker;
+			try {
+				w = needs ? start(needs).worker : take();
+			} catch (e) {
+				release?.();
+				throw e;
+			}
 			if (release) {
 				w.once("exit", () => {
 					release();

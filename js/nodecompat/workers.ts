@@ -77,6 +77,9 @@ const NODES_OWN = /^NODE_/;
  * The limits for the platform's worker. Some that V8 cannot start with end the whole process, and with it the host:
  * a heap too small for its own snapshot, a stack too small for Node's start, more address space for code than there is.
  * (A heap of 4 MiB is still too small to run in: the worker ends with ERR_WORKER_OUT_OF_MEMORY.)
+ *
+ * What no limit here prevents: near the end of its heap a thread gets 16 MiB more before it is stopped, and V8 aborts the
+ * whole process, the host's, when one allocation needs more than that (an array that grows, a big JSON.parse()).
  */
 function platformLimits(asked: Float64Array, native: any): Float64Array {
 	const limits = asked.slice();
@@ -84,7 +87,7 @@ function platformLimits(asked: Float64Array, native: any): Float64Array {
 		if (limits[i]! > 0) limits[i] = to(limits[i]!);
 	};
 	set(native.kMaxOldGenerationSizeMb, (mb) => Math.max(mb, 4));
-	set(native.kStackSizeMb, (mb) => Math.max(mb, 1));
+	set(native.kStackSizeMb, (mb) => Math.max(mb, 0.3));
 	set(native.kCodeRangeSizeMb, (mb) => Math.min(mb, 128));
 	return limits;
 }
@@ -163,9 +166,9 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
  * catches, rejections and the end are the platform's to deal with, which tells the parent: it does so with its own
  * process, whose events are the program's here. `on.exit`: process.exit() is called, `on.ended`: the thread ends.
  */
-export function workerProcess(proc: any, real: any, lib: { require(id: string): unknown }, on: { exit(): void; ended(): void }): void {
+export function workerProcess(proc: any, real: any, lib: { require(id: string): unknown }, on: { exit(code?: unknown): void; ended(): void }): void {
 	const { unavailable } = lib.require("internal/process/worker_thread_only") as any;
-	for (const name of ["abort", "chdir", "initgroups", "setgroups", "setegid", "seteuid", "setgid", "setuid"]) proc[name] = unavailable(`process.${name}()`);
+	for (const name of ["abort", "chdir", "execve", "initgroups", "setgroups", "setegid", "seteuid", "setgid", "setuid"]) proc[name] = unavailable(`process.${name}()`);
 	const { umask } = proc;
 	proc.umask = (mask?: unknown) => {
 		if (mask !== undefined) unavailable("Setting process.umask()")();
@@ -179,7 +182,7 @@ export function workerProcess(proc: any, real: any, lib: { require(id: string): 
 		Object.defineProperty(proc, name, { configurable: true, enumerable: name === "exitCode", get: () => real[name], set: (v) => (real[name] = v) });
 	}
 	proc.exit = (...code: unknown[]) => {
-		on.exit();
+		on.exit(code[0]);
 		return real.exit(...code);
 	};
 	for (const name of ["setUncaughtExceptionCaptureCallback", "hasUncaughtExceptionCaptureCallback"]) proc[name] = real[name].bind(real);

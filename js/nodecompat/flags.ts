@@ -24,6 +24,9 @@ import type { ProgramOptions } from "./options.ts";
 
 const HELD = /^--(allow-natives-syntax|harmony(-(?!(shadow-realm|struct)$).+)?|js-.+)$/;
 
+/** Options of Node's that modules of the platform's own lib/ ask for (crypto, buffer, promises), and that make globals. */
+const LIBS = ["--pending-deprecation", "--unhandled-rejections", "--experimental-websocket", "--experimental-global-navigator"];
+
 /** What a program needs of its worker from the start. */
 export interface EngineNeeds {
 	/** V8 flags, as they are set and taken back. */
@@ -47,10 +50,15 @@ export function engineNeeds(options: ProgramOptions, heapLimit: () => number): E
 		}
 		// The young generation is three semi-spaces.
 		else if (name === "--max-semi-space-size") limits.maxYoungGenerationSizeMb = 3 * n;
-		// In KB. A worker keeps some of its stack for itself (kStackBufferSize, 192 KB).
-		else if (name === "--stack-size") limits.stackSizeMb = (n + 192) / 1024;
+		// In KB. A worker keeps some of its stack for itself (kStackBufferSize, 192 KB). With less than 1 MB Node may not
+		// start, which ends the whole process (as in workers.ts).
+		else if (name === "--stack-size") limits.stackSizeMb = Math.max((n + 192) / 1024, 1);
 	}
 	// Whether AsyncLocalStorage is on V8's frames or on async_hooks: read when lib/ is loaded.
 	const execArgv = options.given("--async-context-frame") === false ? ["--no-async-context-frame"] : [];
+	for (const name of LIBS) {
+		const value = options.given(name);
+		if (value !== undefined) execArgv.push(value === true ? name : value === false ? `--no-${name.slice(2)}` : `${name}=${value}`);
+	}
 	return flags.length || execArgv.length || Object.keys(limits).length ? { flags, execArgv, limits } : undefined;
 }

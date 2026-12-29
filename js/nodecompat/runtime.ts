@@ -25,7 +25,7 @@ import { createModuleFiles, type ModuleFiles } from "./modfiles.ts";
 import { createResolver } from "./resolve.ts";
 import { runTask } from "./taskrun.ts";
 import { EV, FSOP } from "./svc.ts";
-import { createProcessBindings, PROCOP, setupProcess, setupRejections, type ProcessDeps } from "./processbinding.ts";
+import { createProcessBindings, PROCOP, setupProcess, type ProcessDeps } from "./processbinding.ts";
 import { createStdio } from "./stdio.ts";
 import { guestInterfaces } from "./udpbinding.ts";
 import { createPermission, guardFs, guardKeyStore, setupPermission } from "./permission.ts";
@@ -168,7 +168,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		const { id } = message;
 		Atomics.store(ctl, 0, 0);
 		port.post(message);
-		Atomics.wait(ctl, 0, 0);
+		// Not every wake is this answer's. The host stores an answer and then wakes: who saw the answer before
+		// it slept may wait for the next one when that wake comes. And a stack overflow can keep a wait from
+		// starting, whose answer then comes during this one.
+		for (let seen = 0; seen !== id; seen = Atomics.load(ctl, 0)) Atomics.wait(ctl, 0, seen);
 		const errno = ctl[1]!, len = ctl[2]!;
 		if (!ctl[3]) return { errno, data: new Uint8Array(init.sab, dataStart, len).slice() };
 		// Bigger than the channel: a buffer of the right size, filled by the host.
@@ -194,14 +197,24 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				return a;
 			});
 		},
-		async(op: number, args: Uint8Array): Promise<Answer> {
+		/** Without a promise: its methods, and the `then` it looks for in an answer, are the program's to replace. */
+		ask(op: number, args: Uint8Array, done: (a: Answer) => void, failed: (e: Error) => void): void {
 			const id = nextId++;
 			hold(1);
-			return new Promise<Answer>((resolve, reject) => {
-				pending.set(id, { op, resolve, reject });
-				requests.add({ id, op, args });
-			}).finally(() => hold(-1));
+			pending.set(id, {
+				op,
+				resolve(a) {
+					hold(-1);
+					done(a);
+				},
+				reject(e) {
+					hold(-1);
+					failed(e);
+				},
+			});
+			requests.add({ id, op, args });
 		},
+		async: (op: number, args: Uint8Array): Promise<Answer> => new Promise((resolve, reject) => bridge.ask(op, args, resolve, reject)),
 	};
 
 	// -- stdio -------------------------------------------------------------
@@ -298,8 +311,8 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const simple = isNode ? undefined : simpleStdio();
 
 	// -- process -------------------------------------------------------------
-	class Process extends EventEmitter {}
-	const proc: any = new Process();
+	// Its class has this name, which errors and util.inspect() show.
+	const proc: any = new (class process extends EventEmitter {})();
 	let exiting = false;
 	function finish(code: number): void {
 		if (isNode) return quit(code);
@@ -326,6 +339,14 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	};
 	/** node:trace_events and --trace-event-categories, once there is something to trace. */
 	let tracing: Tracing | undefined;
+	/** --trace-exit: who ended the program, or the thread. */
+	const traceExit: (code: unknown, by?: Function) => void = (code, by = traceExit) => {
+		if (!given("--trace-exit") || exiting) return;
+		const o = { stack: "" };
+		Error.captureStackTrace(o, by);
+		const { stack } = o;
+		writeErr(`(node:${init.pid}${init.worker ? `, thread:${init.worker.threadId}` : ""}) WARNING: Exited the environment with code ${code}\n${stack.slice(stack.indexOf("\n") + 1)}\n`);
+	};
 	/** A program that is an ES module and waits, at its top level, for what never comes ends with 13. */
 	const unsettled = () => void (proc.exitCode ??= 13);
 	let waits = false;
@@ -358,6 +379,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			cwd = real.errno ? path.resolve(cwd, String(d)) : new TextDecoder().decode(real.data);
 		},
 		exit(code?: number) {
+			traceExit(code ?? proc.exitCode ?? 0);
 			proc.off("exit", unsettled);
 			if (code !== undefined) proc.exitCode = code;
 			finish(code ?? proc.exitCode ?? 0);
@@ -374,7 +396,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		umask: () => 0o022,
 		getuid: () => init.uid, geteuid: () => init.uid, getgid: () => init.gid, getegid: () => init.gid, getgroups: () => [init.gid],
 		nextTick: real.nextTick.bind(real),
-		hrtime: real.hrtime, uptime: real.uptime.bind(real), memoryUsage: Object.assign(real.memoryUsage.bind(real), { rss: real.memoryUsage.rss }), cpuUsage: real.cpuUsage.bind(real),
+		hrtime: real.hrtime, uptime: real.uptime.bind(real), memoryUsage: Object.assign(real.memoryUsage.bind(real), { rss: real.memoryUsage.rss }), cpuUsage: real.cpuUsage.bind(real), threadCpuUsage: real.threadCpuUsage?.bind(real),
 		resourceUsage: real.resourceUsage.bind(real),
 		emitWarning: function emitWarning(...a: unknown[]) {
 			const w = loader.internal("internal/process/warning");
@@ -393,10 +415,18 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			permission?.check("addon", name);
 			throw Object.assign(new Error(`No such binding was linked: ${name}`), { code: "ERR_INVALID_MODULE" });
 		},
-		getBuiltinModule: (n: string) => { try { return loader.builtin(n.replace(/^node:/, "")); } catch { return undefined; } },
+		getBuiltinModule(id: string) {
+			(fsLib?.require("internal/validators") as any)?.validateString(id, "id");
+			if (SCHEME_ONLY.has(id)) return undefined;
+			try {
+				return loader.builtin(id.replace(/^node:/, ""));
+			} catch {
+				return undefined;
+			}
+		},
 	});
 	proc[Symbol.toStringTag] = "process";
-	if (init.worker) workerProcess(proc, real, (plat.nodeLib ?? plat.fsLib)!, { exit: () => proc.off("exit", unsettled), ended: () => tracing?.end() });
+	if (init.worker) workerProcess(proc, real, (plat.nodeLib ?? plat.fsLib)!, { exit: (code) => (traceExit(code ?? proc.exitCode ?? 0), proc.off("exit", unsettled)), ended: () => tracing?.end() });
 	proc.hrtime.bigint = real.hrtime.bigint;
 	// The platform's path and url ask its process for the directory a relative path starts from: the program's, not the host's.
 	real.cwd = () => proc.cwd();
@@ -484,7 +514,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			(simple ?? stdio!).resized(v.getUint16(0, true), v.getUint16(2, true));
 		} else if (m.t === "fsres") answered(m);
 		else if (m.t === "fsresbatch") {
-			for (const a of m.answers) answered(a);
+			m.answers.forEach(answered); // (not by the iterator, which is the program's to replace)
 		} else if (m.t === "outerr") stdio?.failed(m.fd, m.errno);
 		else if (m.t === "stdin") (simple ?? stdio!).input(m.data);
 	});
@@ -495,7 +525,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	// -- the command line ------------------------------------------------------------
 	// A worker's come from its parent; its script or code is in `argv` alone.
 	const options = parseOptions(init.worker ? init.worker.execArgv : init.argv, {
-		lib: plat.nodeLib ?? plat.fsLib, env, worker: !!init.worker, isEngines: plat.engine?.isOption,
+		lib: plat.nodeLib ?? plat.fsLib, env, argv0: init.argv0, worker: !!init.worker, isEngines: plat.engine?.isOption,
 		readFile(f) {
 			const a = bridge.sync(OP.READFILE, new Args().str(path.posix.resolve(cwd, f)).done());
 			return a.errno ? undefined : new TextDecoder().decode(a.data);
@@ -524,16 +554,17 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	proc.execArgv = options.execArgv;
 	for (const [k, name, value] of OPTION_PROPERTIES) if (given(name) === value) proc[k] = true;
 	if (given("--warnings") !== false && init.env.NODE_NO_WARNINGS !== "1") proc.on("warning", (w: unknown) => loader.internal("internal/process/warning")?.onWarning(w));
+	if (given("--tls-cipher-list") !== undefined && plat.nodeLib) plat.require("crypto").constants.defaultCipherList = given("--tls-cipher-list");
 	const deps: ProcessDeps | undefined = plat.nodeLib && init.svc ? {
 		lib: plat.nodeLib, init, process: proc, real, bridge, svc: () => guest.svc(), fs: () => fs as any, internal: (id) => loader.internal(id),
-		cwd: () => cwd, setCwd: (dir) => void (cwd = dir), allow: (scope, resource) => permission?.check(scope, resource), writeErr, quit, option: given, hold,
+		cwd: () => cwd, setCwd: (dir) => void (cwd = dir), allow: (scope, resource) => permission?.check(scope, resource), writeErr, quit, traceExit, option: given, hold,
 		waiting: function* () { for (const { op } of pending.values()) yield op; },
 	} : undefined;
 	const bindings = deps && createProcessBindings(deps);
 	const TYPES = { file: "FILE", pipe: "PIPE", tcp: "TCP", other: "UNKNOWN" } as const;
 	const stdio = deps && createStdio({
 		...deps, nextTick: (fn) => real.nextTick(fn), readStdin: () => port.post({ t: "stdin" }),
-		output: (args) => port.post({ t: "outfd", op: PROCOP.OUT, fd: new DataView(args.buffer).getUint32(0, true), args }, [args.buffer as ArrayBuffer]),
+		output: (fd, args) => port.post({ t: "outfd", op: PROCOP.OUT, fd, args }, [args.buffer as ArrayBuffer]),
 		types: [init.isTTY.stdin, init.isTTY.stdout, init.isTTY.stderr].map((tty, i) => (tty ? "TTY" : TYPES[init.stdioTypes?.[i] ?? "other"])),
 	}, bindings!);
 	if (isNode) setupProcess(deps!, bindings!, stdio!.mainThread);
@@ -614,7 +645,10 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	{
 		const hostFetch = globalThis.fetch;
 		let guestFetch: typeof fetch | undefined;
-		if (hostFetch) globalThis.fetch = ((...a: Parameters<typeof fetch>) => (guestFetch ??= guest.fetch(hostFetch))(...a)) as typeof fetch;
+		if (hostFetch) {
+			const own = { fetch(input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1] = undefined) { return (guestFetch ??= guest.fetch(hostFetch))(input, init); } };
+			globalThis.fetch = own.fetch as typeof fetch;
+		}
 	}
 
 	/** Under --watch the parent process watches the files a program loads, those of its worker threads too (internal/watch_mode). */
@@ -744,12 +778,14 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		});
 		if ("navigator" in globalThis && modules) {
 			// It tells the machine, which is the guest's.
-			Object.defineProperty(globalThis, "navigator", { configurable: true, enumerable: false, get: () => internals()!.get("internal/navigator").navigator });
+			const own = { get navigator() { return internals()!.get("internal/navigator").navigator; } };
+			Object.defineProperty(globalThis, "navigator", Object.getOwnPropertyDescriptor(own, "navigator")!);
 		}
 		proc.binding = (name: unknown) => {
 			if (!internals()) throw new Error("process.binding is not supported");
 			return internals()!.processBinding(name);
 		};
+		if (given("--pending-deprecation") && moduleLib) proc.binding = (moduleLib.require("internal/util") as any).deprecate(proc.binding, "process.binding() is deprecated. Please use public APIs instead.", "DEP0111");
 		// A module that would reach the host: it loads (packages require such modules without using them, as npm does
 		// http2), with the platform's data (constants) and every function refusing when called.
 		const refusedCache = new Map<string, any>();
@@ -1054,9 +1090,8 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		}
 	};
 	const NODE = proc.execPath;
-	if (isNode) setupRejections(deps!);
 	if (options.message) writeErr(options.message);
-	if (options.failed) return void finish(9);
+	if (options.failed) return void finish(options.failed);
 	if (given("--version") && !init.worker) {
 		proc.stdout.write(`${plat.version}\n`);
 		return void finish(0);

@@ -7,6 +7,7 @@
 // waits for the guest. A send does not: it completes when the guest has
 // done it, which Node's lib allows for.
 
+import { track, untrack } from "./handles.ts";
 import { Args } from "./protocol.ts";
 import type { Bridge } from "./guestfs.ts";
 import type { ModuleDeps } from "./nodemods.ts";
@@ -81,6 +82,7 @@ export function createUdpBinding(d: ModuleDeps) {
 		/** `channel`: of a socket another process sent (EV.HANDLE). */
 		constructor(channel?: number) {
 			this.#id = channel ?? this.#svc.alloc(this);
+			track(this);
 			if (channel === undefined) return;
 			this.#svc.adopt(channel, this);
 			this.#shared = true;
@@ -280,10 +282,12 @@ export function createUdpBinding(d: ModuleDeps) {
 			this.#ref = false;
 			this.#hold();
 		}
+		readonly resource = "UDPWrap";
 		hasRef(): boolean { return this.#ref && !this.#closed; }
 		close(cb?: () => void): void {
 			if (this.#closed) return;
 			this.#closed = true;
+			untrack(this);
 			this.#receiving = false;
 			this.#waiting = [];
 			this.#hold();

@@ -125,6 +125,15 @@ export const O = {
 	NONBLOCK: 0o4000, DSYNC: 0o10000, SYNC: 0o4010000, DIRECT: 0o200000, DIRECTORY: 0o40000, NOFOLLOW: 0o100000, NOATIME: 0o1000000,
 } as const;
 
+const { apply } = Reflect;
+const byteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength")!.get!;
+/** The bytes of a typed array, as C++ has them: `length` and `byteLength` are the prototype's, which is the program's to change. */
+export const sizeOf = (a: ArrayBufferView): number => apply(byteLength, a, []);
+
+const encoder = new TextEncoder();
+/** A string's bytes, for output: Buffer.from() asks the array's prototype for its size, which is the program's to change. */
+export const utf8: (s: string) => Uint8Array = encoder.encode.bind(encoder);
+
 /** Builds a request's arguments. */
 export class Args {
 	#parts: Uint8Array[] = [];
@@ -148,7 +157,7 @@ export class Args {
 	/** Text, or bytes that need not be (a path given as a Buffer). */
 	str(v: string | Uint8Array): this {
 		const e = typeof v === "string" ? this.#enc.encode(v) : v;
-		this.u32(e.length);
+		this.u32(sizeOf(e));
 		this.#parts.push(e);
 		return this;
 	}
@@ -157,13 +166,13 @@ export class Args {
 		return this;
 	}
 	done(): Uint8Array {
-		const n = this.#parts.reduce((a, p) => a + p.length, 0);
+		const n = this.#parts.reduce((a, p) => a + sizeOf(p), 0);
 		const out = new Uint8Array(n);
 		let o = 0;
 		// Not by an iterator: a program may take Array's away, and still prints with this.
 		this.#parts.forEach((p) => {
 			out.set(p, o);
-			o += p.length;
+			o += sizeOf(p);
 		});
 		return out;
 	}

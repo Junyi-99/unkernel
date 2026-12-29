@@ -37,6 +37,8 @@ export interface NodeCommandOptions {
 /** Bytes of one answer the worker's blocking channel holds; a bigger answer takes a second buffer. */
 const CHANNEL = 1 << 20;
 const EIO = 5;
+/** The most output one request takes to the guest. */
+const MAX_OUTPUT = 60000;
 
 export function createNodeCommand(opts: NodeCommandOptions): HostCommand {
 	return (ctx) => session(ctx, opts);
@@ -58,6 +60,7 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 		let done = false;
 		const end = (c: number) => {
 			if (done) return;
+			flushOutput();
 			done = true;
 			w.terminate();
 			out.releaseLock();
@@ -86,7 +89,7 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 				stash.set(id, data);
 				ctl[3] = 1;
 			}
-			Atomics.store(ctl, 0, 1);
+			Atomics.store(ctl, 0, id); // which question it is of (runtime.ts blocking())
 			Atomics.notify(ctl, 0);
 		};
 
@@ -104,12 +107,42 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 			});
 			mine.onMessage((m) => { if (mine === w) take(m); });
 		};
+		/** What the program wrote while the guest was still writing: it goes together then, or before what comes next. */
+		let output: { op: number; fd: number; parts: Uint8Array[]; bytes: number } | undefined;
+		let writing = 0;
+		const flushOutput = (): void => {
+			if (!output) return;
+			const { op, fd, parts, bytes } = output;
+			output = undefined;
+			let args = parts[0]!;
+			if (parts.length > 1) {
+				// Each starts with the descriptor (kwcmd.c, op 68).
+				args = new Uint8Array(4 + bytes);
+				args.set(parts[0]!.subarray(0, 4));
+				let at = 4;
+				for (const p of parts) {
+					args.set(p.subarray(4), at);
+					at += p.length - 4;
+				}
+			}
+			writing++;
+			fsCall(op, args).then((a) => { if (a.errno) w.post({ t: "outerr", fd, errno: a.errno }); }, swallow).finally(() => {
+				if (!--writing) flushOutput();
+			});
+		};
 		const take = (m: any): void => {
+			if (output && (m.t !== "outfd" || m.fd !== output.fd || output.bytes + m.args.length > MAX_OUTPUT)) flushOutput();
 			switch (m.t) {
 				case "again": {
 					// The options ask for another kind of worker (flags.ts): it starts over there.
 					const was = w;
-					attach((w = opts.spawn(m.needs)));
+					try {
+						w = opts.spawn(m.needs);
+					} catch (e) { // an option the platform does not take: the program's fault, not this process's
+						err.write(`${(e as Error).message}\n`).catch(swallow);
+						return end(9);
+					}
+					attach(w);
 					was.terminate();
 					w.post({ ...init, again: true });
 					break;
@@ -158,7 +191,10 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 					break;
 				case "outfd":
 					// stdio.ts: in order with the "fs" requests. It hears of failures only.
-					fsCall(m.op, m.args).then((a) => { if (a.errno) w.post({ t: "outerr", fd: m.fd, errno: a.errno }); }, swallow);
+					output ??= { op: m.op, fd: m.fd, parts: [], bytes: 0 };
+					output.parts.push(m.args);
+					output.bytes += m.args.length - 4;
+					if (!writing) flushOutput();
 					break;
 				case "out":
 					(m.fd === 2 ? err : out).write(m.data).catch(swallow);

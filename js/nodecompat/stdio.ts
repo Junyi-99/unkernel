@@ -11,15 +11,16 @@
 // a failure (EPIPE) then comes later than Node's. The program does not end
 // before it is known.
 
-import { Args } from "./protocol.ts";
-import { PROCOP, run, type Handle, type ProcessBindings, type ProcessDeps } from "./processbinding.ts";
+import { Args, sizeOf, utf8 } from "./protocol.ts";
+import { track, untrack, type Handle } from "./handles.ts";
+import { PROCOP, run, type ProcessBindings, type ProcessDeps } from "./processbinding.ts";
 
 const E = { EBADF: 9, EINVAL: 22, ENOTSUP: 95 };
 const UV_EOF = -4095;
 /** The most one OUT carries, with its descriptor. */
 const CHUNK = 60000;
 /** What a program writes in one turn without waiting. */
-const MOST_WRITES = 512, MOST_BYTES = 256 * 1024;
+const MOST_WRITES = 4096, MOST_BYTES = 256 * 1024;
 /** What kwcmd's FDTYPE (op 41) answers for a terminal. */
 const TTY_TYPE = 1;
 /** kwcmd's modes of a terminal (op 31). */
@@ -35,7 +36,7 @@ export interface StdioDeps extends ProcessDeps {
 	readStdin(): void;
 	nextTick(fn: () => void): void;
 	/** Send an OUT without an answer; failed() is told of an error. */
-	output(args: Uint8Array): void;
+	output(fd: number, args: Uint8Array): void;
 }
 
 export type Stdio = ReturnType<typeof createStdio>;
@@ -73,18 +74,26 @@ export function createStdio(d: StdioDeps, b: ProcessBindings) {
 				const done = outputs.get(fd)!;
 				outputs.delete(fd);
 				sent.get(fd)?.push(done) ?? sent.set(fd, [done]);
-				void bridge.async(PROCOP.OUT, new Args().u32(fd).done()).finally(() => sent.get(fd)!.shift());
+				const answered = () => void sent.get(fd)!.shift();
+				bridge.ask(PROCOP.OUT, new Args().u32(fd).done(), answered, answered);
 			});
 		}
 		// The console does not want to hear of errors: it has a listener for them during its write.
 		o.heard &&= !stream || stream.listenerCount("error") > 0;
 		o.stream ??= stream;
-		o.bytes += data.length;
+		const size = sizeOf(data);
+		o.bytes += size;
 		const wait = ++o.writes > MOST_WRITES || o.bytes > MOST_BYTES;
 		if (wait) o.writes = o.bytes = 0;
-		for (let at = 0; at < data.length; at += CHUNK) {
-			const args = new Args().u32(fd).bytes(data.subarray(at, at + CHUNK)).done();
-			if (!wait) d.output(args);
+		for (let at = 0; at < size; at += CHUNK) {
+			const part = size > CHUNK ? data.subarray(at, at + CHUNK) : data;
+			// As Args writes it, for every line a program prints.
+			const args = new Uint8Array(4 + Math.min(CHUNK, size - at));
+			args[0] = fd;
+			args[1] = fd >> 8;
+			args[2] = fd >> 16;
+			args.set(part, 4);
+			if (!wait) d.output(fd, args);
 			else {
 				const { errno } = bridge.sync(PROCOP.OUT, args);
 				if (errno) return uv(errno);
@@ -144,14 +153,13 @@ export function createStdio(d: StdioDeps, b: ProcessBindings) {
 			this.resource = resource;
 			this.#scope = new AsyncResource(resource.toUpperCase(), { requireManualDestroy: true });
 		}
-		get owner(): unknown { return (this as any)[owner_symbol] ?? this; }
 		getAsyncId(): number { return this.#scope.asyncId(); }
 		#hold(): void {
 			const on = this.#reads && this.#ref;
 			if (on !== this.#held) d.hold(on ? 1 : -1);
 			this.#held = on;
-			if (this.#reads) b.handles.add(this);
-			else b.handles.delete(this);
+			if (this.#reads) track(this);
+			else untrack(this);
 		}
 		ref(): void {
 			this.#ref = true;
@@ -218,7 +226,7 @@ export function createStdio(d: StdioDeps, b: ProcessBindings) {
 			return write(this.fd, data, (this as any)[owner_symbol]);
 		}
 		writeBuffer(_req: unknown, data: Uint8Array): number { return this.#write(data); }
-		writeUtf8String(_req: unknown, s: string): number { return this.#write(Buf.from(s, "utf8")); }
+		writeUtf8String(_req: unknown, s: string): number { return this.#write(utf8(s)); }
 		writeAsciiString(_req: unknown, s: string): number { return this.#write(Buf.from(s, "latin1")); }
 		writeLatin1String(_req: unknown, s: string): number { return this.#write(Buf.from(s, "latin1")); }
 		writeUcs2String(_req: unknown, s: string): number { return this.#write(Buf.from(s, "utf16le")); }

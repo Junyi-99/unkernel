@@ -51,6 +51,8 @@ ok("undefined", "-p", "typeof require('vm').SourceTextModule");
 	const measure = `${depth}; try { (function f() { n++; f(); })(); } catch {} n`;
 	const small = Number(run("--stack-size=500", "-p", measure).stdout), big = Number(run("--stack-size=8000", "-p", measure).stdout);
 	assert(small > 0 && big > 4 * small, `${small} ${big}`);
+	// Too little to start with: it gets what Node needs.
+	ok("1", "--stack-size=20", "-p", "1");
 }
 {
 	const r = run("--no-such-option", "-p", "1");

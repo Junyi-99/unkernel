@@ -11,6 +11,8 @@ function writer(d: ModuleDeps) {
 	const { createHeapSnapshotStream } = d.lib.internalBinding("heap_utils") as any;
 	let seq = 0;
 	return (filename: unknown, options: Uint8Array): unknown => {
+		// (As Node: a name of its own making is asked for by its directory.)
+		d.permission?.check("fs.write", filename === undefined ? d.cwd() : String(filename));
 		if (filename === undefined) {
 			// DiagnosticFilename: Heap.DATE.TIME.PID.THREAD.SEQ.heapsnapshot
 			const now = new Date();
@@ -43,7 +45,10 @@ export const v8: ModuleSpec = {
 	binding(name, d) {
 		if (name === "heap_utils") return { ...(d.lib.internalBinding(name) as object), triggerHeapSnapshot: writer(d) };
 		if (name === "v8") {
-			const refuse = () => { throw Object.assign(new Error("v8.setHeapSnapshotNearHeapLimit() is not supported by nodecompat: the engine would write the host's files"), { code: "ERR_UNSUPPORTED_OPERATION" }); };
+			const refuse = () => {
+				d.permission?.check("fs.write", d.cwd());
+				throw Object.assign(new Error("v8.setHeapSnapshotNearHeapLimit() is not supported by nodecompat: the engine would write the host's files"), { code: "ERR_UNSUPPORTED_OPERATION" });
+			};
 			return { ...(d.lib.internalBinding(name) as object), setHeapSnapshotNearHeapLimit: refuse };
 		}
 		// Where coverage is written is the host's: none.

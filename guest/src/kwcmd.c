@@ -160,6 +160,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -639,6 +640,7 @@ static int read_whole(const char *path, struct buf *b)
 static sigset_t base_mask;	/* the signal mask children get */
 static sigset_t par_mask;	/* this process's (SIGCHLD is blocked once there are async children) */
 static int sigfd = -1;
+static int jobfd[2] = { -1, -1 };	/* the requests done by threads: see fs_start() */
 
 /* A string argument, allocated. */
 static char *rdstr_n(struct rd *r, size_t *len)
@@ -774,7 +776,7 @@ static pid_t do_spawn(const struct spawnreq *q, int par[3])
 	for (uint32_t m = 0; m < q->maps; m++) {
 		int from = q->map[m].from;
 
-		if (from < 0 || from == s || from == sigfd || fcntl(from, F_GETFD) < 0)
+		if (from < 0 || from == s || from == sigfd || from == jobfd[0] || from == jobfd[1] || fcntl(from, F_GETFD) < 0)
 			return -EBADF;
 		if ((int)q->map[m].to >= above)
 			above = q->map[m].to + 1;
@@ -1763,36 +1765,26 @@ static int do_fs(unsigned int op, struct rd *r, struct buf *b)
  * leave together (handle_input).
  */
 #define FS_JOIN		32768	/* bytes of answers sent as one, about */
-static void fs_request(const unsigned char *f, size_t len)
+
+static unsigned int fs_run(unsigned int op, const unsigned char *args, size_t len, struct buf *b)
+{
+	struct rd r = { args, len, 0 };
+	unsigned int e;
+
+	bput32(b, 0);
+	e = do_fs(op, &r, b);
+	if (e) {
+		b->len = 0;
+		bput32(b, e);
+	}
+	return e;
+}
+
+static void fs_answer(uint32_t id, unsigned int e, struct buf b)
 {
 	unsigned char frame[5];
-	struct buf b = { 0 };
-	struct rd r = { f + 6, len >= 6 ? len - 6 : 0, 0 };
-	uint32_t id;
-	unsigned int op, e;
 	size_t off = 0;
 
-	static int started;
-
-	if (len < 6)
-		return;
-	if (!started) {
-		/* The host runs a program as Node does: it gets EPIPE and EFBIG rather than their signals, and finds 0 to 2 open. */
-		started = 1;
-		signal(SIGPIPE, SIG_IGN);
-		signal(SIGXFSZ, SIG_IGN);
-		for (int i = 0; i < 3; i++)
-			if (fcntl(i, F_GETFD) < 0 && errno == EBADF)
-				open("/dev/null", O_RDWR);
-	}
-	id = f[0] | f[1] << 8 | f[2] << 16 | (uint32_t)f[3] << 24;
-	op = f[4] | f[5] << 8;
-	bput32(&b, 0);
-	e = do_fs(op, &r, &b);
-	if (e) {
-		b.len = 0;
-		bput32(&b, e);
-	}
 	if (!b.p) {
 		static unsigned char enomem[4];
 
@@ -1815,9 +1807,154 @@ static void fs_request(const unsigned char *f, size_t len)
 		free(b.p);
 }
 
+/*
+ * What may wait for another process (the other end of a FIFO, a name server)
+ * runs on a thread of its own, as on libuv's: here it would hold up all other
+ * requests and channels, also those that end the wait. The thread only runs
+ * do_fs() and hands the result to the main loop through jobfd.
+ */
+struct job {
+	uint32_t id;
+	unsigned int op, e;
+	struct buf b;
+	size_t len;
+	unsigned char args[];
+};
+
+static void *job_run(void *arg)
+{
+	struct job *j = arg;
+
+	j->e = fs_run(j->op, j->args, j->len, &j->b);
+	while (write(jobfd[1], &j, sizeof(j)) < 0 && errno == EINTR)
+		;
+	return NULL;
+}
+
+static void jobs_done(void)
+{
+	struct job *j;
+
+	while (read(jobfd[0], &j, sizeof(j)) == sizeof(j)) {
+		fs_answer(j->id, j->e, j->b);
+		free(j);
+	}
+}
+
+static int is_fifo(const char *path)
+{
+	struct stat st;
+
+	return !stat(path, &st) && S_ISFIFO(st.st_mode);
+}
+
+static int fs_may_wait(unsigned int op, struct rd r)
+{
+	char path[PATH_MAX];
+	struct pollfd p;
+	struct stat st;
+	int64_t pos;
+
+	switch (op) {
+	case 3:		/* OPEN */
+	case 22:	/* WRITEFILE */
+		return !rdstr(&r, path) && !(rd32(&r) & (O_NONBLOCK | O_DIRECTORY)) && is_fifo(path);
+	case 21:	/* READFILE */
+		return !rdstr(&r, path) && is_fifo(path);
+	case 5:		/* READ */
+		p = (struct pollfd){ .fd = rd32(&r), .events = POLLIN };
+		rd32(&r);
+		pos = rd64(&r);
+		return !r.bad && pos < 0 && p.fd >= 0 && !poll(&p, 1, 0);
+	case 6:		/* WRITE */
+		p = (struct pollfd){ .fd = rd32(&r), .events = POLLOUT };
+		pos = rd64(&r);
+		if (r.bad || pos >= 0 || p.fd < 0)
+			return 0;
+		if (!poll(&p, 1, 0))
+			return 1;
+		/* There is room, but maybe not for all of it. */
+		return r.left > PIPE_BUF && !fstat(p.fd, &st) && !S_ISREG(st.st_mode);
+	case 29:	/* LOOKUP */
+	case 52:	/* LOOKUPSERVICE */
+		return 1;
+	}
+	return 0;
+}
+
+/* 0 if the request runs on a thread now. */
+static int fs_start(uint32_t id, unsigned int op, const unsigned char *args, size_t len)
+{
+	struct job *j;
+	pthread_attr_t a;
+	sigset_t all, old;
+	pthread_t t;
+	int e;
+
+	if (jobfd[0] < 0) {
+		if (pipe2(jobfd, O_CLOEXEC))
+			return errno;
+		fd_nonblock(jobfd[0]);
+	}
+	j = calloc(1, sizeof(*j) + len);
+	if (!j)
+		return ENOMEM;
+	j->id = id;
+	j->op = op;
+	j->len = len;
+	memcpy(j->args, args, len);
+	pthread_attr_init(&a);
+	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+	pthread_attr_setstacksize(&a, 256 * 1024);
+	/* Signals are the main thread's. */
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	e = pthread_create(&t, &a, job_run, j);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	pthread_attr_destroy(&a);
+	if (e)
+		free(j);
+	return e;
+}
+
+static void fs_request(const unsigned char *f, size_t len)
+{
+	static int started;
+	struct buf b = { 0 };
+	uint32_t id;
+	unsigned int op, e;
+
+	if (len < 6)
+		return;
+	if (!started) {
+		struct rlimit files;
+
+		/* The host runs a program as Node does: it gets EPIPE and EFBIG rather than their signals, and finds 0 to 2 open. */
+		started = 1;
+		signal(SIGPIPE, SIG_IGN);
+		signal(SIGXFSZ, SIG_IGN);
+		for (int i = 0; i < 3; i++)
+			if (fcntl(i, F_GETFD) < 0 && errno == EBADF)
+				open("/dev/null", O_RDWR);
+		/* As many as it may have, for its children too, also as Node does. */
+		if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < files.rlim_max) {
+			files.rlim_cur = files.rlim_max;
+			setrlimit(RLIMIT_NOFILE, &files);
+		}
+	}
+	id = f[0] | f[1] << 8 | f[2] << 16 | (uint32_t)f[3] << 24;
+	op = f[4] | f[5] << 8;
+	f += 6;
+	len -= 6;
+	if (fs_may_wait(op, (struct rd){ f, len, 0 }) && !fs_start(id, op, f, len))
+		return;
+	e = fs_run(op, f, len, &b);
+	fs_answer(id, e, b);
+}
+
 /* ---- Process and socket service: channels ---- */
 
-#define MAXCH		512
+#define MAXCH		4096
 #define CH_PROC		1
 #define CH_SOCK		2
 #define CH_LISTEN	3
@@ -1878,11 +2015,12 @@ struct chan {
 #define WATCH_RENAME	(IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO)
 
 static struct chan *chans[MAXCH];
+static int nchans;		/* the slots above were never used */
 static uint32_t acc_id;
 
 static struct chan *chan_find(uint32_t id)
 {
-	for (int i = 0; i < MAXCH; i++)
+	for (int i = 0; i < nchans; i++)
 		if (chans[i] && chans[i]->id == id)
 			return chans[i];
 	return NULL;
@@ -1902,6 +2040,8 @@ static struct chan *chan_new(uint32_t id, int kind)
 			for (int j = 0; j < 3; j++)
 				c->rfd[j] = -1;
 			chans[i] = c;
+			if (i >= nchans)
+				nchans = i + 1;
 			return c;
 		}
 	}
@@ -1934,7 +2074,7 @@ static void chan_close_fds(struct chan *c)
 
 static void chan_release(struct chan *c)
 {
-	for (int i = 0; i < MAXCH; i++)
+	for (int i = 0; i < nchans; i++)
 		if (chans[i] == c)
 			chans[i] = NULL;
 	free(c);
@@ -2047,7 +2187,7 @@ static void stream_end(struct chan *c, int st, int err)
 
 static void reap_children(void)
 {
-	for (int i = 0; i < MAXCH; i++) {
+	for (int i = 0; i < nchans; i++) {
 		struct chan *c = chans[i];
 		int status;
 
@@ -2094,7 +2234,7 @@ static void signals_update(void)
 	sigemptyset(&m);
 	sigaddset(&m, SIGCHLD);
 	sigaddset(&m, SIGWINCH);
-	for (int i = 0; i < MAXCH; i++)
+	for (int i = 0; i < nchans; i++)
 		if (chans[i] && chans[i]->kind == CH_SIGNAL && !chans[i]->freed)
 			sigaddset(&m, chans[i]->signo);
 	for (int sig = 1; sig < NSIG; sig++)
@@ -3069,9 +3209,9 @@ static int op_open(struct rd *r, struct buf *b)
 
 	if (r->bad || r->left < 1 || chan_find(id))
 		return EINVAL;
-	if (fd < 0 || fd == s || fd == sigfd)
+	if (fd < 0 || fd == s || fd == sigfd || fd == jobfd[0] || fd == jobfd[1])
 		return EBADF;
-	for (int i = 0; i < MAXCH; i++)
+	for (int i = 0; i < nchans; i++)
 		if (chans[i] && (chans[i]->rfd[0] == fd || chans[i]->wfd == fd))
 			return EBADF;
 	if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l))
@@ -3505,7 +3645,7 @@ static int chan_poll(struct pollfd *p, struct pe *pe)
 {
 	int n = 0;
 
-	for (int i = 0; i < MAXCH; i++) {
+	for (int i = 0; i < nchans; i++) {
 		struct chan *c = chans[i];
 
 		if (!c || c->freed)
@@ -3781,8 +3921,8 @@ static int run(int argc, char **argv)
 	par_mask = base_mask;
 	for (;;) {
 		/* stdin is read once per STDIN, so the host's reading paces it. */
-		struct pollfd p[3 + 3 * MAXCH];
-		struct pe pe[3 * MAXCH];
+		static struct pollfd p[4 + 3 * MAXCH];
+		static struct pe pe[3 * MAXCH];
 		int nc;
 
 		/* STDIN after the end: EOF again. */
@@ -3793,8 +3933,9 @@ static int run(int argc, char **argv)
 		p[0] = (struct pollfd){ .fd = s, .events = POLLIN | (BACKLOG() ? POLLOUT : 0) };
 		p[1] = (struct pollfd){ .fd = want_stdin && !in_eof && BACKLOG() < 65536 ? 0 : -1, .events = POLLIN };
 		p[2] = (struct pollfd){ .fd = sigfd, .events = POLLIN };
-		nc = chan_poll(p + 3, pe);
-		if (poll(p, 3 + nc, -1) < 0) {
+		p[3] = (struct pollfd){ .fd = jobfd[0], .events = POLLIN };
+		nc = chan_poll(p + 4, pe);
+		if (poll(p, 4 + nc, -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			lost();
@@ -3813,7 +3954,9 @@ static int run(int argc, char **argv)
 			}
 		}
 		/* Before the children are reaped: what one wrote, and its streams' ends, come before its exit (as with libuv). */
-		chan_ready(p + 3, pe, nc);
+		chan_ready(p + 4, pe, nc);
+		if (p[3].revents)
+			jobs_done();
 		if (p[2].revents) {
 			struct signalfd_siginfo si;
 
@@ -3827,7 +3970,7 @@ static int run(int argc, char **argv)
 					put16(d + 2, w.ws_col);
 					evt(0, 13, d, 4);
 				}
-				for (int i = 0; i < MAXCH; i++) {
+				for (int i = 0; i < nchans; i++) {
 					unsigned char d[2] = { 0, si.ssi_signo };
 
 					if (chans[i] && chans[i]->kind == CH_SIGNAL && (uint32_t)chans[i]->signo == si.ssi_signo)

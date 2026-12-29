@@ -47,16 +47,19 @@ package.json has one) and as the guest's `node`; diff the two outputs.
   file system from a worker while the parent blocks in `Atomics.wait`,
   terminate, the main thread outliving its workers. `worker-esm.mjs`: the
   same from ES modules (an ESM worker, a CommonJS one given by URL).
+- `worker-net.js`: processes and sockets of worker threads: children and a
+  server in several at once, and what a terminated one leaves open.
 
 How it is wired: `resolve.ts` is the resolver both loaders share (require and
 import differ in algorithm and conditions); `esm.ts` has the hooks that
 `module.registerHooks` installs on Node (resolution, format, source from the
 guest's files, wrappers for CommonJS files and for the runtime's own
-builtins); `workers.ts` is the `worker_threads` module (a subclass of the
-platform's Worker that boots the runtime) and `workers-host.ts` gives every
-nested worker its own channel to the host's file system handler (a
-MessageChannel end handed over by the creating worker plus a blocking buffer
-of its own), so a nested worker's calls do not pass through its creator.
+builtins); `workers.ts` is the binding under Node's own `worker_threads`
+(the platform's worker, which boots the runtime) and `workers-host.ts` gives
+every nested worker its own channel to the host's file system, process and
+socket handler (a MessageChannel end handed over by the creating worker plus
+a blocking buffer of its own), so a nested worker's calls do not pass
+through its creator.
 
 `tty-raw.js` needs a terminal: raw mode (set in the guest by kwcmd, TTY op
 31), the keys as typed, window size changes; `q` ends it.
@@ -82,6 +85,10 @@ them).
 - `net-basic.js`: echo server and client, `localhost`, ECONNREFUSED,
   ENOTFOUND, EADDRINUSE, 5 MB both ways, UNIX sockets, half-open,
   timeouts, 20 connections.
+- `fs-wait.js`: file system calls that wait for another process (FIFOs, pipes)
+  do not hold up the others.
+- `dns-basic.js`: `dns.Resolver` against a name server in the same program:
+  every kind of record, answers over TCP, several servers, retries, cancel.
 - `dgram-basic.js`: what Node's own tests of dgram leave out: the biggest
   datagrams, a program too busy to receive, ECONNREFUSED, multicast, a child
   that takes over a socket; `os.networkInterfaces()` (says ok or FAIL, not diffed).
@@ -107,27 +114,34 @@ Differences from Node that the diffs show or hide:
   `ShadowRealm`: its module loader would read the host's files.
 - A server that listens without a host gets `0.0.0.0` (`family: "IPv4"`),
   because the guest kernel has no IPv6; Node gives `::`.
-- `child_process` is Node's own lib (`nodechild.ts`; `NODECOMPAT_CP=own`
-  selects the hand-written one): stdio is pipe, ignore, inherit, an open
-  file (beyond 2 only a file or ignore) or another child's pipe, plus the IPC
-  slot of `fork`; handle passing and `serialization: "advanced"` are not
-  supported. IPC is JSON lines over a UNIX socket in the guest
-  (`/tmp/.unkernel-ipc-*`). A request (arguments and environment of a
-  spawn) must fit 64 KiB. `uid`/`gid` work for a guest process that may.
-  `process.execPath` is `/run/kw/bin/node`, the guest's `node` link.
+- `net`, `tls`, `dns`, `http`, `https` and `child_process` are Node's own lib
+  (`modules/net.ts`) on one kind of handle, the guest's sockets
+  (`netbinding.ts`), with the platform's TLS engine and HTTP parser.
+  `NODECOMPAT_NET=own` selects the hand-written ones instead, which are also
+  what the browser has and what a guest whose kwcmd is too old for the others
+  gets. The next points that name a file of those are about them.
+- `child_process`: `spawnSync` has pipes for 0 to 2 only. A request
+  (arguments and environment of a spawn) must fit 64 KiB. `uid`/`gid` work for
+  a guest process that may. `process.execPath` is `/run/kw/bin/node`, the
+  guest's `node` link. (`nodechild.ts` and `childproc.ts`: pipes for 0 to 2
+  only in `spawn` too, `fork` without handles or `serialization: "advanced"`,
+  its IPC being JSON lines over `/tmp/.unkernel-ipc-*`.)
 - `spawnSync`/`execSync` stop the guest's kwcmd from serving anything else
   until the child ends, as they stop the program.
-- Name lookup (`getaddrinfo`) blocks kwcmd while it runs, so a slow resolver
-  delays other connections of the same program. `dns` has lookup and
-  resolve4/resolve6 (answered by lookup, no TTL); other record types fail
-  with ENOTIMP.
+- `dns.Resolver` asks the name
+  servers of the guest's `/etc/resolv.conf` itself (`dnsclient.ts`, not
+  c-ares): no search domains, no EDNS. (`dns.ts`: lookup and
+  resolve4/resolve6 only, answered by lookup.)
+- A write counts as done when it is on its way to the guest, up to 256 KiB a
+  socket; if the guest cannot write it, the socket fails then.
+- `NODE_DEBUG_NATIVE` prints nothing: Node's C++ would, on the host.
+- TLS trusts Node's own certificates, and the guest's files where
+  `NODE_EXTRA_CA_CERTS`, `--use-system-ca` or `--use-openssl-ca` ask for them.
 - `http2` is Node's own over the platform's nghttp2 (`modules/http2.ts`);
   refused in the browser, which has none.
-- `http` is a port of the HTTP/1.1 parts (`http.ts`), not Node's llhttp:
-  no `insecureHTTPParser`, header-timeout limits or HTTP/2; trailers sent
-  by a client are not supported. `tls` and `https` use the platform's TLS
-  engine on a guest socket, and its certificate store (not the guest's
-  `/etc/ssl`).
+- `http.ts` is a port of the HTTP/1.1 parts, not Node's llhttp: no
+  `insecureHTTPParser` or header-timeout limits; trailers sent by a client are
+  not supported. `tls.ts` uses the platform's certificate store.
 - `fetch` is rebuilt on `http`/`https` (`fetch.ts`): the platform's would use
   the host's network. The request body is read whole before it is sent, and
   there is no cache, credentials mode or HTTP/2.

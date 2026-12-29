@@ -7,6 +7,7 @@
 // socket in the guest: the child connects to the path in NODE_UNKERNEL_IPC
 // and both ends speak lines of JSON, which is Node's own "json" serialization.
 
+import { track, untrack } from "./handles.ts";
 import type { NetBinding } from "./netbinding.ts";
 import { errnoError, i32, Pipe as WritePipe, Pump, signalName, u32, EV, type ChanHandler, type Svc, type SpawnSpec } from "./svc.ts";
 
@@ -16,6 +17,8 @@ export interface ChildBindingDeps {
 	Buffer: typeof Buffer;
 	Duplex: typeof import("node:stream").Duplex;
 	nextTick(fn: () => void): void;
+	/** Goes with pipes that have `late`. */
+	setImmediate?(fn: () => void): void;
 	process: any;
 	unlink(path: string): void;
 	/** Write a guest file (input too big for a request goes through one). */
@@ -36,6 +39,8 @@ interface ChildPipe {
 	event(kind: number, p: Uint8Array): void;
 	fail(): void;
 	readonly stdioEnded: boolean;
+	/** Something that came is told only in a later turn of the loop. */
+	readonly late?: boolean;
 }
 
 const E = { ESRCH: 3, EBADF: 9, EINVAL: 22, EPIPE: 32, ENOBUFS: 105, ETIMEDOUT: 110, ENOTSUP: 95 };
@@ -248,6 +253,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 	class Process implements ChanHandler {
 		onexit: ((code: number, signal: string) => void) | undefined;
 		pid: number | undefined;
+		readonly resource = "ProcessWrap";
 		#id = 0;
 		#pipes: Array<ChildPipe | undefined> = [];
 		#exited = false;
@@ -340,6 +346,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 			this.#pipes = pipes;
 			d.hold(1);
 			this.#held = true;
+			track(this);
 			for (let i = 0; i < 3; i++) pipes[i]?.attach(this.#id, i, () => this.#maybeFree());
 			// What flows between two children goes through here.
 			for (const [relay, src, i] of relays) {
@@ -372,8 +379,13 @@ export function createChildBinding(d: ChildBindingDeps) {
 					this.#exited = true;
 					// Node's own pipes keep the program for themselves.
 					if (d.Pipe) this.#release();
-					this.onexit?.(how ? 0 : val, how ? signalName(val) : "");
-					this.#maybeFree();
+					// After what the child wrote before.
+					const tell = (): void => {
+						if (this.#pipes.some((p) => p?.late)) return d.setImmediate!(tell);
+						this.onexit?.(how ? 0 : val, how ? signalName(val) : "");
+						this.#maybeFree();
+					};
+					tell();
 					break;
 				}
 			}
@@ -391,6 +403,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 		#release(): void {
 			if (this.#held && this.#ref) d.hold(-1);
 			this.#held = false;
+			untrack(this);
 		}
 		kill(sig: number): number {
 			if (this.pid === undefined || this.#exited) return uv(E.ESRCH);

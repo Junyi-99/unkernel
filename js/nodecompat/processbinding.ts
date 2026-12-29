@@ -10,6 +10,7 @@
 // What belongs to the engine that runs the program (time, memory, the
 // processors) is the platform's: the program's JavaScript runs there.
 
+import { active, track, untrack } from "./handles.ts";
 import { Args, OP } from "./protocol.ts";
 import type { Answer, Bridge } from "./guestfs.ts";
 import type { NodeLib } from "./nodelib.ts";
@@ -46,21 +47,14 @@ export interface ProcessDeps {
 	writeErr(text: string): void;
 	/** End with this code: the 'exit' event is over. */
 	quit(code: number): void;
+	/** --trace-exit. `by`: the function whose caller is told. */
+	traceExit(code: number, by: Function): void;
 	/** An option of Node's, as the program was started with it (options.ts). */
 	option(name: string): any;
 	/** Keep the program running (+1), or no longer (-1). */
 	hold(d: number): void;
 	/** The operations that wait for the guest's answer (getActiveResourcesInfo). */
 	waiting(): Iterable<number>;
-}
-
-/** What keeps the program running, as a handle of libuv's does. */
-export interface Handle {
-	/** Its name in getActiveResourcesInfo(). */
-	readonly resource: string;
-	/** What _getActiveHandles() gives for it. */
-	readonly owner: unknown;
-	hasRef(): boolean;
 }
 
 /** An errno of the guest's as the platform's libuv has it: Node's errors are made with the platform's names for them. */
@@ -138,8 +132,8 @@ export function createProcessBindings(d: ProcessDeps) {
 		safeGetenv: (name: string) => process.env[name],
 		getTempDir(): string | undefined {
 			const { TMPDIR, TMP, TEMP } = process.env;
-			const dir = TMPDIR ?? TMP ?? TEMP;
-			return dir?.length > 1 && dir.endsWith("/") ? dir.slice(0, -1) : dir;
+			const dir = TMPDIR || TMP || TEMP;
+			return dir && dir.length > 1 && dir.endsWith("/") ? dir.slice(0, -1) : dir;
 		},
 		implementsPosixCredentials: true,
 		getuid: () => (changed ? ids().uid : init.uid),
@@ -173,25 +167,23 @@ export function createProcessBindings(d: ProcessDeps) {
 
 	// -- the process ---------------------------------------------------------------------
 	const native = lib.internalBinding("process_methods") as any;
+	const { owner_symbol } = (lib.require("internal/async_hooks") as any).symbols as { owner_symbol: symbol };
 	/** Of the engine's: called on the platform's own binding, which their fast versions look for. */
 	const engines = Object.fromEntries(["hrtime", "hrtimeBigInt", "cpuUsage", "threadCpuUsage", "resourceUsage", "memoryUsage", "rss", "constrainedMemory", "availableMemory"]
 		.map((name) => [name, (...a: unknown[]) => native[name](...a)]));
-	/** What the program keeps running with, by libuv's handles: this file's, and stdio.ts's. */
-	const handles = new Set<Handle>();
 	/** The runtime's own message port, which the platform also counts. */
 	const RUNTIMES = "MessagePort";
 	/** The file system's, but for those a sync call does. */
 	const FS_OPS = new Set<number>(Object.values(OP));
 	const requests = (): string[] => [...d.waiting()].flatMap((op) => (FS_OPS.has(op) ? "FSReqCallback" : op === FSOP.LOOKUP ? "GetAddrInfoReqWrap" : []));
 	let moved = false;
-	const active = () => [...handles].filter((h) => h.hasRef());
 
 	const process_methods = {
 		...engines,
 		hrtimeBuffer: native.hrtimeBuffer,
 		uptime: () => (performance.now() - started) / 1000,
 		_getActiveRequests: () => requests().map((name) => ({ [name]: true })),
-		_getActiveHandles: () => active().map((h) => h.owner),
+		_getActiveHandles: () => active().map((h) => (h as any)[owner_symbol] ?? h),
 		getActiveResourcesInfo(): string[] {
 			const theirs: string[] = native.getActiveResourcesInfo();
 			const mine = theirs.indexOf(RUNTIMES);
@@ -199,7 +191,8 @@ export function createProcessBindings(d: ProcessDeps) {
 			return [...requests(), ...active().map((h) => h.resource), ...theirs];
 		},
 		_kill: (pid: number, sig: number) => uv(d.svc().kill(pid, sig)),
-		_rawDebug: (text: string) => d.writeErr(`${text}\n`),
+		// At once, and by nothing that async_hooks would tell of.
+		_rawDebug: (text: string) => void d.fs().writeSync(2, `${text}\n`),
 		_debugProcess(pid: number): void {
 			const errno = d.svc().kill(pid, SIGNALS.SIGUSR1!);
 			if (errno) throw errnoException(errno, "kill");
@@ -242,7 +235,10 @@ export function createProcessBindings(d: ProcessDeps) {
 			d.allow("addon", file);
 			throw Object.assign(new Error(`Native addons cannot run on the host's engine: ${file}`), { code: "ERR_DLOPEN_FAILED" });
 		},
-		reallyExit: (code: number) => d.quit(code),
+		reallyExit: function reallyExit(code: number) {
+			d.traceExit(code, reallyExit);
+			d.quit(code);
+		},
 		/** `env`: KEY=VALUE each. Only a failure returns. */
 		execve(file: string, argv: string[], env: string[]): void {
 			d.allow("child", file);
@@ -274,7 +270,6 @@ export function createProcessBindings(d: ProcessDeps) {
 	class Signal implements ChanHandler {
 		onsignal: ((signo: number) => void) | undefined;
 		readonly resource = "SignalWrap";
-		get owner(): unknown { return this; }
 		#id = 0;
 		#ref = true;
 		#held = false;
@@ -292,14 +287,14 @@ export function createProcessBindings(d: ProcessDeps) {
 			void bridge.async(PROCOP.SIGNAL, new Args().u32(this.#id).u32(signo).done());
 			// Asked for this one, the guest also tells a terminal's new size.
 			if (signo === SIGWINCH) void bridge.async(PROCOP.TTY, new Args().u32(2).done());
-			handles.add(this);
+			track(this);
 			this.#hold();
 			return 0;
 		}
 		stop(): number {
 			if (this.#id) d.svc().free(this.#id);
 			this.#id = 0;
-			handles.delete(this);
+			untrack(this);
 			this.#hold();
 			return 0;
 		}
@@ -384,7 +379,7 @@ export function createProcessBindings(d: ProcessDeps) {
 	};
 
 	return {
-		uv, handles, ids, call, process_methods, credentials,
+		uv, ids, call, process_methods, credentials,
 		binding(name: string): unknown {
 			switch (name) {
 				case "process_methods": return process_methods;
@@ -553,6 +548,11 @@ export function setupProcess(d: ProcessDeps, b: ProcessBindings, mainThread: () 
 	// C++ calls it for what is thrown, and for a rejected promise nobody handles.
 	(real as any)._fatalException = (e: unknown, fromPromise: boolean): boolean => {
 		abortOn(e);
+		if (typeof p._fatalException !== "function") {
+			print(e);
+			d.quit(6);
+			return true;
+		}
 		let handled: unknown;
 		try {
 			handled = p._fatalException(e, fromPromise);
@@ -572,35 +572,15 @@ export function setupProcess(d: ProcessDeps, b: ProcessBindings, mainThread: () 
 	// -- promises ----------------------------------------------------------------------------
 	// The platform's own internal/process/promises tells its process of them, which passes that on.
 	const { emit } = real;
-	real.emit = function (this: NodeJS.Process, name: string, ...a: unknown[]): boolean {
-		if (name === "unhandledRejection" || name === "rejectionHandled" || name === "multipleResolves") return p.emit(name, ...a);
-		return (emit as any).call(this, name, ...a);
+	// (Without spreading: that asks Array.prototype for its iterator, which is the program's to replace.)
+	const { apply } = Reflect;
+	real.emit = function (this: NodeJS.Process, name: string): boolean {
+		const toProgram = name === "unhandledRejection" || name === "rejectionHandled" || name === "multipleResolves";
+		return apply(toProgram ? p.emit : emit, toProgram ? p : this, arguments);
 	} as typeof real.emit;
 	p._tickCallback = (real as any)._tickCallback;
-}
-
-/**
- * --unhandled-rejections: the platform's internal/process/promises has read
- * its own options. For a mode it does not have the program gets Node's queue
- * of ticks, which rejections are part of, anew: as Node's bootstrap makes it,
- * once nothing is left in the old one.
- */
-export function setupRejections(d: ProcessDeps): void {
-	const { lib, real, process: p } = d;
-	const mode = d.option("--unhandled-rejections");
-	if (!mode || mode === "throw") return;
-	const promises = {}, queue = {};
-	const own: Record<string, unknown> = { "internal/process/promises": promises };
-	const load = (id: string) => own[id] ?? d.internal(id);
-	(real as any)._tickCallback();
-	run(lib, "internal/process/promises", p, load, (name) => lib.internalBinding(name), promises);
-	run(lib, "internal/process/task_queues", p, load, (name) => lib.internalBinding(name), queue);
-	const { nextTick, runNextTicks } = (queue as any).setupTaskQueue();
-	Object.assign(real, { nextTick, _tickCallback: runNextTicks });
-	p.nextTick = nextTick;
-	const { processImmediate, processTimers } = (lib.require("internal/timers") as any).getTimerCallbacks(runNextTicks);
-	(lib.internalBinding("timers") as any).setupTimers(processImmediate, processTimers);
-	p._tickCallback = runNextTicks;
+	// Where Node's internal modules of the platform print what cannot go another way (internal/async_hooks).
+	(real as any)._rawDebug = (...a: unknown[]) => p._rawDebug(...a);
 }
 
 /** Run a file of Node's lib/ for `process`, with a require() and bindings of its own. */

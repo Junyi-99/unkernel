@@ -16,6 +16,8 @@ export interface Answer { errno: number; data: Uint8Array }
 export interface Bridge {
 	sync(op: number, args: Uint8Array): Answer;
 	async(op: number, args: Uint8Array): Promise<Answer>;
+	/** The same without a promise. */
+	ask(op: number, args: Uint8Array, done: (a: Answer) => void, failed: (e: Error) => void): void;
 }
 
 export interface FsDeps {

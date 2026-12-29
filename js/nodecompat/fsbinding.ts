@@ -10,7 +10,8 @@
 // for a synchronous call (blocking the worker), an FSReqCallback, or
 // kUsePromises.
 
-import { Args, ERRNO, O, OP, WRITE_CHUNK } from "./protocol.ts";
+import { track, untrack } from "./handles.ts";
+import { Args, ERRNO, O, OP, WRITE_CHUNK, sizeOf, utf8 } from "./protocol.ts";
 import type { Answer, Bridge } from "./guestfs.ts";
 
 /** A watch of a path in the guest (inotify), for fs.watch. */
@@ -56,6 +57,9 @@ export const FS_CONSTANTS = {
 	S_IRWXU: 0o700, S_IRUSR: 0o400, S_IWUSR: 0o200, S_IXUSR: 0o100, S_IRWXG: 0o70, S_IRGRP: 0o40, S_IWGRP: 0o20, S_IXGRP: 0o10, S_IRWXO: 7, S_IROTH: 4, S_IWOTH: 2, S_IXOTH: 1,
 	F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1, UV_FS_COPYFILE_EXCL: 1, COPYFILE_EXCL: 1, UV_FS_COPYFILE_FICLONE: 2, COPYFILE_FICLONE: 2, UV_FS_COPYFILE_FICLONE_FORCE: 4, COPYFILE_FICLONE_FORCE: 4,
 };
+
+/** Of an answer to WRITEFILE: it was the write that failed (EFBIG, ENOSPC, EDQUOT), not opening the file. */
+const WRITE_ERRORS = new Set([27, 28, 122]);
 
 /** An error as Node makes one from libuv's (UVException); `errno` is the positive Linux number. */
 export function uvError(errno: number, syscall: string, path?: string, dest?: string): NodeJS.ErrnoException & { dest?: string } {
@@ -141,8 +145,8 @@ export function createFsBinding(d: FsBindingDeps) {
 		return a.data;
 	};
 	const SLASH = Buf.from("/");
-	const view = (u: Uint8Array) => new DataView(u.buffer, u.byteOffset, u.byteLength);
-	const asBuffer = (u: Uint8Array) => Buf.from(u.buffer, u.byteOffset, u.byteLength);
+	const view = (u: Uint8Array) => new DataView(u.buffer, u.byteOffset, sizeOf(u));
+	const asBuffer = (u: Uint8Array) => Buf.from(u.buffer, u.byteOffset, sizeOf(u));
 	const encoded = (u: Uint8Array, encoding: unknown): any =>
 		encoding === "buffer" ? Buf.from(u.slice().buffer) : asBuffer(u).toString((encoding as BufferEncoding) || "utf8");
 	/** What is no position (null, an encoding where lib/ passes one) is the file's own. */
@@ -217,9 +221,15 @@ export function createFsBinding(d: FsBindingDeps) {
 			if (a.errno) break;
 			const n = view(a.data).getUint32(0, true);
 			done += n;
-			if (n < chunk.length) break;
-		} while (done < data.length);
+			if (n < sizeOf(chunk)) break;
+		} while (done < sizeOf(data));
 		return done;
+	}
+	/** All of it: a file that may not grow takes a part of a write first, and refuses the next. */
+	function* writeAllG(fd: number, data: Uint8Array): Gen<void> {
+		let done = 0;
+		do done += yield* writeG(fd, data.subarray(done), -1);
+		while (done < sizeOf(data));
 	}
 	function* readAllG(fd: number): Gen<Uint8Array> {
 		const parts: Uint8Array[] = [];
@@ -230,7 +240,7 @@ export function createFsBinding(d: FsBindingDeps) {
 		}
 		return Buf.concat(parts);
 	}
-	const bytesOf = (b: ArrayBufferView) => new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+	const bytesOf = (b: ArrayBufferView) => new Uint8Array(b.buffer, b.byteOffset, b instanceof DataView ? b.byteLength : sizeOf(b));
 
 	/** Those that are not closed when they are collected, as ~FileHandle() of C++. */
 	const collected = new FinalizationRegistry<number>((fd) => {
@@ -450,18 +460,23 @@ export function createFsBinding(d: FsBindingDeps) {
 		onchange: ((status: number, event: string, filename: any) => void) | undefined;
 		#watch: Watch | undefined;
 		#unref = false;
+		readonly resource = "FSEventWrap";
 		get initialized() { return !!this.#watch; }
+		hasRef() { return !!this.#watch && !this.#unref; }
 		start(path: unknown, persistent: boolean, _recursive: boolean, encoding: unknown): number {
 			const w = d.watch(abs(text(path), "watch"), (change, name) => this.onchange?.(0, change ? "change" : "rename", encoded(name, encoding)));
 			if (w.errno) return -w.errno;
 			this.#watch = w;
-			if (!persistent || this.#unref) w.unref();
+			track(this);
+			if (!persistent) this.#unref = true;
+			if (this.#unref) w.unref();
 			return 0;
 		}
 		getAsyncId() { return 0; }
 		close() {
 			this.#watch?.close();
 			this.#watch = undefined;
+			untrack(this);
 		}
 		ref() {
 			this.#unref = false;
@@ -550,7 +565,7 @@ export function createFsBinding(d: FsBindingDeps) {
 		},
 		writeString(fd: number, data: string, pos: unknown, encoding: BufferEncoding, req?: unknown): any {
 			d.checkFd(fd);
-			return dispatch(writeG(fd, Buf.from(data, encoding || "utf8"), position(pos)), req);
+			return dispatch(writeG(fd, !encoding || encoding === "utf8" ? utf8(data) : Buf.from(data, encoding), position(pos)), req);
 		},
 		readFileUtf8(path: unknown, flags: number): string {
 			return runSync((function* () {
@@ -571,15 +586,18 @@ export function createFsBinding(d: FsBindingDeps) {
 		},
 		writeFileUtf8(path: unknown, data: string, flags: number, mode: number): void {
 			runSync((function* () {
-				const bytes = Buf.from(data, "utf8");
+				const bytes = utf8(data);
 				if (typeof path === "number") {
-					yield* writeG(path, bytes, -1);
+					yield* writeAllG(path, bytes);
 				} else if (bytes.length <= WRITE_CHUNK) {
-					yield* onPath(OP.WRITEFILE, path, "open", (a) => a.u32(flags).u32(mode).bytes(bytes));
+					const p = text(path);
+					const a: Answer = yield [OP.WRITEFILE, new Args().str(abs(path as string, "open")).u32(flags).u32(mode).bytes(bytes).done()];
+					if (WRITE_ERRORS.has(a.errno)) throw uvError(a.errno, "write");
+					ck(a, "open", p);
 				} else {
 					const fd: number = yield* openG(path, flags, mode);
 					try {
-						yield* writeG(fd, bytes, -1);
+						yield* writeAllG(fd, bytes);
 					} finally {
 						yield* closeG(fd);
 					}

@@ -41,13 +41,46 @@ function createHttpBinding(d: ModuleDeps, guest: NetBinding): unknown {
 	return { ...native, HTTPParser };
 }
 
+/** Sockets and servers in messages to other threads: what is under them is no object the platform can send, as Node's is, but a number of the guest's. */
+function sendSockets(classes: any[], d: ModuleDeps): void {
+	const { kTransfer, kTransferList, kDeserialize } = d.lib.require("internal/worker/js_transferable") as any;
+	const { TCP } = bindings.get(d)!;
+	/** Those that postMessage() is sending: child_process uses kTransfer too, for the handle itself. */
+	const posting = new WeakSet<object>();
+	for (const { prototype } of classes) {
+		const { [kTransfer]: transfer, [kTransferList]: list, [kDeserialize]: deserialize } = prototype;
+		Object.assign(prototype, {
+			[kTransferList]() {
+				// (It throws if this cannot be sent.)
+				list.call(this);
+				posting.add(this);
+				d.process.nextTick(() => posting.delete(this));
+				return [];
+			},
+			[kTransfer]() {
+				const { data, ...rest } = transfer.call(this);
+				if (!posting.delete(this)) return { ...rest, data };
+				return { ...rest, data: { ...data, handle: data.handle.release() } };
+			},
+			[kDeserialize](data: any) {
+				deserialize.call(this, data.handle instanceof TCP ? data : { ...data, handle: new TCP(TCP.SOCKET).take(data.handle) });
+			},
+		});
+	}
+}
+
 export const net: ModuleSpec = {
 	names: [
 		"net", "tls", "_tls_common", "_tls_wrap", "dns", "dns/promises", "child_process", "http", "https",
-		"_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server",
+		"_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server", "_stream_wrap",
 	],
-	compiled: /^(net|tls|_tls_common|_tls_wrap|dns|dns\/promises|child_process|https?|_http_\w+|internal\/(stream_base_commons|js_stream_socket|socket_list|child_process|child_process\/serialization|tls\/.+|dns\/.+))$/,
+	compiled: /^(net|tls|_tls_common|_tls_wrap|dns|dns\/promises|child_process|https?|_http_\w+|_stream_wrap|internal\/(stream_base_commons|js_stream_socket|socket_list|child_process|child_process\/serialization|tls\/.+|dns\/.+))$/,
 	native: true,
+	started: {
+		"net": (m, d) => sendSockets([m.Socket, m.Server, m.BoundSocket], d),
+		// --dns-result-order
+		"internal/dns/utils": (m) => m.initializeDns(),
+	},
 	replaced: (d) => ({
 		// http.js gives undici's classes, which are the globals; its other use, a proxy for fetch, has no dispatcher to set here.
 		"internal/deps/undici/undici": () => ({
@@ -73,7 +106,7 @@ export const net: ModuleSpec = {
 			case "spawn_sync": {
 				const fs = d.builtin("fs"), guest = netBinding(d, require, internalBinding);
 				const child = createChildBinding({
-					get svc() { return d.svc(); }, hold: d.hold, Buffer: d.builtin("buffer").Buffer, Duplex: d.builtin("stream").Duplex, nextTick: d.process.nextTick, process: d.process,
+					get svc() { return d.svc(); }, hold: d.hold, Buffer: d.builtin("buffer").Buffer, Duplex: d.builtin("stream").Duplex, nextTick: d.process.nextTick, setImmediate: d.builtin("timers").setImmediate, process: d.process,
 					unlink: (path) => { try { fs.unlinkSync(path); } catch { /* gone already */ } }, writeFile: (path, data) => fs.writeFileSync(path, data),
 					net: () => require("net"), allowed: d.permission && ((file) => d.permission!.check("child", file)), Pipe: guest.Pipe, uv: guest.uv,
 				});

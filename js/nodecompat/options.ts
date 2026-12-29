@@ -54,8 +54,8 @@ export interface ProgramOptions {
 	engine: ReadonlyMap<string, boolean | string>;
 	/** What Node says about them on stderr. */
 	message: string;
-	/** Node does not take this command line: the program ends with 9. */
-	failed: boolean;
+	/** Node does not take this command line: the status the program ends with then, or 0. */
+	failed: number;
 	/** An option that was given; undefined: it was not, and has its default. */
 	given(name: string): any;
 	/** The value of an option, as getOptionValue() of Node's internal/options has it. */
@@ -68,6 +68,8 @@ export interface OptionsDeps {
 	lib: NodeLib | undefined;
 	/** The program's environment: what an --env-file has is put there. */
 	env: Record<string, string>;
+	/** The program's argv[0], which errors start with. */
+	argv0?: string;
 	/** A file by its name from the working directory; undefined: there is none. */
 	readFile(name: string): string | undefined;
 	/** Whether the engine has an option that Node has none of; where nobody can say, it is taken. */
@@ -199,6 +201,9 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 		if (has("--check") && has("[has_eval_string]")) return both("--check", "--eval");
 		if (has("--tls-min-v1.3") && has("--tls-max-v1.2")) return both("--tls-min-v1.3", "--tls-max-v1.2");
 		if (has("--use-openssl-ca") && has("--use-bundled-ca")) return both("--use-openssl-ca", "--use-bundled-ca");
+		if (has("--use-openssl-ca") && has("--use-system-ca")) return both("--use-openssl-ca", "--use-system-ca");
+		const rejections = given.get("--unhandled-rejections") as string | undefined;
+		if (rejections && !["warn-with-error-codes", "throw", "strict", "warn", "none"].includes(rejections)) return "invalid value for --unhandled-rejections";
 		if (has("--test")) {
 			const isolation = given.get("--test-isolation");
 			if (isolation !== undefined && isolation !== "none" && isolation !== "process") return "invalid value for --test-isolation";
@@ -297,8 +302,12 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 	const taken = line.slice(0, line.length - args.length);
 	if (taken.at(-1) === "--") taken.pop();
 	error ??= check(args);
+	// No release line that this is has a fix it can take back.
+	const revert = given.get("--security-revert") as string[] | undefined;
+	const unknown = revert?.length && !error;
+	if (unknown) error = `Error: Attempt to revert an unknown CVE [${revert[0]}]`;
 	fromEnv();
-	if (error) message += `node: ${error}\n`;
+	if (error) message += `${d.argv0 ?? "node"}: ${error}\n`;
 
 	const values = (): Record<string, Value> => {
 		const all: Record<string, Value> = Object.create(null);
@@ -317,7 +326,7 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 	};
 	let all: Record<string, Value> | undefined;
 	return {
-		args, execArgv: taken, engine, message, failed: !!error,
+		args, execArgv: taken, engine, message, failed: unknown ? 12 : error ? 9 : 0,
 		given: (name) => given.get(name),
 		option: (name) => (all ??= values())[name],
 		binding() {
