@@ -21,6 +21,10 @@ export interface GuestNetDeps {
 	bridge: Bridge;
 	/** The guest has the process and socket service (protocol version 3). */
 	available: boolean;
+	/** In a program started with --permission: what it may do, and lib's internal modules that know. */
+	permission?: { check(scope: "child", resource: string): void; internal(id: string): unknown };
+	/** svc.ts's nextId. */
+	nextId?(): number;
 	hold(d: number): void;
 	plat: { require(name: string): any; nodeLib?: NodeLib; fsLib?: NodeLib; tls?: (deps: { fs: any; spawn(file: string, args: string[], options: object): any; env(): Record<string, string | undefined> }) => any };
 	process: any;
@@ -45,7 +49,7 @@ export function createGuestNet(d: GuestNetDeps) {
 	const need = (): Svc => {
 		if (!d.available) throw Object.assign(new Error("this needs a newer guest: its kwcmd has no process and socket service (protocol version 3): update the base image"), { code: "ERR_UNSUPPORTED_BUILTIN" });
 		if (!svc) {
-			svc = createSvc({ post: (data) => d.port.post({ t: "svc", data }, [data.buffer]), bridge: d.bridge });
+			svc = createSvc({ post: (data) => d.port.post({ t: "svc", data }, [data.buffer]), bridge: d.bridge, nextId: d.nextId });
 			d.port.onMessage((m) => {
 				if (m.t === "svcev") svc!.onEvent(m.data);
 			});
@@ -75,6 +79,7 @@ export function createGuestNet(d: GuestNetDeps) {
 	const nodeCp = () => lazy("child_process:node", () => createNodeChildProcess((plat.nodeLib ?? plat.fsLib)!, {
 		svc: need(), hold: d.hold, Buffer: plat.require("buffer").Buffer, Duplex: plat.require("stream").Duplex,
 		nextTick: (fn) => d.process.nextTick(fn), process: d.process, cwd: d.cwd, unlink: d.unlink, writeFile: d.writeFile, net, timers: plat.require("timers"),
+		...d.permission && { allowed: (file: string) => d.permission!.check("child", file), internal: d.permission.internal },
 	}));
 	const ownNode = () => !!(plat.nodeLib ?? plat.fsLib) && d.process.env.NODECOMPAT_CP !== "own";
 	const cp = () => lazy("child_process", () => createChildProcess({
@@ -122,7 +127,7 @@ export function createGuestNet(d: GuestNetDeps) {
 		kill: (pid: number, sig?: number | string) => cp().kill(pid, sig),
 		/** fs.watch (fsbinding.ts): what inotify sees at an absolute path. */
 		watch(path: string, event: (change: boolean, name: Uint8Array) => void) {
-			// Without the service (an older guest, a worker thread) as where there is no inotify.
+			// Without the service (an older guest) as where there is no inotify.
 			if (!d.available) return { errno: 38, close() {}, ref() {}, unref() {} };
 			const s = need();
 			let held = false, open = true;

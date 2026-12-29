@@ -3,26 +3,32 @@
 // The host end of nested workers (worker_threads in the guest's program).
 //
 // A nested worker runs the same runtime (runtime.ts) as the worker the host
-// started, and its file system calls go to the same guest process. It does
-// not talk to the worker that created it for that (which may be blocked in
-// a synchronous call of its own, or waiting on the nested one): the creator
-// hands the host one end of a MessageChannel ("wk-open", with the nested
-// worker's blocking buffer), the nested worker holds the other end, and
-// this wrapper around the host's WorkerHandle turns what arrives on it into
-// the messages host.ts already understands:
+// started, and its file system calls, processes and sockets are those of the
+// same guest process. It does not talk to the worker that created it for that
+// (which may be blocked in a synchronous call of its own, or waiting on the
+// nested one): the creator hands the host one end of a MessageChannel
+// ("wk-open", with the nested worker's blocking buffer), the nested worker
+// holds the other end, and this wrapper around the host's WorkerHandle turns
+// what arrives on it into the messages host.ts already understands:
 //
 //   nested worker --port--> serveWorkers() --msg--> host.ts session (fsCall)
 //        ^ answer: written into its own blocking buffer or sent on its port
 //
-// host.ts is not changed for it: a blocking call of a nested worker becomes
-// an asynchronous request with an id of the form "w<n>:<id>", whose answer
-// (a "fsres" message with that id) is intercepted on its way back.
-// "out" is forwarded as it is. Other message types are forwarded with the
-// worker's number in `wid`, and a message to the host with a `wid` is
-// routed to that worker, so that services added to the host later (sockets,
-// processes) work from nested workers too.
+// A blocking call of a nested worker becomes an asynchronous request with an
+// id of the form "w<n>:<id>", whose answer (a "fsres" message with that id) is
+// intercepted on its way back. The channels of the process and socket service
+// (svc.ts) are numbered for the whole program (InitMessage.ids), so their
+// frames pass as they are; a worker says which numbers it takes ("wk-chan"),
+// and their events go to it. Other messages are forwarded with the worker's
+// number in `wid`, and a message to the host with a `wid` is routed to that
+// worker.
+//
+// A worker can end at any moment (worker.terminate()), without a word: the
+// files and channels it leaves open are closed here, as Node's C++ does.
 
 import type { WorkerHandle } from "./host.ts";
+import { Args, OP } from "./protocol.ts";
+import { EV, FSOP, SVCOP } from "./svc.ts";
 
 /** What a MessagePort is here (Node's and the browser's both fit). */
 interface PortLike {
@@ -39,37 +45,89 @@ interface Child {
 	sab: SharedArrayBuffer;
 	/** Answers too big for the blocking buffer, waiting for their "fetch". */
 	stash: Map<number, Uint8Array>;
+	/** The descriptors it has open, and its channels. */
+	fds: Set<number>;
+	channels: Set<number>;
+	ended: boolean;
 }
+interface Route { child: Child; id: number; sync: boolean; op: number }
+
+/** The requests that answer with a new descriptor. */
+const OPENS = new Set<number>([OP.OPEN, FSOP.PAIR, FSOP.DUPFD]);
+
+const u32 = (p: Uint8Array, at = 0): number => new DataView(p.buffer, p.byteOffset, p.length).getUint32(at, true);
 
 export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 	let deliver: ((m: any) => void) | undefined;
 	let nextWid = 1;
 	const children = new Map<number, Child>();
 	/** Requests in flight: "w<n>:<id>" -> who asked. */
-	const routes = new Map<string, { child: Child; id: number; sync: boolean }>();
+	const routes = new Map<string, Route>();
+	/** Channels of the service that are a nested worker's. */
+	const owners = new Map<number, Child>();
 	let closed = false;
 
 	function open(port: PortLike, sab: SharedArrayBuffer): void {
-		const child: Child = { wid: nextWid++, port, sab, stash: new Map() };
+		const child: Child = { wid: nextWid++, port, sab, stash: new Map(), fds: new Set(), channels: new Set(), ended: false };
 		children.set(child.wid, child);
 		port.unref?.();
 		port.onmessage = (e) => onChild(child, e.data);
-		port.addEventListener?.("close", () => children.delete(child.wid));
+		port.addEventListener?.("close", () => end(child));
+	}
+
+	const closeFd = (fd: number) => deliver?.({ t: "fs", id: "closed", op: OP.CLOSE, args: new Args().u32(fd).done(), sync: false });
+	const own = (child: Child, id: number) => {
+		owners.set(id, child);
+		child.channels.add(id);
+	};
+	const disown = (child: Child, id: number) => {
+		owners.delete(id);
+		child.channels.delete(id);
+	};
+	function end(child: Child): void {
+		if (child.ended) return;
+		child.ended = true;
+		children.delete(child.wid);
+		if (closed) return;
+		for (const fd of child.fds) closeFd(fd);
+		for (const id of child.channels) {
+			owners.delete(id);
+			const free = new Uint8Array(5);
+			new DataView(free.buffer).setUint32(0, id, true);
+			free[4] = SVCOP.FREE;
+			deliver?.({ t: "svc", data: free });
+		}
 	}
 
 	function onChild(child: Child, m: any): void {
+		const ask = (op: number, message: object) => {
+			const key = `w${child.wid}:${m.id}`;
+			routes.set(key, { child, id: m.id, sync: !!m.sync, op });
+			deliver?.({ ...message, id: key });
+		};
 		switch (m.t) {
 			case "wk-open":
 				open(m.port, m.sab);
 				break;
-			case "fs": {
-				const key = `w${child.wid}:${m.id}`;
-				routes.set(key, { child, id: m.id, sync: !!m.sync });
-				deliver?.({ t: "fs", id: key, op: m.op, args: m.args, sync: false });
+			case "wk-chan":
+				own(child, m.id);
 				break;
-			}
+			case "wk-fd":
+				// A descriptor it does not own (trackUnmanagedFds: false, or sent to another thread), or does from now on.
+				if (m.mine) child.fds.add(m.fd);
+				else child.fds.delete(m.fd);
+				break;
+			case "fs":
+				// When asked, not when done: the number can be another file's by then.
+				if (m.op === OP.CLOSE) child.fds.delete(u32(m.args));
+				ask(m.op, { t: "fs", op: m.op, args: m.args, sync: false });
+				break;
 			case "fsbatch":
 				for (const r of m.requests) onChild(child, { t: "fs", ...r, sync: false });
+				break;
+			case "fsmany":
+				m.sync = true;
+				ask(0, { t: "fsmany", requests: m.requests });
 				break;
 			case "fetch": {
 				const data = child.stash.get(m.id);
@@ -82,12 +140,21 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 			}
 			case "exit":
 				break; // the host session ends with the worker it started
+			case "svc":
+				if (m.data[4] === SVCOP.FREE) disown(child, u32(m.data));
+				deliver?.(m);
+				break;
 			default:
 				deliver?.({ ...m, wid: child.wid });
 		}
 	}
 
-	function answer(r: { child: Child; id: number; sync: boolean }, m: any): void {
+	function answer(r: Route, m: any): void {
+		if (OPENS.has(r.op) && !m.error && !m.errno) {
+			const fd = u32(m.data);
+			if (r.child.ended) return void closeFd(fd);
+			r.child.fds.add(fd);
+		}
 		if (!r.sync) {
 			r.child.port.postMessage({ t: "fsres", id: r.id, errno: m.errno, data: m.data, error: m.error });
 			return;
@@ -122,6 +189,15 @@ export function serveWorkers(inner: WorkerHandle): WorkerHandle {
 				routes.delete(msg.id);
 				if (r && !closed) answer(r, msg);
 				return;
+			}
+			if (msg && msg.t === "svcev") {
+				const owner = owners.get(u32(msg.data));
+				if (owner) {
+					// A connection a server of the worker's took, or a socket sent to it, is the worker's too.
+					if (msg.data[4] === EV.ACCEPTED || msg.data[4] === EV.HANDLE) own(owner, u32(msg.data, 5));
+					owner.port.postMessage(msg, transfer);
+					return;
+				}
 			}
 			if (msg && typeof msg.wid === "number") {
 				const { wid, ...rest } = msg;

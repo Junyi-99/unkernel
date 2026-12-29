@@ -109,6 +109,12 @@ function start(p: Port, init: InitMessage): void {
 			importEsm: (url) => import(url),
 			requireEsm: (file) => require(file),
 			process: real,
+			// This thread's own: Node gives each worker a copy, or shares its parent's.
+			env(vars, worker) {
+				const env = real.env as Record<string, string>;
+				if (!worker) for (const k of Object.keys(env)) delete env[k];
+				return Object.assign(env, vars);
+			},
 			onWarning: (cb) => void (takeWarning = cb as typeof process.emitWarning),
 			version: real.version,
 			versions: real.versions as Record<string, string>,

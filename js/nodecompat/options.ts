@@ -76,6 +76,30 @@ export interface OptionsDeps {
 const CONFIG = "node.config.json";
 const CONFIG_FLAGS = ["--config-file", "--experimental-config-file", "--experimental-default-config-file"];
 
+/** ParseNodeOptionsEnvVar() of node_options.cc: NODE_OPTIONS as a list. */
+function words(text: string): string[] {
+	const list: string[] = [];
+	let quoted = false, next = true;
+	for (let i = 0; i < text.length; i++) {
+		let c = text[i]!;
+		if (c === "\\" && quoted) {
+			if (i + 1 === text.length) throw new Error("invalid value for NODE_OPTIONS (invalid escape)");
+			c = text[++i]!;
+		} else if (c === " " && !quoted) {
+			next = true;
+			continue;
+		} else if (c === '"') {
+			quoted = !quoted;
+			continue;
+		}
+		if (next) list.push(c);
+		else list[list.length - 1] += c;
+		next = false;
+	}
+	if (quoted) throw new Error("invalid value for NODE_OPTIONS (unterminated string)");
+	return list;
+}
+
 export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOptions {
 	const { lib, env } = d;
 	const given = new Map<string, Value>();
@@ -83,8 +107,23 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 	const info = (): Table => {
 		if (table) return table;
 		platform = lib?.internalBinding("options");
+		// Where there is no Node, its table is written down (web/bundle-lib.ts).
+		const written = platform?.table?.();
+		if (written) {
+			platform = {
+				...platform,
+				getCLIOptionsInfo: () => ({ options: new Map(written.options), aliases: new Map(written.aliases) }),
+				getCLIOptionsValues: () => written.defaults,
+				getEnvOptionsInputType: () => written.env,
+				getNamespaceOptionsInputType: () => new Map(written.namespaces),
+				parseNodeOptionsEnvVar: words,
+			};
+		}
 		return (table = platform?.getCLIOptionsInfo() ?? FEW);
 	};
+
+	/** Those of --env-file and --env-file-if-exists, in their order. */
+	const envFiles: [option: string, file: string][] = [];
 
 	/** Take the options off the front of `args`; what is wrong with them, if something is. */
 	function parse(args: string[], inEnv: boolean): string | undefined {
@@ -100,7 +139,7 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 			const negated = name.startsWith("--no-");
 			if (negated) name = `--${name.slice(5)}`;
 			for (let expanded = false; ;) {
-				const alias: string[] | undefined = (equals >= 0 && aliases.get(`${name}=`)) || (args.length && !expanded && aliases.get(`${name} <arg>`)) || aliases.get(name);
+				const alias: string[] | undefined = (equals >= 0 && aliases.get(`${name}=`)) || (args.length && args[0]![0] !== "-" && !expanded && aliases.get(`${name} <arg>`)) || aliases.get(name);
 				if (!alias) break;
 				name = alias[0]!;
 				args.unshift(...alias.slice(1));
@@ -118,11 +157,19 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 			if (negated && type !== T.Boolean && type !== T.V8) return `${arg} is an invalid negation because it is not a boolean option`;
 			if (type === T.Boolean || type === T.V8) given.set(name, !negated);
 			if (type <= T.Boolean) continue;
+			// Alone, it lists the scripts there are (taskrun.ts).
+			if (name === "--run" && equals < 0 && (!args.length || args[0]![0] === "-")) {
+				given.set(name, "");
+				continue;
+			}
 			let value = equals < 0 ? args.shift() : arg.slice(equals + 1);
 			if (value === undefined || (equals < 0 ? value[0] === "-" : !value)) return `${original} requires an argument`;
 			if (equals < 0 && value.startsWith("\\-")) value = value.slice(1);
 			if (type === T.String) given.set(name, value);
-			else if (type === T.List) given.set(name, [...((given.get(name) as string[]) ?? []), value]);
+			else if (type === T.List) {
+				if (name.startsWith("--env-file")) envFiles.push([name, value]);
+				given.set(name, [...((given.get(name) as string[]) ?? []), value]);
+			}
 			else if (type === T.HostPort) {
 				const [, host, port] = /^(?:(.*):)?(\d+)$/.exec(value) ?? [undefined, value, undefined];
 				given.set(name, { host: host?.replace(/^\[(.*)\]$/, "$1") ?? "127.0.0.1", port: port === undefined ? 9229 : Number(port) });
@@ -158,16 +205,15 @@ export function parseOptions(argv: readonly string[], d: OptionsDeps): ProgramOp
 		const config: string[] = [], others: string[] = [];
 		let nodeOptions: string | undefined;
 		const found = { config, others };
-		for (const kind of ["--env-file", "--env-file-if-exists"]) {
-			for (const file of (given.get(kind) ?? []) as string[]) {
-				const text = d.readFile(file);
-				if (text === undefined && kind === "--env-file") return { ...found, error: `${file}: not found` };
-				if (text === undefined) message += `${file} not found. Continuing without it.\n`;
-				else {
-					const vars = (lib!.require("util") as typeof import("node:util")).parseEnv(text) as Record<string, string>;
-					if (env.NODE_OPTIONS === undefined) nodeOptions = vars.NODE_OPTIONS ?? nodeOptions;
-					for (const [k, v] of Object.entries(vars)) if (!inherited.has(k)) env[k] = v;
-				}
+		for (const [kind, file] of envFiles) {
+			const text = d.readFile(file);
+			if (text === undefined && kind === "--env-file") return { ...found, error: `${file}: not found` };
+			if (text === undefined) message += `${file} not found. Continuing without it.\n`;
+			else {
+				const vars = (lib!.require("util") as typeof import("node:util")).parseEnv(text) as Record<string, string>;
+				if (env.NODE_OPTIONS === undefined) nodeOptions = vars.NODE_OPTIONS ?? nodeOptions;
+				// Not under --watch: the process it starts reads the file, each time anew.
+				if (!given.get("--watch")) for (const [k, v] of Object.entries(vars)) if (!inherited.has(k)) env[k] = v;
 			}
 		}
 		const file = given.get("--config-file") as string | undefined;

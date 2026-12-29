@@ -51,6 +51,8 @@ export interface EsmHost {
 	builtin(name: string): any;
 	/** Try to compile a CommonJS source: throws a SyntaxError when it is not CommonJS. */
 	checkCjs?(source: string, filename: string): void;
+	/** Told of each file that is loaded. */
+	loaded?: (url: string) => void;
 }
 
 /** Where the generated wrappers find the runtime (per thread). */
@@ -311,6 +313,7 @@ export function createEsm(host: EsmHost) {
 				return { format: "module", source: builtinWrapper(name), shortCircuit: true };
 			}
 			if (!url.startsWith("file:")) return next(url, context);
+			host.loaded?.(url);
 			const file = filePath(url);
 			let src: string | undefined;
 			const read = () => (src ??= host.readSource(file));

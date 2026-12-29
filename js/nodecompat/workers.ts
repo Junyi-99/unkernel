@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// worker_threads for the guest's program. A `new Worker()` starts another
-// worker of the platform that runs the same runtime (runtime.ts) as the one
-// that runs the program: its own `process` (env, argv, exit code), its own
-// module cache, its own file system calls, which reach the guest through a
-// channel of its own (workers-host.ts), not through the worker that created
-// it. What the program sees of the Worker (messages, workerData, transfer,
-// errors, exit events, MessageChannel, SharedArrayBuffer, BroadcastChannel)
-// is the platform's own worker_threads: this builds a subclass of its Worker
-// that boots the runtime instead of the program's file, and a module whose
-// isMainThread, parentPort, workerData and threadId are the program's
-// instead of the runtime worker's.
+// worker_threads for the guest's program: Node's own (lib/worker_threads.js
+// and internal/worker, compiled by modules/threads.ts) on the binding made
+// here over the platform's. A `new Worker()` starts another worker of the
+// platform, which runs the same runtime (runtime.ts) as the one that runs the
+// program: its own `process`, its own module cache, its own requests to the
+// guest through a channel of its own (workers-host.ts), not through the worker
+// that created it. All between the two threads is Node's: the message ports,
+// the streams (worker.stdout is what the child's process.stdout sends, piped
+// into the parent's), errors, exit, heap snapshots.
 //
-// The platform must provide a worker_threads with that API (the browser's
-// polyfill later) and the URL of the entry that runs the runtime in a worker
-// (worker-node.ts for Node): the entry finds `workerData.__nodecompat`.
+//   lib/internal/worker.js: Worker            (here, on the guest)
+//     -> WorkerImpl: the platform's, started with the runtime's entry; the
+//        message that names the script (LOAD_SCRIPT) is changed on its way
+//     -> the platform's lib/internal/main/worker_thread.js runs that entry
+//     -> worker-node.ts finds `workerData.__nodecompat`, runtime.ts the rest
 
 import type { InitMessage, Platform, Port } from "./runtime.ts";
+import type { TraceLog } from "./traceevents.ts";
 
 /** Bytes of one answer that the blocking channel of a worker holds (as host.ts). */
 const CHANNEL = 1 << 20;
@@ -28,18 +29,26 @@ export interface WorkerBoot {
 }
 /** InitMessage.worker: what makes a runtime a nested worker's. */
 export interface WorkerInit {
-	workerData: unknown;
-	/** Output the parent wants as streams (worker.stdout / stderr) instead of the guest's. */
-	stdout: boolean;
-	stderr: boolean;
-	/** worker.stdin is a stream to write to. */
-	stdin: boolean;
-	/** The channel to the parent for those streams. */
-	stdio: MessagePort;
-	/** init.argv[0] is code, not a file. */
-	eval: boolean;
+	threadId: number;
+	/** What init.argv[0] is: false, a file; "classic", code; "data-url", a URL. */
+	doEval: false | "classic" | "data-url";
 	/** Node's options for it: its own, or its parent's. */
 	execArgv: string[];
+	/** Has one message, a WorkerData: for the runtime to take once it can make of it what the program sent (a FileHandle). */
+	data: MessagePort;
+	/** Counts the main thread's chdir(), and its value when init.cwd was looked up. */
+	cwdCounter: Uint32Array;
+	cwdSeen: number;
+	trackUnmanagedFds: boolean;
+	/** The program traces (traceevents.ts). */
+	trace?: TraceLog;
+}
+
+/** Of the message of lib/internal/worker.js. */
+export interface WorkerData {
+	workerData: unknown;
+	environmentData: Map<unknown, unknown>;
+	mainThreadPort: MessagePort;
 }
 
 export interface WorkersEnv {
@@ -48,106 +57,168 @@ export interface WorkersEnv {
 	/** The program's `process`: env and cwd are what a new worker inherits. */
 	proc: any;
 	cwd(): string;
-	path: typeof import("node:path").posix;
 	/** The runtime's port to the host: a new worker's channel is handed to the host through it. */
 	port: Port;
-	Readable: typeof import("node:stream").Readable;
-	Writable: typeof import("node:stream").Writable;
-	Buffer: typeof import("node:buffer").Buffer;
+	/** Throws where the program may not start workers (permission.ts). */
+	allowed(): void;
+	/** What the worker is to trace. */
+	trace(): TraceLog | undefined;
 }
 
-export function createWorkerThreads(e: WorkersEnv): any {
-	const { plat, init, path } = e;
-	const real = plat.require("worker_threads");
-	const me = init.worker;
-	const invalid = (name: string, expected: string, v: unknown) =>
-		Object.assign(new TypeError(`The "${name}" argument must be ${expected}. Received ${v === null ? "null" : typeof v === "object" ? "an instance of " + (v as object).constructor?.name : "type " + typeof v + " (" + String(v) + ")"}`), { code: "ERR_INVALID_ARG_TYPE" });
+/**
+ * Variables the platform's own start of a worker would act on, with the host's files (NODE_OPTIONS' --require,
+ * NODE_V8_COVERAGE): the platform's worker starts without them, and the runtime puts them back.
+ */
+const NODES_OWN = /^NODE_/;
 
-	class Worker extends (real.Worker as typeof import("node:worker_threads").Worker) {
-		constructor(filename: string | URL, options: any = {}) {
-			const isEval = !!options.eval;
-			let file = "";
-			if (isEval) {
-				if (typeof filename !== "string") throw invalid("filename", "of type string", filename);
-			} else if (typeof filename === "object" && filename !== null && (filename as URL).protocol === "file:") file = decodeURIComponent((filename as URL).pathname);
-			else if (typeof filename === "string") {
-				if (!/^(\/|\.\.?(\/|$))/.test(filename) && !filename.startsWith("file:")) {
-					throw Object.assign(new TypeError(`The worker script or module filename must be an absolute path or a relative path starting with './' or '../'. Received "${filename}"`), { code: "ERR_WORKER_PATH" });
-				}
-				file = filename.startsWith("file:") ? decodeURIComponent(new URL(filename).pathname) : path.resolve(e.cwd(), filename);
-			} else throw invalid("filename", "of type string or an instance of URL", filename);
+/** internalBinding("worker") for the program. `native` is the platform's. */
+export function createWorkerBinding(e: WorkersEnv, native: any): any {
+	const { plat, init } = e;
+	const real = plat.process;
+	const { MessageChannel } = plat.require("worker_threads");
+	const entry: string = plat.require("url").fileURLToPath(plat.workerEntry);
 
-			const hostCh = new real.MessageChannel() as MessageChannel;
-			const stdioCh = new real.MessageChannel() as MessageChannel;
+	/** The platform's object for a thread, as lib/internal/worker.js drives it. */
+	const WorkerImpl = function (_url: unknown, env: Record<string, string> | null | undefined, execArgv: string[] | undefined, limits: Float64Array, trackUnmanagedFds: boolean, _internal: boolean, name: string): any {
+		e.allowed();
+		// Node itself says which options it does not take, from an object that is never started.
+		if (execArgv || env?.NODE_OPTIONS) {
+			const probe = new native.Worker(null, env?.NODE_OPTIONS ? { NODE_OPTIONS: env.NODE_OPTIONS } : null, execArgv, limits, false, false, name);
+			if (probe.invalidExecArgv || probe.invalidNodeOptions) return probe;
+			probe.messagePort.close();
+		}
+		// undefined: the environment is the parent's own (SHARE_ENV); null: a copy of it.
+		const own: Record<string, string> = {}, vars: Record<string, string> = {};
+		const from = env ?? e.proc.env;
+		for (const k of Object.keys(from)) {
+			const mine = NODES_OWN.test(k);
+			(mine ? own : vars)[k] = from[k]!;
+			if (mine && env === undefined) delete from[k];
+		}
+		const handle = new native.Worker(null, env === undefined ? undefined : vars, real.execArgv, limits, true, false, name);
+		const threadId: number = (handle.threadId = Atomics.add(new Int32Array(init.ids!), 1, 1) + 1);
+		const port = handle.messagePort;
+		const post = port.postMessage;
+		port.postMessage = (m: any, transfer: any[] = []) => {
+			if (m.type !== "loadScript") return post.call(port, m, transfer);
+			const hostCh = new MessageChannel(), dataCh = new MessageChannel(), unused = new MessageChannel();
 			const sab = new SharedArrayBuffer(16 + CHANNEL);
-			const argv: string[] = (options.argv ?? []).map(String);
-			const env = options.env && typeof options.env === "object" ? { ...options.env } : { ...e.proc.env };
+			const cwdSeen = Atomics.load(m.cwdCounter as Uint32Array, 0);
 			const boot: WorkerBoot = {
 				init: {
-					t: "init", argv: [isEval ? filename as string : file, ...argv], env, cwd: e.cwd(), pid: init.pid, uid: init.uid, gid: init.gid,
-					isTTY: { stdin: false, stdout: false, stderr: false }, rows: init.rows, cols: init.cols, sab,
-					worker: { workerData: options.workerData, stdout: !!options.stdout, stderr: !!options.stderr, stdin: !!options.stdin, stdio: stdioCh.port1, eval: isEval, execArgv: (options.execArgv ?? e.proc.execArgv).map(String) },
+					t: "init", argv: [m.filename, ...m.argv ?? []], env: own, cwd: e.cwd(), pid: init.pid, uid: init.uid, gid: init.gid,
+					isTTY: { stdin: false, stdout: false, stderr: false }, rows: init.rows, cols: init.cols, sab, svc: init.svc, ids: init.ids,
+					worker: {
+						threadId, doEval: m.doEval, execArgv: (execArgv ?? e.proc.execArgv).map(String), data: dataCh.port1, cwdCounter: m.cwdCounter, cwdSeen, trackUnmanagedFds, trace: e.trace(),
+					},
 				},
 				hostPort: hostCh.port1,
 			};
-			super(plat.workerEntry as URL, {
-				workerData: { __nodecompat: boot },
-				transferList: [hostCh.port1, stdioCh.port1, ...(options.transferList ?? [])],
-				name: options.name,
-				resourceLimits: options.resourceLimits,
-				// What the runtime needs (node.ts), not the program's options.
-				execArgv: [...plat.process.execArgv],
-			} as any);
-			// The host serves this worker's file system calls on the other end.
-			e.port.post({ t: "wk-open", port: hostCh.port2, sab }, [hostCh.port2 as any]);
-
-			const out = new e.Readable({ read() {} }), err = new e.Readable({ read() {} });
-			let stdin: import("node:stream").Writable | null = null;
-			const sp = stdioCh.port2 as any;
-			if (options.stdin) {
-				stdin = new e.Writable({
-					write(chunk: Uint8Array, _enc, cb) {
-						const copy = new Uint8Array(chunk.length);
-						copy.set(chunk);
-						sp.postMessage({ t: "stdin", data: copy }, [copy.buffer]);
-						cb();
-					},
-					final(cb) {
-						sp.postMessage({ t: "stdin", data: null });
-						cb();
-					},
-				});
+			try {
+				const { workerData, environmentData, mainThreadPort } = m;
+				dataCh.port2.postMessage({ workerData, environmentData, mainThreadPort } satisfies WorkerData, transfer.filter((x) => x !== m.publicPort));
+			} catch (err) {
+				for (const ch of [hostCh, dataCh, unused]) ch.port1.close();
+				throw err;
 			}
-			let ended = false;
-			const end = () => {
-				if (ended) return;
-				ended = true;
-				out.push(null);
-				err.push(null);
-				sp.close();
-			};
-			sp.on("message", (m: any) => {
-				if (m.t === "out") (m.fd === 2 ? err : out).push(e.Buffer.from(m.data.buffer, m.data.byteOffset, m.data.length));
-				else if (m.t === "end") end();
-			});
-			sp.unref();
-			// The child says "end" when it finishes; if it was killed, its streams end shortly after its exit.
-			this.once("exit", () => setTimeout(end, 20).unref());
-			Object.defineProperties(this, {
-				stdout: { value: out, enumerable: true },
-				stderr: { value: err, enumerable: true },
-				stdin: { value: stdin, enumerable: true },
-			});
-		}
-	}
-
-	return {
-		...real,
-		isMainThread: !me,
-		parentPort: me ? real.parentPort : null,
-		workerData: me ? me.workerData : null,
-		// the platform's own ids (the main thread is 0, as in the program's view): worker.threadId of the parent is the child's threadId
-		threadId: me ? real.threadId : 0,
-		Worker,
+			post.call(port, {
+				...m, argv: undefined, filename: entry, doEval: false, environmentData: undefined, mainThreadPort: unused.port1,
+				workerData: { __nodecompat: boot },
+			}, [hostCh.port1, dataCh.port1, unused.port1, m.publicPort]);
+			// The host serves this worker's requests on the other end.
+			e.port.post({ t: "wk-open", port: hostCh.port2, sab }, [hostCh.port2]);
+		};
+		return handle;
 	};
+
+	const me = init.worker;
+	return { ...native, Worker: WorkerImpl, isMainThread: !me, ownsProcessState: !me, isInternalThread: false, threadId: me?.threadId ?? 0, threadName: me ? native.threadName : "" };
+}
+
+/**
+ * What a thread that is not the main one has other than its parent (lib/internal/bootstrap/switches). Errors nobody
+ * catches, rejections and the end are the platform's to deal with, which tells the parent: it does so with its own
+ * process, whose events are the program's here. `on.exit`: process.exit() is called, `on.ended`: the thread ends.
+ */
+export function workerProcess(proc: any, real: any, lib: { require(id: string): unknown }, on: { exit(): void; ended(): void }): void {
+	const { unavailable } = lib.require("internal/process/worker_thread_only") as any;
+	for (const name of ["abort", "chdir", "initgroups", "setgroups", "setegid", "seteuid", "setgid", "setuid"]) proc[name] = unavailable(`process.${name}()`);
+	const { umask } = proc;
+	proc.umask = (mask?: unknown) => {
+		if (mask !== undefined) unavailable("Setting process.umask()")();
+		return umask();
+	};
+	if (proc.env.NODE_CHANNEL_FD) {
+		for (const name of ["channel", "connected"]) Object.defineProperty(proc, name, { configurable: true, get: unavailable(`process.${name}`) });
+		for (const name of ["send", "disconnect"]) proc[name] = unavailable(`process.${name}()`);
+	}
+	for (const name of ["exitCode", "_exiting", "_fatalException"]) {
+		Object.defineProperty(proc, name, { configurable: true, enumerable: name === "exitCode", get: () => real[name], set: (v) => (real[name] = v) });
+	}
+	proc.exit = (...code: unknown[]) => {
+		on.exit();
+		return real.exit(...code);
+	};
+	for (const name of ["setUncaughtExceptionCaptureCallback", "hasUncaughtExceptionCaptureCallback"]) proc[name] = real[name].bind(real);
+	const { emit } = real;
+	real.emit = (...a: unknown[]): boolean => {
+		const heard = Reflect.apply(emit, real, a);
+		try {
+			return Boolean(Reflect.apply(proc.emit, proc, a) || heard);
+		} finally {
+			if (a[0] === "exit") on.ended();
+		}
+	};
+}
+
+/** The descriptors a thread opens and closes, as C++ watches them (Environment::AddUnmanagedFd): workers-host.ts closes what it leaves open. */
+export function trackFds(fs: any, w: WorkerInit, proc: any, port: Port): void {
+	const { open, close } = fs;
+	const mine = new Set<number>();
+	const opened = (fd: number): number => {
+		if (!w.trackUnmanagedFds) port.post({ t: "wk-fd", fd, mine: false });
+		else if (mine.has(fd)) proc.emitWarning(`File descriptor ${fd} opened in unmanaged mode twice`);
+		mine.add(fd);
+		return fd;
+	};
+	fs.open = (...a: any[]) => {
+		const req = a[3];
+		if (req?.oncomplete) {
+			const { oncomplete } = req;
+			req.oncomplete = function (err: unknown, fd: number) {
+				if (!err) opened(fd);
+				oncomplete.call(this, err, fd);
+			};
+		}
+		const r = open(...a);
+		return typeof r === "number" ? opened(r) : r;
+	};
+	fs.close = (...a: any[]) => {
+		if (!mine.delete(a[0]) && w.trackUnmanagedFds) proc.emitWarning(`File descriptor ${a[0]} closed but not opened in unmanaged mode`);
+		return close(...a);
+	};
+}
+
+/** FileHandles in messages. What is under them (fsbinding.ts) is no object the platform can send, as Node's C++ one is: its descriptor goes. */
+export function sendFileHandles(lib: { require(id: string): unknown; internalBinding(name: string): unknown }, nodeFs: { binding: any; internal(id: string): any }, port: Port): void {
+	const { kTransfer, kTransferList, kDeserialize } = lib.require("internal/worker/js_transferable") as any;
+	const { FileHandle } = nodeFs.internal("internal/fs/promises");
+	const { [kTransfer]: transfer, [kDeserialize]: deserialize } = FileHandle.prototype;
+	Object.assign(FileHandle.prototype, {
+		[kTransferList]: () => [],
+		[kTransfer]() {
+			const { data, ...rest } = transfer.call(this);
+			const fd: number = data.handle.releaseFD();
+			port.post({ t: "wk-fd", fd, mine: false });
+			return { ...rest, data: { fd } };
+		},
+		[kDeserialize]({ fd }: { fd: number }) {
+			port.post({ t: "wk-fd", fd, mine: true });
+			deserialize.call(this, { handle: new nodeFs.binding.FileHandle(fd) });
+		},
+	});
+	(lib.internalBinding("messaging") as any).setDeserializerCreateObjectFunction((info: string) => {
+		const [id, name] = info.split(":") as [string, string];
+		return new ((id === "internal/fs/promises" ? nodeFs.internal(id) : lib.require(id)) as any)[name]();
+	});
 }

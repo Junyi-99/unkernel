@@ -733,6 +733,7 @@ export function createFsBinding(d: FsBindingDeps) {
 	const fsDir = {
 		opendir: (path: unknown, _encoding: unknown, req?: unknown): any => dispatch(opendirG(path), req),
 		opendirSync: (path: unknown): DirHandle => runSync(opendirG(path)),
+		DirHandle,
 	};
 
 	return { fs: binding, fsDir, fsEvent: { FSEvent } };

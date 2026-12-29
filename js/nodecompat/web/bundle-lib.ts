@@ -13,11 +13,24 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { OPTIONS } from "./lib.ts";
+
 const require = createRequire(import.meta.url);
 const { internalBinding } = require("internal/test/binding");
 const natives = internalBinding("builtins").natives as Record<string, string>;
 // Of the vendored packages, what is loaded here: minimatch (path.matchesGlob) and acorn (esm.ts).
 const sources = Object.fromEntries(Object.entries(natives).filter(([id]) => !id.startsWith("internal/deps/") || /^internal\/deps\/(minimatch|acorn\/acorn)\//.test(id)));
+// Node's table of options, for options.ts: a module that bindings.ts asks for.
+const { getCLIOptionsInfo, getCLIOptionsValues, getEnvOptionsInputType, getNamespaceOptionsInputType } = internalBinding("options");
+const { options, aliases } = getCLIOptionsInfo() as { options: Map<string, { envVarSettings: number; type: number; defaultIsTrue: boolean }>; aliases: Map<string, string[]> };
+const defaults = getCLIOptionsValues() as Record<string, unknown>;
+sources[OPTIONS] = `module.exports = ${JSON.stringify({
+	options: [...options].map(([name, { envVarSettings, type, defaultIsTrue }]) => [name, { envVarSettings, type, defaultIsTrue }]),
+	aliases: [...aliases],
+	defaults: Object.fromEntries([...options].filter(([name, { type }]) => type > 2 && defaults[name] !== undefined).map(([name]) => [name, defaults[name]])),
+	env: getEnvOptionsInputType(),
+	namespaces: [...getNamespaceOptionsInputType()],
+})}`;
 /**
  * What an empty program, ESLint, npm ci and test/nodecompat's file, process,
  * socket and HTTP scripts load. Only a matter of speed: a module that is not
@@ -30,7 +43,7 @@ internal/async_hooks internal/blob internal/buffer internal/child_process intern
 internal/console/global internal/constants internal/data_url internal/deps/acorn/acorn/dist/acorn internal/encoding internal/encoding/single-byte
 internal/encoding/util internal/errors internal/errors/error_source internal/event_target internal/events/abort_listener internal/events/symbols
 internal/file internal/fixed_queue internal/fs/dir internal/fs/promises internal/fs/read/context internal/fs/recursive_watch internal/fs/rimraf
-internal/fs/streams internal/fs/utils internal/fs/watchers internal/linkedlist internal/mime internal/net internal/options
+internal/fs/streams internal/fs/utils internal/fs/watchers internal/linkedlist internal/mime internal/net internal/options ${OPTIONS}
 internal/per_context/primordials internal/perf/utils internal/priority_queue internal/process/per_thread internal/process/permission
 internal/process/promises internal/process/task_queues internal/querystring internal/readline/callbacks internal/readline/emitKeypressEvents
 internal/readline/interface internal/readline/promises internal/readline/utils internal/repl/history internal/socket_list

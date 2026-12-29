@@ -18,6 +18,8 @@ export interface ResolverEnv {
 	look?(wants: [path: string, want: Want][]): Seen[];
 	/** NODE_PATH (the CommonJS loader only). */
 	nodePath?: () => string | undefined;
+	/** Whether packages may name native addons (the condition "node-addons"). */
+	addons?: boolean;
 }
 
 /** Of a path: its kind only, a file's text too, or its real path as well. */
@@ -60,16 +62,14 @@ export interface Resolver {
 	seenText(real: string): string | undefined;
 }
 
-const CONDITIONS: Record<Mode, string[]> = {
-	require: ["node", "require", "module-sync", "node-addons"],
-	import: ["node", "import", "module-sync", "node-addons"],
-};
 const EXTS = [".js", ".json", ".node"];
 
 const err = (code: string, message: string, extra?: object) => Object.assign(new Error(message), { code }, extra);
 
 export function createResolver(env: ResolverEnv): Resolver {
 	const path = env.path;
+	const common = ["module-sync", ...env.addons === false ? [] : ["node-addons"]];
+	const CONDITIONS: Record<Mode, string[]> = { require: ["node", "require", ...common], import: ["node", "import", ...common] };
 	const kinds = new Map<string, Kind>();
 	const hints = new Map<string, [kind: "file" | "dir", real: string]>();
 	const seen = new Map<string, Seen>();

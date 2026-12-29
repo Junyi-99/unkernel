@@ -417,6 +417,7 @@ function util(isTypes: Record<string, (v: unknown) => boolean>, requireLib: (id:
 			return isIterator === undefined ? [] : [[], false];
 		},
 		getCallSites: () => [],
+		getCallerLocation: () => undefined,
 		isInsideNodeModules: () => false,
 		defineLazyProperties: (target: object, id: string, keys: string[], enumerable = true) => {
 			for (const key of keys) {
@@ -536,7 +537,7 @@ export function createBindings(requireLib: (id: string) => any): (name: string) 
 		// Every error of the platform's libuv, as the guest names them (errname, getErrorMap).
 		uv: uvBinding(),
 		mksnapshot: { setSerializeCallback: () => {}, setDeserializeCallback: () => {}, setDeserializeMainFunction: () => {}, isBuildingSnapshotBuffer: [0] },
-		options: { getCLIOptionsValues: () => ({}), getCLIOptionsInfo: () => new Map(), getOptionsAsFlags: () => [], getEmbedderOptions: () => ({}), getEnvOptionsInputType: () => new Map(), getNamespaceOptionsInputType: () => new Map(), envSettings: {}, types: {}, noGlobalSearchPaths: false, shouldNotRegisterESMLoader: false },
+		options: { getCLIOptionsValues: () => ({}), getCLIOptionsInfo: () => new Map(), table: () => requireLib("internal/nodecompat/options"), getOptionsAsFlags: () => [], getEmbedderOptions: () => ({}), getEnvOptionsInputType: () => new Map(), getNamespaceOptionsInputType: () => new Map(), envSettings: {}, types: {}, noGlobalSearchPaths: false, shouldNotRegisterESMLoader: false },
 		trace_events: { trace: () => {}, isTraceCategoryEnabled: () => false, getCategoryEnabledBuffer: () => new Uint8Array(1), setTraceCategoryStateUpdateHandler: () => {}, getEnabledCategories: () => undefined, createTracing: () => undefined },
 		encoding_binding: { toASCII: (s: string) => domainToASCII(s), toUnicode: (s: string) => s, decodeLatin1: (b: ArrayBufferView) => decode.latin1!(u8(b)), hasConverter: () => false, encodeInto: () => {}, encodeUtf8String: (s: string) => utf8Encoder.encode(s), decodeUTF8: (b: ArrayBufferView, ignoreBOM: boolean, fatal: boolean) => new TextDecoder("utf-8", { ignoreBOM, fatal }).decode(u8(b).slice()) },
 	};

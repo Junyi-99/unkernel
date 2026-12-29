@@ -14,7 +14,7 @@ import { uvBinding } from "./svc.ts";
 /** The modules compiled from source here. */
 export const CHILD_COMPILED = /^(child_process|internal\/child_process|internal\/child_process\/serialization|internal\/socket_list)$/;
 
-export function createNodeChildProcess(lib: NodeLib, d: ChildBindingDeps & { timers: unknown }) {
+export function createNodeChildProcess(lib: NodeLib, d: ChildBindingDeps & { timers: unknown; internal?(id: string): unknown }) {
 	const b = createChildBinding(d);
 	const cache = new Map<string, { exports: any }>();
 	const internalBinding = (name: string): unknown => (name === "uv" ? { ...(lib.internalBinding(name) as object), ...uvBinding() } : b.binding(name) ?? lib.internalBinding(name));
@@ -29,6 +29,8 @@ export function createNodeChildProcess(lib: NodeLib, d: ChildBindingDeps & { tim
 	const require = (id: string): any => {
 		id = id.replace(/^node:/, "");
 		if (Object.hasOwn(replaced, id)) return replaced[id];
+		// With --permission a child gets the program's options.
+		if (d.internal && (id === "internal/process/permission" || id === "internal/options")) return d.internal(id);
 		if (!CHILD_COMPILED.test(id)) return lib.require(id);
 		let m = cache.get(id);
 		if (m) return m.exports;

@@ -23,8 +23,6 @@ export const repl: ModuleSpec = {
 				},
 			};
 		},
-		// `node -i` (internal/main/repl): the runtime has done what comes before the program.
-		"internal/process/pre_execution": () => ({ prepareMainThreadExecution() {}, markBootstrapComplete() {} }),
 		"internal/modules/run_main": () => ({ runEntryPointWithESMLoader: (run: () => unknown) => run() }),
 		// evalScript(name, code, breakFirstLine, print): for -i -e.
 		"internal/process/execution": () => ({ evalScript: (_name: string, code: string, _break: boolean, print: boolean) => d.evalString(code, print) }),

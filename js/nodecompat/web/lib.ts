@@ -8,6 +8,9 @@
 
 import { createBindings, domainToASCII } from "./bindings.ts";
 
+/** Not one of lib's: the table of options, from C++ (bundle-lib.ts). */
+export const OPTIONS = "internal/nodecompat/options";
+
 /**
  * The URL module keeps the platform's own classes, so that they are the
  * globals' as in Node (lib's would need the parser that is C++): added to
@@ -152,6 +155,10 @@ const readRequests = () => {
 	};
 };
 const PLATFORM_MODULES: Record<string, () => unknown> = {
+	// ES modules are esm.ts's here. For node:test, whose mock.module() alone asks for lib's loader.
+	"internal/modules/esm/loader": () => ({
+		getOrInitializeCascadedLoader() { throw new Error("nodecompat: lib's ES module loader is not available in the browser"); },
+	}),
 	"internal/webstreams/readablestream": () => ({
 		...platformClasses("ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableByteStreamController", "ReadableStreamDefaultController"),
 		...readRequests(),

@@ -196,6 +196,8 @@ export const BIND = { IPV6ONLY: 1, REUSEPORT: 2, READABLE: 4, WRITABLE: 8 } as c
 export interface SvcDeps {
 	post(data: Uint8Array): void;
 	bridge: Bridge;
+	/** A channel number nothing else of the program has, its worker threads included (workers.ts). */
+	nextId?(): number;
 }
 
 export function createSvc(deps: SvcDeps): Svc {
@@ -227,7 +229,7 @@ export function createSvc(deps: SvcDeps): Svc {
 
 	return {
 		alloc(h) {
-			const id = next++;
+			const id = deps.nextId?.() ?? next++;
 			handlers.set(id, h);
 			return id;
 		},

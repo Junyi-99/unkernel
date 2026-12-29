@@ -18,7 +18,14 @@ export const FS_COMPILED = /^(fs|fs\/promises|path|internal\/fs\/.+|internal\/st
 
 const ERRNOS = { EPERM: 1, ENOENT: 2, EBADF: 9, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ENOSPC: 28, ENOSYS: 38 };
 
-export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "checkMode"> & { process: any; option(name: string): any }) {
+export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "checkMode"> & {
+	process: any;
+	option(name: string): any;
+	/** Puts more around the functions of the bindings: what a thread has open (workers.ts), permissions (permission.ts). */
+	adapt?(b: ReturnType<typeof createFsBinding>): void;
+	/** lib's internal/process/permission for the program, if it is started with --permission. */
+	permission?: () => unknown;
+}) {
 	const validate = (value: unknown, name: string, max?: number) => (lib.require("internal/validators") as any).validateInt32(value, name, 0, max);
 	const binding = createFsBinding({
 		...d,
@@ -29,6 +36,7 @@ export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "c
 			return mode as number;
 		},
 	});
+	d.adapt?.(binding);
 	// What C++ throws has the function of lib/ that called it on top of its stack, not the binding's own.
 	for (const [name, f] of Object.entries(binding.fs as Record<string, any>)) {
 		if (typeof f !== "function" || /^[A-Z]/.test(name)) continue;
@@ -102,11 +110,13 @@ export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "c
 				try {
 					const bytes = (require("fs") as any).readFileSync(path);
 					return new Blob([bytes], { type: options.type ?? "" });
-				} catch {
+				} catch (e) {
+					if ((e as any).code === "ERR_ACCESS_DENIED") throw e;
 					return undefined;
 				}
 			},
 		}),
+		...d.permission && { "internal/process/permission": d.permission },
 	};
 
 	const require = (id: string): any => {
@@ -126,5 +136,5 @@ export function createNodeFs(lib: NodeLib, d: Omit<FsBindingDeps, "checkFd" | "c
 	};
 
 	const fs = require("fs");
-	return { fs, promises: require("fs/promises") };
+	return { fs, promises: require("fs/promises"), binding: binding.fs as any, dir: binding.fsDir as any, internal: require };
 }

@@ -21,6 +21,8 @@ export interface ChildBindingDeps {
 	unlink(path: string): void;
 	/** Write a guest file (input too big for a request goes through one). */
 	writeFile(path: string, data: Uint8Array): void;
+	/** Throws where the program was started with --permission and may not start others. */
+	allowed?(file: string): void;
 	/** net.ts's createServer, for fork's IPC. */
 	net(): any;
 	/** netbinding.ts's Pipe, where Node's own net runs: then a child can have any number of pipes, sockets as its stdio, and Node's own IPC. */
@@ -248,6 +250,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 		#ref = true;
 
 		spawn(file: string, args: string[], cwd: string | undefined, envPairs: string[] | undefined, stdio: StdioEntry[], flags: number, uid?: number, gid?: number): number {
+			d.allowed?.(file);
 			const env: Record<string, string> = {};
 			for (const kv of envPairs ?? []) {
 				const i = kv.indexOf("=");
@@ -416,6 +419,7 @@ export function createChildBinding(d: ChildBindingDeps) {
 	let inputSeq = 0;
 	const spawnSync = {
 		spawn(o: { file: string; args: string[]; cwd?: string; envPairs?: string[]; stdio?: StdioEntry[]; timeout?: number; maxBuffer?: number; killSignal?: number; detached?: boolean; uid?: number; gid?: number }) {
+			d.allowed?.(o.file);
 			const env: Record<string, string> = {};
 			for (const kv of o.envPairs ?? []) {
 				const i = kv.indexOf("=");

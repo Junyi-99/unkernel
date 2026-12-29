@@ -53,7 +53,7 @@ export const net: ModuleSpec = {
 				const child = createChildBinding({
 					get svc() { return d.svc(); }, hold: d.hold, Buffer: d.builtin("buffer").Buffer, Duplex: d.builtin("stream").Duplex, nextTick: d.process.nextTick, process: d.process, cwd: d.cwd,
 					unlink: (path) => { try { fs.unlinkSync(path); } catch { /* gone already */ } }, writeFile: (path, data) => fs.writeFileSync(path, data),
-					net: () => require("net"), Pipe: guest.Pipe, uv: guest.uv,
+					net: () => require("net"), allowed: d.permission && ((file) => d.permission!.check("child", file)), Pipe: guest.Pipe, uv: guest.uv,
 				});
 				return child.binding(name);
 			}

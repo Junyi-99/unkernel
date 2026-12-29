@@ -110,6 +110,8 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 					break;
 				case "fsmany": {
 					// Several requests on their way at once, one answer: for each, u32 errno, u32 length, the bytes.
+					// A worker thread's (workers-host.ts) goes back as its other answers do.
+					const reply = (errno: number, data: Uint8Array) => (typeof m.id === "number" ? answer(m.id, errno, data) : w.post({ t: "fsres", id: m.id, errno, data }));
 					Promise.all((m.requests as [number, Uint8Array][]).map(([op, args]) => fsCall(op, args))).then(
 						(all) => {
 							const data = new Uint8Array(all.reduce((n, a) => n + 8 + a.data.length, 0));
@@ -121,9 +123,9 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 								data.set(a.data, at + 8);
 								at += 8 + a.data.length;
 							}
-							answer(m.id, 0, data);
+							reply(0, data);
 						},
-						() => answer(m.id, EIO, new Uint8Array(0)),
+						() => reply(EIO, new Uint8Array(0)),
 					);
 					break;
 				}
@@ -155,7 +157,7 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 		ctx.svc?.onEvent((data) => w.post({ t: "svcev", data }));
 		const init: InitMessage = {
 			t: "init", argv: [...ctx.args], env: { ...ctx.env }, cwd: ctx.cwd, pid: ctx.pid, uid: ctx.uid, gid: ctx.gid,
-			isTTY: { ...ctx.isTTY }, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc,
+			isTTY: { ...ctx.isTTY }, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, ids: new SharedArrayBuffer(8),
 		};
 		w.post(init);
 	});
