@@ -23,6 +23,7 @@ export function exposeGlobals(lib: Lib): void {
 	lib.require("internal/bootstrap/web/exposed-window-or-worker");
 	// undici's is on lib's own sockets, which are of no network here.
 	Object.defineProperty(g, "WebSocket", { value: WebSocket, writable: true, enumerable: false, configurable: true });
+	(lib.require("internal/util") as any).exposeLazyInterfaces(g, "internal/navigator", ["Navigator"]); // (as bootstrap/node.js)
 	delete g.EventSource; // behind an option
 }
 

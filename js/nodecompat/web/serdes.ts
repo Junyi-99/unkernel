@@ -129,7 +129,7 @@ export function serdesBinding(types: Record<string, Test>, toBuffer: (bytes: Uin
 				return this.#varint(known);
 			}
 			this.#ids.set(o, this.#ids.size);
-			if (typeof o === "function") return this.#refuse(o);
+			if (typeof o === "function" || is("isProxy", o)) return this.#refuse(o);
 			if (Array.isArray(o)) return this.#array(o);
 			if (ArrayBuffer.isView(o)) return this.#hostViews ? this.#host(o) : this.#view(o);
 			if (is("isArrayBuffer", o)) return this.#buffer(o as ArrayBuffer);
@@ -169,12 +169,12 @@ export function serdesBinding(types: Record<string, Test>, toBuffer: (bytes: Uin
 				this.#tag(",");
 				return this.#varint(values.length);
 			}
-			if (is("isNativeError", o)) return this.#error(o as Error);
 			if (["isPromise", "isWeakMap", "isWeakSet", "isGeneratorObject", "isMapIterator", "isSetIterator"].some((t) => is(t, o)) || o instanceof WeakRef) return this.#refuse(o);
 			// (For messaging.ts; lib/v8.js has no such methods.)
 			const { _isHostObject: isHost, _getWasmModuleId: moduleId } = this as any;
 			if (isHost?.call(this, o)) return this.#host(o);
-			if (moduleId && o instanceof WebAssembly.Module) {
+			if (is("isNativeError", o)) return this.#error(o as Error);
+			if (moduleId && (o instanceof WebAssembly.Module || (o instanceof WebAssembly.Memory && o.buffer instanceof SharedArrayBuffer))) {
 				this.#tag("w");
 				return this.#varint(moduleId.call(this, o));
 			}
@@ -540,4 +540,56 @@ export function serdesBinding(types: Record<string, Test>, toBuffer: (bytes: Uin
 		}
 	}
 	return { Serializer, Deserializer };
+}
+
+/** internalBinding("ipc_serdes"): the messages of child processes and cluster's workers, as Node's C++ writes them (node_ipc_serdes.cc). */
+export function ipcSerdes(types: Record<string, Test>, toBuffer: (bytes: Uint8Array) => Uint8Array) {
+	const { Serializer, Deserializer } = serdesBinding(types, (b) => b) as { Serializer: any; Deserializer: any };
+	const VIEWS: any[] = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, DataView, undefined, BigInt64Array, BigUint64Array, (globalThis as any).Float16Array];
+	const BUFFER = 10, state = (message: string) => Object.assign(new Error(message), { code: "ERR_INVALID_STATE" });
+	return {
+		serialize(value: unknown, Buffer: unknown): Uint8Array {
+			const s = new Serializer();
+			s._setTreatArrayBufferViewsAsHostObjects(true);
+			s._getDataCloneError = Error;
+			s._writeHostObject = (o: any) => {
+				if (!ArrayBuffer.isView(o)) {
+					s.writeUint32(1);
+					return s.writeValue({ ...o });
+				}
+				const index = o.constructor === Buffer ? BUFFER : VIEWS.findIndex((c, i) => c && (i === 9 ? types.isDataView!(o) : Object.prototype.toString.call(o) === `[object ${c.name}]`));
+				if (index < 0) throw state("Unserializable host object");
+				s.writeUint32(0);
+				s.writeUint32(index);
+				s.writeUint32(o.byteLength);
+				s.writeRawBytes(new Uint8Array(o.buffer, o.byteOffset, o.byteLength));
+			};
+			s.writeRawBytes(new Uint8Array(4));
+			s.writeHeader();
+			s.writeValue(value);
+			const out = toBuffer(s.releaseBuffer());
+			new DataView(out.buffer, out.byteOffset).setUint32(0, out.length - 4);
+			return out;
+		},
+		deserialize(from: Uint8Array): unknown {
+			const r = new Deserializer(from);
+			r._readHostObject = () => {
+				const tag = r.readUint32();
+				if (tag === 1) {
+					const value = r.readValue();
+					if (typeof value !== "object" || !value) throw state("Host object must be an object");
+					return value;
+				}
+				if (tag) throw state("Invalid host object tag");
+				const index: number = r.readUint32(), size: number = r.readUint32(), at = from.byteOffset + r._readRawBytes(size);
+				if (index === BUFFER) return toBuffer(new Uint8Array(from.buffer, at, size));
+				const View = VIEWS[index];
+				if (!View) throw state("Invalid host object type index");
+				const element = View.BYTES_PER_ELEMENT ?? 1, own = at % element !== 0;
+				return new View(own ? from.buffer.slice(at, at + size) : from.buffer, own ? 0 : at, size / element);
+			};
+			r.readHeader();
+			return r.readValue();
+		},
+	};
 }

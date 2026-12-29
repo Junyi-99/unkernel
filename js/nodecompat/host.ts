@@ -19,6 +19,7 @@ import { createInspector, type Inspector, type InspectTarget } from "./inspect-h
 import type { EngineNeeds } from "./flags.ts";
 import { gather } from "./protocol.ts";
 import type { InitMessage } from "./runtime.ts";
+import { EV, u32 } from "./svc.ts";
 
 /** The platform's way to run runtime.ts in a worker (worker-node.ts for Node). */
 export interface WorkerHandle {
@@ -243,10 +244,18 @@ function session(ctx: HostCommandContext, opts: NodeCommandOptions): Promise<num
 			}
 		};
 
-		ctx.svc?.onEvent((data) => { if (!inspector?.event(data)) w.post({ t: "svcev", data }); });
+		/** The last channel, the last thread, and the channel of a SIGINT that is looked out for: -1 when it came. */
+		const ids = new Int32Array(new SharedArrayBuffer(12));
+		ctx.svc?.onEvent((data) => {
+			if (data[4] === EV.DATA && Atomics.load(ids, 2) > 0) {
+				const id = u32(data);
+				if (Atomics.compareExchange(ids, 2, id, -1) === id) return;
+			}
+			if (!inspector?.event(data)) w.post({ t: "svcev", data });
+		});
 		const init: InitMessage = {
 			t: "init", argv: [...ctx.args], argv0: ctx.argv0, env: { ...ctx.env }, cwd: ctx.cwd, pid: ctx.pid, uid: ctx.uid, gid: ctx.gid,
-			isTTY: { ...ctx.isTTY }, stdioTypes: ctx.stdioTypes, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, ids: new SharedArrayBuffer(8), inspect: !!w.inspect,
+			isTTY: { ...ctx.isTTY }, stdioTypes: ctx.stdioTypes, rows: ctx.rows, cols: ctx.cols, sab, svc: !!ctx.svc, ids: ids.buffer, inspect: !!w.inspect,
 			scope: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""),
 		};
 		attach(w);

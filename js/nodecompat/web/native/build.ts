@@ -163,7 +163,7 @@ function openssl(src: string): Unit[] {
 	const include = [here + "/shim/libc", arch, `${arch}/include`, `${arch}/crypto`, `${arch}/crypto/include/internal`, `${arch}/providers/common/include`,
 		...["", "include", "crypto", "crypto/include", "crypto/modes", "crypto/ec/curve448", "crypto/ec/curve448/arch_32", "providers/common/include", "providers/fips/include", "providers/implementations/include"].map((d) => path.join(dir, "openssl", d)), path.join(dir, "config")];
 	const flags = [...COMMON, "-DNDEBUG", "-DL_ENDIAN", "-DOPENSSL_BUILDING_OPENSSL", "-DOPENSSL_NO_ASM", "-DOPENSSL_NO_HW", "-DOPENSSL_API_COMPAT=0x10100001L", "-DOPENSSLDIR=\"/etc/ssl\"", "-DENGINESDIR=\"/dev/null\"", "-DMODULESDIR=\"/dev/null\"", "-DSTATIC_LEGACY",
-		"-DOPENSSL_NO_SECURE_MEMORY", "-DOPENSSL_NO_AFALGENG", "-DOPENSSL_NO_UI_CONSOLE", "-DOPENSSL_NO_DSO", "-DOPENSSL_NO_BROTLI", "-DOPENSSL_NO_ZSTD", "-DOPENSSL_NO_ZLIB", "-include", "guest-libc.h", ...include.map((d) => `-I${d}`)];
+		"-DOPENSSL_NO_SECURE_MEMORY", "-DOPENSSL_NO_AFALGENG", "-DOPENSSL_NO_UI_CONSOLE", "-DOPENSSL_NO_DSO", "-DOPENSSL_NO_BROTLI", "-DOPENSSL_NO_ZSTD", "-DOPENSSL_NO_ZLIB", "-DOPENSSL_NO_DEFAULT_THREAD_POOL", "-include", "guest-libc.h", ...include.map((d) => `-I${d}`)];
 	return [...new Set([...gypList(gypi, "openssl_sources"), ...gypList(gypi, "openssl_sources_linux-elf")])].filter((f) => f.endsWith(".c")).map((f) => ({ file: path.join(dir, f), flags }));
 }
 
@@ -247,6 +247,7 @@ const DEPS_C = {
 	llhttp: { files: ["src/llhttp.c", "src/api.c", "src/http.c"], flags: ["-Iinclude"] },
 	nghttp2: { files: gypList(`${src}/deps/nghttp2/nghttp2.gyp`, "nghttp2_sources"), flags: ["-Ilib/includes", "-DBUILDING_NGHTTP2", "-DNGHTTP2_STATICLIB", "-DHAVE_CONFIG_H", "-D_U_="] },
 	ada: { files: ["ada.cpp"], flags: [] },
+	merve: { files: ["merve.cpp"], flags: [] },
 	brotli: { files: gypList(`${src}/deps/brotli/brotli.gyp`, "brotli_sources"), flags: ["-Ic/include"] },
 	histogram: { files: ["src/hdr_histogram.c"], flags: ["-Isrc", "-Iinclude"] },
 	zlib: { files: ["adler32", "compress", "crc32", "deflate", "infback", "inffast", "inflate", "inftrees", "trees", "uncompr", "zutil"].map((f) => `${f}.c`), flags: ["-I.", "-DCPU_NO_SIMD", "-DHAVE_HIDDEN"] },
@@ -256,12 +257,12 @@ const units: Unit[] = [...openssl(src)];
 for (const [dep, { files, flags }] of Object.entries(DEPS_C))
 	units.push(...files.map((f) => ({ file: `${src}/deps/${dep}/${f}`, flags: [...COMMON, ...(f.endsWith(".cpp") ? ["-std=c++20", "-fno-exceptions", "-fno-rtti"] : []), ...flags.map((x) => x.replace(/^-I/, `-I${src}/deps/${dep}/`))] })));
 /** Node's own that are compiled as they are. */
-const NODE = ["api/encoding", "api/exceptions", "async_wrap", "base_object", "js_stream", "node_crypto", "node_http2", "node_http_parser", "stream_base", "string_bytes", "util", "shim",
+const NODE = ["api/encoding", "api/exceptions", "async_wrap", "base_object", "js_stream", "node_cjs_lexer", "node_crypto", "node_http2", "node_http_parser", "stream_base", "string_bytes", "util", "shim",
 	"dataqueue/queue", "handle_wrap", "histogram", "node_blob", "node_sockaddr", "node_url", "node_url_pattern", "node_zlib", "perf_histogram", "stream_pipe"];
 const CRYPTO = readdirSync(`${src}/src/crypto`).filter((f) => f.endsWith(".cc")).map((f) => `crypto/${f.slice(0, -3)}`);
 const CXX = [...COMMON, "-std=c++20", "-fno-exceptions", "-fno-rtti", "-fno-strict-aliasing", "-fno-delete-null-pointer-checks", "-fno-threadsafe-statics", "-DNODE_WANT_INTERNALS=1", "-DHAVE_OPENSSL=1", "-DOPENSSL_NO_QUIC=1", "-DHAVE_INSPECTOR=0", "-DNODE_ARCH=\"arm64\"", "-DNODE_PLATFORM=\"linux\"", "-D__POSIX__", "-DNGHTTP2_STATICLIB",
 	"-DNCRYPTO_BSSL_LIBDECREPIT_MISSING=1", "-DOPENSSL_API_COMPAT=30000", "-DOPENSSL_NO_ENGINE", ...[`${here}/shim/libc`, `${here}/shim/v8`, tree, `${src}/deps/llhttp/include`, `${src}/deps/nghttp2/lib/includes`, `${src}/deps/ncrypto`, `${src}/deps/nbytes/include`, `${src}/deps/v8/third_party/simdutf`, `${src}/deps/zlib`,
-		`${src}/deps/ada`, `${src}/deps/brotli/c/include`, `${src}/deps/histogram/include`, `${src}/deps/zstd/lib`,
+		`${src}/deps/ada`, `${src}/deps/merve`, `${src}/deps/brotli/c/include`, `${src}/deps/histogram/include`, `${src}/deps/zstd/lib`,
 		`${src}/deps/openssl/config/archs/linux-elf/no-asm/include`, `${src}/deps/openssl/openssl/include`].map((d) => `-I${d}`)];
 const cxx = (f: string): Unit => ({ file: f, flags: CXX });
 

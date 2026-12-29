@@ -45,7 +45,7 @@ package.json has one) and as the guest's `node`; diff the two outputs.
   BroadcastChannel, SharedArrayBuffer and Atomics, `error` and `exit`
   events and codes, stdout/stderr/stdin streams, nested workers, the guest's
   file system from a worker while the parent blocks in `Atomics.wait`,
-  terminate, the main thread outliving its workers. `worker-esm.mjs`: the
+  `receiveMessageOnPort()` in such a parent, terminate, the main thread outliving its workers. `worker-esm.mjs`: the
   same from ES modules (an ESM worker, a CommonJS one given by URL).
 - `worker-net.js`: processes and sockets of worker threads: children and a
   server in several at once, and what a terminated one leaves open.
@@ -178,8 +178,8 @@ Differences from Node that the diffs show or hide:
   (`modules/net.ts`) on one kind of handle, the guest's sockets
   (`netbinding.ts`), with the platform's TLS engine and HTTP parser.
   `NODECOMPAT_NET=own` selects the hand-written ones instead, which are also
-  what the browser has and what a guest whose kwcmd is too old for the others
-  gets. The next points that name a file of those are about them.
+  what a browser without node.wasm has (below) and what a guest whose kwcmd is
+  too old for the others gets. The next points that name a file of those are about them.
 - `child_process`: `spawnSync` has pipes for 0 to 2 only. A request
   (arguments and environment of a spawn) must fit 64 KiB. `uid`/`gid` work for
   a guest process that may. `process.execPath` is `/run/kw/bin/node`, the
@@ -198,10 +198,69 @@ Differences from Node that the diffs show or hide:
 - TLS trusts Node's own certificates, and the guest's files where
   `NODE_EXTRA_CA_CERTS`, `--use-system-ca` or `--use-openssl-ca` ask for them.
 - `http2` is Node's own over the platform's nghttp2 (`modules/http2.ts`);
-  refused in the browser, which has none.
+  refused in a browser without node.wasm.
 - `http.ts` is a port of the HTTP/1.1 parts, not Node's llhttp: no
   `insecureHTTPParser` or header-timeout limits; trailers sent by a client are
   not supported. `tls.ts` uses the platform's certificate store.
 - `fetch` is rebuilt on `http`/`https` (`fetch.ts`): the platform's would use
   the host's network. The request body is read whole before it is sent, and
   there is no cache, credentials mode or HTTP/2.
+
+## Node's C++ in browsers
+
+A browser has Node's `lib/` but not what it calls in C++. With `node.wasm`
+the guest's `node` there uses Node's own: llhttp, nghttp2, OpenSSL with
+`node:crypto` and TLS, zlib with Brotli and Zstandard, the URL parser and
+histograms, compiled from Node's sources by the repository's Zig. It is
+optional and not built by `pnpm build`: without it `http`, `tls` and
+`crypto` are the smaller stand-ins, `esm.ts` loads the modules, and `http2`,
+`worker_threads`, `vm` contexts and the REPL are refused.
+
+```sh
+# The source of the Node that builds the page: lib/ and node.wasm are to be of one version.
+node js/nodecompat/web/native/build.ts path/to/node-source vendor/nodecompat/node.wasm
+```
+
+`$NODECOMPAT_WASM` names another file. What a browser cannot do, also with it:
+
+- A native promise's reactions are not seen: `AsyncLocalStorage` does not follow
+  an `await`, and async_hooks have no promises.
+- `gc()` of `--expose-gc` only invites a collection. No heap snapshots, CPU
+  profiles, inspector or trace events.
+- Memory has no limits, `resourceLimits` included, and a worker cannot see how
+  much it uses: a program that takes all there is ends the page, not itself.
+- What "What keeps a program from the host" says is about Node. Here the
+  program is as free as any script in a worker of the page's origin is (what
+  only browsers have is out of its sight, but that is for the sake of programs
+  that look for it). `confined.js` and `internals.js` are not for a browser.
+- `SHARE_ENV` gives a worker thread a copy of the environment.
+- A thread that waits in `Atomics.wait()` and then calls `receiveMessageOnPort()`
+  does not find a message with a `SharedArrayBuffer` or a port in it, nor one of more
+  than 64 MB (1 MB at the first call): these come only between its turns.
+
+### Modules, `vm` and the REPL in browsers
+
+With `node.wasm` they are Node's own (`lib/internal/modules`, `lib/vm.js`,
+`lib/repl.js`), as on Node, with `module.register()`, `--experimental-loader`,
+`--import`, TypeScript and `vm.SourceTextModule`. V8's part of them is not to be
+had in a browser. It is made of `eval()` and of changes to the code
+(`web/rewrite.ts`, with Node's acorn; lines stay where they are):
+
+- `web/script.ts` is `internalBinding("contextify")`. A script runs in
+  `with (global) with (scope)`, so a context has its own global object and
+  variables, but **not its own `Array` or `Object`, and it isolates nothing**.
+- `web/modulewrap.ts` is `internalBinding("module_wrap")`. A module is a
+  generator: it stops after its exports are declared, so that cycles and hoisted
+  functions work, and goes on when it is evaluated.
+- `web/stack.ts` takes what is not the program's out of stack traces.
+- A `timeout` of `vm`, and Ctrl+C with `breakOnSigint` or in the REPL, are seen in
+  the loops of a script that was parsed for it, not in a function of the program's
+  that it calls, nor in a long call of the engine's.
+- `amaro.js`, which makes JavaScript of TypeScript, is a file of its own (3.8 MB),
+  fetched by the first program that needs it.
+
+What differs from Node: `microtaskMode: "afterEvaluate"` has no queue of its own;
+`import()` in an `eval` by another name is not found; `Function.prototype.toString()`
+of a function in a changed script shows the change; `import source` of WebAssembly has
+no `AbstractModuleSource`; a program that deletes the iterator of arrays breaks parts
+of this too. `NODECOMPAT_LOADER=own` selects the hand-written loader here as well.

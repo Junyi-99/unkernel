@@ -31,8 +31,12 @@ export interface Loop {
 	rejected(handled: boolean, promise: Promise<unknown>, reason: unknown): void;
 	/** The port waits for an answer, or no longer does. */
 	portRef(on: boolean): void;
+	/** There is something to wait for. */
+	busy(): boolean;
 	/** Called each time there is nothing left to wait for. */
 	onIdle(fn: () => void): void;
+	/** The program starts now: its idle time counts from here. */
+	start(): void;
 	/** How many timers and immediates keep the program running. */
 	waiting(): { Timeout: number; Immediate: number };
 }
@@ -104,15 +108,19 @@ export function createLoop(report: (e: unknown) => void): Loop {
 	const ticks = () => {
 		while (tick && (info.ticks || info.rejections)) guarded(tick);
 	};
+	/** Since when no callback ran, and how long none did before. */
+	let left = 0, idleTime = 0;
 	function enter(fn: () => void): void {
 		if (depth) return fn();
 		depth++;
+		if (left) idleTime += clock.now() - left;
 		try {
 			ticks(); // of the microtasks before
 			guarded(fn);
 			ticks();
 		} finally {
 			depth--;
+			left = clock.now();
 		}
 		if (immediateInfo[kCount] && busy()) runImmediates();
 		check();
@@ -138,24 +146,30 @@ export function createLoop(report: (e: unknown) => void): Loop {
 		if (short?.async) short.value.then(fire);
 		else handle = native.setTimeout(fire, ms);
 	}
-	/** A step of `g`, and what it gives at its end; it is over where a callback threw. */
-	function step<T>(g: Generator<void, T>): IteratorResult<void, T> | undefined {
-		let r: IteratorResult<void, T> | undefined;
-		enter(() => { r = g.next(); });
-		return r;
+	/** A step of `g`, whether it was the last, and what it gives then, to `end` before the ticks; undefined where a callback threw, which ends it. */
+	function step<T>(g: Generator<void, T>, end?: (value: T) => void): boolean | undefined {
+		let done: boolean | undefined;
+		enter(() => {
+			const r = g.next();
+			done = !!r.done;
+			if (r.done) end?.(r.value);
+		});
+		return done;
 	}
 	function runTimers(): void {
 		if (due) return;
 		due = processTimers(now());
 		const next = () => {
-			const r = step(due!);
-			if (r && !r.done) return turn(next);
+			const done = step(due!, (value) => {
+				due = undefined;
+				// 0: there are none; negative: none that the program waits for.
+				if (value) schedule(Math.max(Math.abs(value) - now(), 1));
+				timerRef = value > 0;
+			});
+			if (done === false) return turn(next);
+			if (done) return check();
 			due = undefined;
-			if (!r) return turn(runTimers); // the others that are due
-			// 0: there are none; negative: none that the program waits for.
-			if (r.value) schedule(Math.max(Math.abs(r.value) - now(), 1));
-			timerRef = r.value > 0;
-			check();
+			turn(runTimers); // the others that are due
 		};
 		next();
 	}
@@ -169,8 +183,7 @@ export function createLoop(report: (e: unknown) => void): Loop {
 			if (!immediateInfo[kHasOutstanding] && !busy()) return void (immediates = false);
 			const g = processImmediate();
 			const next = () => {
-				const r = step(g);
-				if (r && !r.done) return turn(next);
+				if (step(g) === false) return turn(next);
 				immediates = false;
 				if (immediateInfo[kCount] || immediateInfo[kHasOutstanding]) runImmediates();
 				check();
@@ -218,7 +231,7 @@ export function createLoop(report: (e: unknown) => void): Loop {
 
 	return {
 		bindings: {
-			performance: { uvMetricsInfo: measure, uvMetricsBuffer: metrics, uvMetricsBigIntBuffer: bigMetrics, loopIdleTime: () => 0 },
+			performance: { uvMetricsInfo: measure, uvMetricsBuffer: metrics, uvMetricsBigIntBuffer: bigMetrics, loopIdleTime: () => idleTime },
 			// Signals are the guest's (processbinding.ts). This one is only closed, for a callback after all of setImmediate()'s.
 			signal_wrap: { Signal: class { close(cb: () => void) { later(cb, true, 2); } } },
 			timers: {
@@ -265,8 +278,12 @@ export function createLoop(report: (e: unknown) => void): Loop {
 			port = on;
 			check();
 		},
+		busy: () => !!busy(),
 		onIdle(fn) {
 			idle = fn;
+		},
+		start() {
+			idleTime = left = 0;
 		},
 		waiting: () => ({ Timeout: timeoutInfo[0]!, Immediate: immediateInfo[kRefCount]! }),
 	};

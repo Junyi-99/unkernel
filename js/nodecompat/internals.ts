@@ -41,6 +41,8 @@ export interface InternalsDeps {
 	process: any;
 	/** fs.openAsBlob's, on the guest's files (nodefs.ts). */
 	createBlobFromFilePath: unknown;
+	/** The bindings are the program's own, all of them (Platform.bare). */
+	bare?: boolean;
 	/** The program runs under Node's permission model. */
 	permission: boolean;
 	/** The program may use the inspector (host.ts). */
@@ -94,7 +96,8 @@ export function createInternals(d: InternalsDeps) {
 		}
 		return undefined;
 	};
-	const some = (o: any, names: readonly string[]) => Object.fromEntries(names.filter((n) => n in o).map((n) => [n, o[n]]));
+	const some = (o: any, names: readonly string[]) => Object.defineProperties({}, Object.fromEntries(names.filter((n) => n in o)
+		.map((n) => [n, Object.getOwnPropertyDescriptor(o, n) ?? { value: o[n], writable: true, enumerable: true, configurable: true }])));
 	/** Bindings that are more than the owners or the platform have, or less. `own`: an owner's. */
 	const made: Record<string, (own: any) => unknown> = {
 		// The program's environment and user.
@@ -131,9 +134,9 @@ export function createInternals(d: InternalsDeps) {
 		let b = ownBinding(name);
 		if (Object.hasOwn(made, name)) b = made[name]!(b);
 		// Its objects are the platform's threads, which run the host's files as well (workers.ts).
-		if (name === "worker") b = undefined;
+		if (name === "worker" && !d.bare) b = undefined;
 		if (b === undefined) {
-			if (!PLATFORM_BINDINGS.has(name)) {
+			if (!d.bare && !PLATFORM_BINDINGS.has(name)) {
 				lib.internalBinding(name); // none by that name: Node's error
 				throw Object.assign(new Error(`Node's internalBinding('${name}') would reach the host, not the guest: nodecompat does not have it`), { code: "ERR_UNSUPPORTED_BUILTIN" });
 			}

@@ -17,7 +17,7 @@ import type { LibUrls } from "./worker-web.ts";
 export { NPM_SETUP } from "../npm.ts";
 
 export interface WebNodeOptions {
-	/** The files bundle-lib.ts writes: lib.json, lib-more.json, kwtls.bin and node.wasm. */
+	/** The files bundle-lib.ts writes: lib.json, lib-more.json, amaro.js, kwtls.bin and node.wasm. */
 	lib: { [file in keyof LibUrls]: string | URL };
 	/** Keep a worker ready for the next program (default true): it starts sooner, for the memory of an idle one. */
 	spare?: boolean;
@@ -55,19 +55,22 @@ function take(urls: LibUrls): Worker {
 
 /**
  * What a worker asks of the page beside the host's: threads (threads.ts).
- * Returns what ends it, with those that it started.
+ * Returns what ends it, with those that it started. `program`: the workers of the program, and what is to be done when a thread is over.
  */
-function follow(w: Worker, urls: LibUrls, refill: () => void, other: (m: any) => void): () => void {
+function follow(w: Worker, urls: LibUrls, refill: () => void, program: { workers: Set<Worker>; gone(thread: number): void }, other: (m: any) => void): () => void {
 	const threads = new Map<number, () => void>();
+	program.workers.add(w);
 	const open = ({ id, start: message }: NewThread) => {
 		const child = take(urls);
 		refill();
 		const over = (code: number, error?: string) => {
 			if (!threads.delete(id)) return;
 			end();
+			// (What it asked for last is on its way here by another port.)
+			setTimeout(() => program.gone(message.threadId), 0);
 			w.postMessage({ t: "wk-exit", id, code, error } satisfies ThreadExit);
 		};
-		const end = follow(child, urls, refill, (m) => m.t === "exit" && over(m.code, m.error));
+		const end = follow(child, urls, refill, program, (m) => m.t === "exit" && over(m.code, m.error));
 		threads.set(id, () => over(1));
 		child.addEventListener("error", (e) => over(1, e.message || "the thread failed to start"));
 		child.postMessage(message, [message.port]);
@@ -81,6 +84,7 @@ function follow(w: Worker, urls: LibUrls, refill: () => void, other: (m: any) =>
 		} else other(m);
 	});
 	return () => {
+		program.workers.delete(w);
 		for (const stop of [...threads.values()]) stop();
 		w.terminate();
 	};
@@ -88,7 +92,7 @@ function follow(w: Worker, urls: LibUrls, refill: () => void, other: (m: any) =>
 
 export function nodeCommand(options: WebNodeOptions): HostCommand {
 	const href = (url: string | URL) => new URL(url, globalThis.location?.href).href;
-	const urls: LibUrls = { lib: href(options.lib.lib), more: href(options.lib.more), tls: href(options.lib.tls), native: href(options.lib.native) };
+	const urls: LibUrls = { lib: href(options.lib.lib), more: href(options.lib.more), types: href(options.lib.types), tls: href(options.lib.tls), native: href(options.lib.native) };
 	const refill = () => {
 		if (options.spare !== false && !spares.has(urls.lib)) spares.set(urls.lib, start(urls));
 	};
@@ -97,20 +101,28 @@ export function nodeCommand(options: WebNodeOptions): HostCommand {
 		spawn(): WorkerHandle {
 			const w = take(urls);
 			refill();
+			const workers = new Set<Worker>();
 			let ended: ((code: number | undefined) => void) | undefined;
 			let tell: ((m: any) => void) | undefined;
-			const end = follow(w, urls, refill, (m) => {
+			const end = follow(w, urls, refill, {
+				workers,
+				gone(thread) {
+					served.over(thread);
+					for (const other of workers) other.postMessage({ t: "wk-gone", thread });
+				},
+			}, (m) => {
 				tell?.(m);
 				// A dedicated worker does not tell that it ended: the runtime's "exit" is the end of it.
 				if (m.t === "exit") ended?.(m.code);
 			});
-			return serveWorkers({
+			const served = serveWorkers({
 				post: (m, t) => w.postMessage(m, (t ?? []) as Transferable[]),
 				onMessage: (cb) => (tell = cb),
 				onExit: (cb) => (ended = cb),
 				onError: (cb) => w.addEventListener("error", (e) => cb(new Error(e.message || "the node worker failed to start"))),
 				terminate: end,
 			});
+			return served;
 		},
 	});
 }

@@ -72,6 +72,14 @@ export interface Port {
 	arrived?(): readonly any[];
 }
 
+/** What came of SIGINT since start(), which can be nested. */
+export interface Interrupts {
+	start(): void;
+	/** Whether there is one that nobody has taken. */
+	stop(): boolean;
+	came(): boolean;
+}
+
 /** The platform's modules the runtime builds on. */
 export interface Platform {
 	/** Node's own lib/ sources and internals, where the platform has them (nodelib.ts). */
@@ -79,10 +87,12 @@ export interface Platform {
 	/** Node's own lib/ for nodefs.ts alone, where there is no `nodeLib` (a platform that cannot run Node's http). */
 	fsLib?: import("./nodelib.ts").NodeLib;
 	/**
-	 * Under `nodeLib` there is only the JavaScript engine, without what V8 gives Node beside it: no loaders of
-	 * ES modules, contexts, inspector or trace events.
+	 * Under `nodeLib` there is only the JavaScript engine, without what V8 gives Node beside it: no inspector or
+	 * trace events, and contexts and ES modules that are made of eval().
 	 */
 	bare?: boolean;
+	/** For a platform that has to stop scripts itself on SIGINT. */
+	useInterrupts?: (interrupts: Interrupts) => void;
 	/** The options of the program (options.ts), for the modules of the platform's own lib/. */
 	useOptions?: (binding: Record<string, unknown>) => void;
 	require(name: string): any;
@@ -104,6 +114,8 @@ export interface Platform {
 	useModuleFiles?: (files: ModuleFiles) => void;
 	/** `import(url)` for the main program, and `require(file)` for an ES module (the engine's own require(esm)). */
 	importEsm?: (url: string) => Promise<unknown>;
+	/** Throw what is wrong with the syntax of an ES module, for --check. */
+	checkEsm?: (url: string, source: string) => void;
 	requireEsm?: (file: string) => any;
 	/** Run a classic script so that import() inside it works (vm.Script with the default loader). */
 	runScript?: (code: string, filename: string) => unknown;
@@ -452,7 +464,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			(fsLib?.require("internal/validators") as any)?.validateString(id, "id");
 			if (SCHEME_ONLY.has(id)) return undefined;
 			try {
-				return loader.builtin(id.replace(/^node:/, ""));
+				return nodeLoader ? nodeLoader.builtin(id) : loader.builtin(id.replace(/^node:/, ""));
 			} catch {
 				return undefined;
 			}
@@ -543,7 +555,12 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				return quit(proc.exitCode ?? code, false);
 			}
 			if (waits) code = proc.exitCode ?? 13;
-			proc.emit("exit", code);
+			try {
+				proc.emit("exit", code);
+			} catch (e) {
+				if (!plat.bare) throw e; // to Node, which goes on to its end
+				(real as any)._fatalException(e, false);
+			}
 			quit(proc.exitCode ?? code, false);
 		});
 		real.on("beforeExit", () => proc.emit("beforeExit", proc.exitCode ?? 0));
@@ -570,6 +587,30 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		else if (m.t === "stdin") (simple ?? stdio!).input(m.data);
 	});
 
+	// A SIGINT that is to stop a script which runs now (node:vm's breakOnSigint, the REPL): no message comes in
+	// meanwhile, so the host tells by `ids`.
+	if (init.svc && init.ids && init.ids.byteLength > 8) {
+		const told = new Int32Array(init.ids);
+		let depth = 0, id = 0;
+		const came = () => Atomics.load(told, 2) === -1;
+		const taken = () => came() && (Atomics.store(told, 2, id), true);
+		plat.useInterrupts?.({
+			start() {
+				if (depth++) return;
+				id = guest.svc().alloc({ event() {} });
+				Atomics.store(told, 2, id);
+				void bridge.async(PROCOP.SIGNAL, new Args().u32(id).u32(SIGNALS.SIGINT!).done());
+			},
+			stop() {
+				const was = taken();
+				if (--depth) return was;
+				Atomics.store(told, 2, 0);
+				guest.svc().free(id);
+				return was;
+			},
+			came,
+		});
+	}
 	// Nothing is waited for yet: the port (which a listener refs) only keeps the worker alive while hold() says so.
 	port.ref(false);
 
@@ -587,7 +628,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const { given } = options;
 	plat.useOptions?.(options.binding());
 	/** Node's own module loaders can run here. */
-	const loaders = !!plat.nodeLib && !plat.bare && env.NODECOMPAT_LOADER !== "own";
+	const loaders = !!plat.nodeLib && env.NODECOMPAT_LOADER !== "own";
 	const needs = plat.engine && !options.failed && !init.worker && !init.again ? engineNeeds(options, plat.engine.heapLimit) : undefined;
 	// The host ends this worker, and starts one that is as the options say.
 	if (needs) return port.post({ t: "again", needs });
@@ -641,7 +682,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	/** What Node runs instead of a script: internal/main's, or `node inspect`. */
 	const runner = init.worker ? undefined : given("--test") ? "test_runner" : given("--watch") ? "watch_mode" : undefined;
 	const inspecting = args[0] === "inspect" && evalCode === undefined && !init.worker;
-	const script = evalCode === undefined && !runner && args[0] && args[0] !== "-" && !inspecting ? path.posix.resolve(cwd, args.shift()!) : undefined;
+	const script = evalCode === undefined && !runner && args[0] && args[0] !== "-" && !inspecting ? (given("--entry-url") ? args.shift()! : path.posix.resolve(cwd, args.shift()!)) : undefined;
 	const permission = fsLib && (given("--permission") || given("--permission-audit")) ? createPermission({
 		options, path: path.posix, cwd: getCwd, script, diagnostics: plat.require("diagnostics_channel"),
 		isDirectory(p) {
@@ -797,7 +838,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 			if (name === "os") return deps ? modules!.get(name) : osModule();
 			if (name === "tty") return deps ? modules!.get(name) : ttyModule();
 			if (name === "module" && !nodeLoader) return ModuleApi;
-			if ((name === "trace_events" || name === "repl") && (!plat.nodeLib || plat.bare)) return refusedModule(name);
+			if (name === "trace_events" ? !plat.nodeLib || plat.bare : name === "repl" && !plat.nodeLib) return refusedModule(name);
 			if (name === "worker_threads" && plat.noWorkers) return workerThreads ??= plat.noWorkers();
 			if (isPlatforms(name)) return plat.require(name);
 			if (exposed && name.startsWith("internal/")) return internals()?.get(name);
@@ -828,7 +869,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		// Node's internal modules and bindings for the program itself.
 		let madeInternals: ReturnType<typeof createInternals> | undefined;
 		const internals = () => madeInternals ??= modules && createInternals({
-			lib: moduleLib, builtin, names: () => (nodeLoader ? nodeLoader.require("module").builtinModules : builtinNames), builtinModule: nodeLoader?.builtinModule, process: proc, inspect: inspectable, preloading: () => nodeLoader?.preloading() ?? preloading, permission: !!given("--permission"), createBlobFromFilePath: nodeFs?.createBlobFromFilePath,
+			lib: moduleLib, builtin, names: () => (nodeLoader ? nodeLoader.require("module").builtinModules : builtinNames), builtinModule: nodeLoader?.builtinModule, process: proc, bare: plat.bare, inspect: inspectable, preloading: () => nodeLoader?.preloading() ?? preloading, permission: !!given("--permission"), createBlobFromFilePath: nodeFs?.createBlobFromFilePath,
 			// (http2 has a binding of files of its own, with more to it.)
 			owners: [...nodeFs ? [nodeFs.owner] : [], ...nodeLoader ? [nodeLoader.owner] : [], modules.owner, guest.childOwner],
 		});
@@ -923,7 +964,16 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 				resolver.ahead(false);
 				if (isEsm) {
 					if (!plat.requireEsm) throw Object.assign(new Error(`ES modules are not supported on this platform: ${filename}`), { code: "ERR_REQUIRE_ESM" });
-					m.exports = plat.requireEsm(filename);
+					try {
+						m.exports = plat.requireEsm(filename);
+					} catch (e: any) {
+						if (e?.code === "ERR_REQUIRE_ASYNC_MODULE") {
+							const stack: string[] = [];
+							for (let p = m.parent; p && !stack.includes(p.filename); p = p.parent) stack.push(p.filename);
+							e.requireStack = stack;
+						}
+						throw e;
+					}
 				} else m._compile(src, filename);
 			},
 			".json"(m: Module, filename: string) {
@@ -1101,6 +1151,14 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 					if (!modules) throw Object.assign(new Error(`Node's internal/main/${id} is not on this platform`), { code: "ERR_UNSUPPORTED_BUILTIN" });
 					modules.load(`internal/main/${id}`);
 				},
+				/** --check: a file's syntax, or that of the code on stdin. */
+				check(file: string | undefined, code?: string) {
+					const name = file === undefined ? "[stdin]" : resolveFile(file, "/", file);
+					const text = code ?? (fs.readFileSync(name, "utf8") as string), source = text.startsWith("#!") ? `//${text}` : text;
+					const module = esm && (file === undefined ? given("--input-type") === "module" || esm.isModule(source, name) : esm.formatOf(name) === "module");
+					if (module) plat.checkEsm?.(fileUrl(name), text);
+					else compile(source, name);
+				},
 				runMain(file: string) {
 					let abs: string;
 					try {
@@ -1136,6 +1194,15 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 						show();
 						proc.off("exit", show);
 					});
+				},
+				/** Run it as an ES module if --input-type says so or it can be nothing else; false: it is a script. */
+				evalModule(code: string): boolean {
+					const type = given("--input-type");
+					if (!esm || !plat.importEsm || (type ? type !== "module" : !esm.isModule(code, base))) return false;
+					const url = fileUrl(path.posix.join(cwd, "[eval1]"));
+					esm.give(url, code);
+					importMain(url);
+					return true;
 				},
 				/** `node -e`: the built-in modules are there by their names, and crypto is the module, not the global. */
 				evalOption(code: string, print: boolean) {
@@ -1200,7 +1267,11 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		init.worker.data.close();
 		loader.internal("internal/worker").assignEnvironmentData(w.environmentData);
 		loader.internal("internal/worker/messaging").setupMainThreadPort(w.mainThreadPort);
-		if (init.worker.doEval === "internal") internalMain = () => loader.internal(evalCode!)(w.workerData, parentPort);
+		if (init.worker.doEval === "internal") internalMain = () => {
+			if (!nodeLoader || !/^internal\/modules\//.test(evalCode!)) return loader.internal(evalCode!)(w.workerData, parentPort);
+			prepare();
+			nodeLoader.startWorker("internal", evalCode!, w.workerData, parentPort);
+		};
 		else Object.assign(loader.builtin("worker_threads"), { parentPort, workerData: w.workerData });
 	}
 	proc.argv = [NODE, ...(script !== undefined ? [script] : init.worker?.doEval === "classic" ? ["[worker eval]"] : []), ...args];
@@ -1217,20 +1288,24 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 	const main = () => {
 		prepare();
 		if (init.worker?.doEval === "data-url") own!.importMain(evalCode!);
-		else if (repl && plat.nodeLib && !plat.bare) loader.internal("internal/main/repl");
+		else if (repl && plat.nodeLib) loader.internal("internal/main/repl");
 		else if (repl) {
 			writeErr("node: no script given (the interactive REPL is not available on this platform)\n");
 			quit(9, isNode);
 		}
 		else if (evalCode !== undefined) {
 			if (init.worker) own!.evalString(evalCode, false, "[worker eval]");
-			else own!.evalOption(evalCode, !!given("--print"));
-		} else if (script !== undefined) own!.runMain(script);
+			else if (given("--print") || !own!.evalModule(evalCode)) own!.evalOption(evalCode, !!given("--print"));
+		} else if (script !== undefined) given("--check") ? own!.check(script) : own!.runMain(script);
 		else {
 			// `node -`, or `node` with a stdin that is not a terminal: the script is stdin's, run like -e.
 			const chunks: Uint8Array[] = [];
 			proc.stdin.on("data", (c: Uint8Array) => chunks.push(c));
-			proc.stdin.once("end", () => guarded(() => own!.evalString(Buf.concat(chunks).toString("utf8"), !!given("--print"), "[stdin]")));
+			proc.stdin.once("end", () => guarded(() => {
+				const code = Buf.concat(chunks).toString("utf8");
+				if (given("--check")) own!.check(undefined, code);
+				else if (given("--print") || !own!.evalModule(code)) own!.evalString(code, !!given("--print"), "[stdin]");
+			}));
 		}
 	};
 	guarded(() => {
@@ -1255,6 +1330,7 @@ export function run(hostPort: Port, init: InitMessage, plat: Platform): void {
 		// Node's own scripts for each way to start, which see to --require, --import and the rest.
 		if (nodeLoader && init.worker) return nodeLoader.startWorker(init.worker.doEval as Exclude<WorkerInit["doEval"], "internal">, script ?? evalCode!);
 		if (nodeLoader) return void loader.internal(`internal/main/${given("--help") ? "print_help" : inspecting ? "inspect" : runner ?? (repl ? "repl" : given("--check") ? "check_syntax" : evalCode !== undefined ? "eval_string" : script !== undefined ? "run_main_module" : "eval_stdin")}`);
+		if (given("--help") && plat.nodeLib) return own!.main("print_help");
 		if (runner) return own!.main(runner);
 		preload();
 		const imports: string[] = given("--import") ?? [];

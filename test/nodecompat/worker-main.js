@@ -59,6 +59,16 @@ if (!isMainThread) {
 		const ia = new Int32Array(workerData.sab);
 		Atomics.store(ia, 0, 1);
 		Atomics.notify(ia, 0);
+	} else if (mode === "answers") {
+		const ia = new Int32Array(workerData.sab), { port } = workerData;
+		const all = [new Uint8Array(3).fill(1), new Uint8Array(400000).fill(2), "x".repeat(3e6)];
+		const next = (i) => {
+			port.postMessage(all[i], typeof all[i] === "string" ? [] : [all[i].buffer]);
+			Atomics.store(ia, 0, i + 1);
+			Atomics.notify(ia, 0);
+			if (i + 1 < all.length) Atomics.wait(ia, 1, i, 20000), next(i + 1);
+		};
+		next(0);
 	} else if (mode === "broadcast") {
 		const bc = new BroadcastChannel("nc-test");
 		bc.onmessage = (e) => { parentPort.postMessage(`bc ${e.data}`); bc.close(); };
@@ -189,6 +199,22 @@ const t = async (name, f) => { try { log(name, await f()); } catch (e) { log(nam
 		const r = Atomics.wait(ia, 0, 0, 20000);
 		await events(w);
 		return [r, fs.readFileSync(f, "utf8")];
+	});
+	await t("blocked parent reads answers", async () => {
+		// receiveMessageOnPort() without a turn in between: buffers that are transferred, and big ones
+		const { port1, port2 } = new MessageChannel(), sab = new SharedArrayBuffer(8), ia = new Int32Array(sab), got = [];
+		const w = new Worker(__filename, { workerData: { mode: "answers", port: port2, sab }, transferList: [port2] });
+		const end = events(w);
+		for (let i = 0; i < 3; i++) {
+			Atomics.wait(ia, 0, i, 20000);
+			const { message } = receiveMessageOnPort(port1) ?? {};
+			got.push([message?.length, message?.[0]]);
+			Atomics.store(ia, 1, i + 1);
+			Atomics.notify(ia, 1);
+		}
+		port1.close();
+		await end;
+		return got;
 	});
 	await t("broadcast", async () => {
 		const w = new Worker(__filename, { workerData: { mode: "broadcast" } });

@@ -121,6 +121,7 @@ export function createNodeLoader(d: NodeLoaderDeps) {
 		const result: { exports?: any } = {};
 		const fn = lib.compile(...realmSource(lib));
 		result.exports = fn(it, undefined, (name: string) => inner[name] ?? internalBinding(name), lib.primordials);
+		lib.stackTraces?.();
 		Object.defineProperty(process, "moduleLoadList", { value: it.moduleLoadList, configurable: true, enumerable: true });
 		const { BuiltinModule } = result.exports;
 		// The loaders ask it about each specifier first: what they will look for can be told from it.
@@ -218,20 +219,7 @@ export function createNodeLoader(d: NodeLoaderDeps) {
 		return option("--pending-deprecation") ? Object.create(theirs, { pendingDeprecate: { value: theirs.deprecate } }) : theirs;
 	};
 
-	/**
-	 * internal/worker, of which the loaders want the thread for module.register() and --experimental-loader. The
-	 * platform's would run the program's hooks on the host's files, so there is none.
-	 */
-	const hooksThread = () => ({
-		InternalWorker: class {
-			constructor() {
-				throw Object.assign(new Error("module.register() and --experimental-loader are not supported by nodecompat yet; module.registerHooks() is"), { code: "ERR_UNSUPPORTED_OPERATION" });
-			}
-		},
-	});
-
 	const replaced: Record<string, () => unknown> = {
-		"internal/worker": hooksThread,
 		"internal/util": util,
 		[REALM]: realm,
 		fs: fsOfLoaders,
@@ -291,9 +279,11 @@ export function createNodeLoader(d: NodeLoaderDeps) {
 			binding: (name) => (["modules", "contextify", "module_wrap"].includes(name) ? bindings[name] : undefined),
 		} satisfies LibOwner,
 		/** A worker thread of the program's: what lib/internal/main/worker_thread.js does once it is set up. */
-		startWorker(kind: false | "classic" | "data-url", what: string): void {
+		startWorker(kind: false | "classic" | "data-url" | "internal", what: string, ...data: unknown[]): void {
 			const { prepareWorkerThreadExecution, initializeModuleLoaders } = require("internal/process/pre_execution");
 			prepareWorkerThreadExecution();
+			// The thread of module.register() and --experimental-loader, which sets up the loaders with its hooks itself.
+			if (kind === "internal") return require(what)(...data);
 			initializeModuleLoaders({ shouldSpawnLoaderHookWorker: true, shouldPreloadModules: true });
 			if (!kind) return require("internal/modules/cjs/loader").Module.runMain(what);
 			if (kind === "data-url") return void require("internal/modules/run_main").runEntryPointWithESMLoader((loader: any) => loader.import(what, undefined, { __proto__: null }, undefined, true));

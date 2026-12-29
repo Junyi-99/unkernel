@@ -7,19 +7,24 @@
 //
 // With node.wasm, Node's own C++ for HTTP, HTTP/2, TLS and crypto
 // (native/build.ts), the runtime has a `nodeLib` and makes nearly all of the
-// program's modules from lib/. Without it there are the stand-ins below.
-//
-// Not here yet: Brotli, Zstandard, and contexts of node:vm.
+// program's modules from lib/, its loaders included, on script.ts (contexts)
+// and modulewrap.ts (ES modules). Without it there are the stand-ins below,
+// which have no Brotli, Zstandard or contexts of node:vm.
 
 import { createEsmEngine } from "./esm.ts";
+import { createModuleWrap, isNamespace } from "./modulewrap.ts";
+import { createScripts, sourceOf, watchInterrupts } from "./script.ts";
+import { installStackTrace } from "./stack.ts";
 import { BlockList } from "./blocklist.ts";
 import { createHashes } from "./crypto.ts";
-import { startClock } from "./bindings.ts";
-import { createLib } from "./lib.ts";
+import { startClock, startLoop } from "./bindings.ts";
+import { createLib, HELP } from "./lib.ts";
 import { createNative } from "./native/glue.ts";
 import { compileFunction, gc, hideBrowser, watchProxies } from "./engine.ts";
+import { envObject } from "./env.ts";
 import { exposeGlobals } from "./globals.ts";
 import type { NodeLib } from "../nodelib.ts";
+import { compileAhead } from "../nodeloader.ts";
 import { createLoop } from "./loop.ts";
 import { createGuestTls } from "./tls.ts";
 import { createThreads, runThread, type ThreadExit, type ThreadStart } from "./threads.ts";
@@ -40,6 +45,8 @@ export interface LibBundle {
 }
 
 export interface WebPlatformOptions extends LibBundle {
+	/** The source of what makes JavaScript of TypeScript (internal/deps/amaro). */
+	loadTypes(): string;
 	/** The sources of the modules in `more`: asked for once, by the first use of one. */
 	loadMore(): Record<string, string>;
 	/** The guest's TLS client (kwtls.zig), empty if it was not built. */
@@ -57,8 +64,12 @@ export interface WebPlatform {
 	beginThread(start: ThreadStart, run: (port: Port, init: InitMessage) => void): void;
 	/** A thread that this one started is over. */
 	threadExited(m: ThreadExit): void;
+	/** A thread of the same program is over, whoever started it. */
+	threadGone(thread: number): void;
 	/** The program starts now, by this: the platform may have been ready, and waiting, for long. */
 	begin(program: () => void): void;
+	/** What may be done while there is no program yet, a step at a time. */
+	ahead: (() => void)[];
 }
 
 /**
@@ -84,13 +95,19 @@ const FROM_NATIVE = ["crypto", "perf_hooks", "worker_threads"];
 /** The engine's own, for the code of files: the program gets another (see below). */
 const { Function: EngineFunction } = globalThis;
 
+/** How errors name a CommonJS file: by its path, as Node does, where the engine takes that. */
+const sourceURL = (file: string): string => (/^[^\s"'%]+$/.test(file) ? file : `file://${encodeURI(file)}`);
+
 /** Where an error was made, by its stack, with that line of the file. */
 function sourcePositions(e: any, source: (file: string) => string | undefined) {
-	const m = /^\s+at (?:.* \()?file:\/\/([^:]*):(\d+):(\d+)\)?$/m.exec(typeof e?.stack === "string" ? e.stack.split("\n    at ", 2).join("\n    at ") : "");
+	const m = /^\s+at (?:.* \()?(file:\/\/)?(\/[^:]*):(\d+):(\d+)\)?$/m.exec(typeof e?.stack === "string" ? e.stack.split("\n    at ", 2).join("\n    at ") : "");
 	if (!m) return undefined;
-	const file = decodeURIComponent(m[1]!), sourceLine = source(file)?.split("\n", Number(m[2]))[Number(m[2]) - 1];
-	return sourceLine === undefined ? undefined : { __proto__: null, sourceLine, scriptResourceName: file, lineNumber: Number(m[2]), startColumn: Number(m[3]) - 1 };
+	const file = m[1] ? decodeURIComponent(m[2]!) : m[2]!, line = Number(m[3]), sourceLine = source(file)?.split("\n", line)[line - 1];
+	return sourceLine === undefined ? undefined : { __proto__: null, sourceLine, scriptResourceName: m[1] ? `file://${m[2]}` : file, lineNumber: line, startColumn: Number(m[4]) - 1 };
 }
+
+/** Too big to be with the others. */
+const TYPES = "internal/deps/amaro/dist/index";
 
 export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	const g = globalThis as any;
@@ -174,20 +191,32 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	// The program's own module, while its top-level await is not over.
 	let unsettled = false;
 	// Nothing left to wait for: as Node, "beforeExit", and "exit" if that asked for nothing more.
-	let before = false;
+	let before = false, gone = false;
 	const exitCode = (): number | undefined => (fields[2] ? fields[1] : real.exitCode);
 	loop.onIdle(() => {
-		if (!begun) return;
+		if (!begun || gone) return;
 		if (!before) {
 			before = true;
 			real.emit("beforeExit", exitCode() ?? 0);
 			loop.portRef(false);
+			// It asked for something: there is another after that.
+			if (loop.busy()) before = false;
 		} else {
-			if (unsettled) g.process.emit("warning", Object.assign(new Error("Detected unsettled top-level await"), { name: "Warning" }));
+			// (As for an exit code that the program has set, only without one.)
+			const stalled = contexts && !exitCode() ? contexts.wraps.unsettled(g[lib.internalBinding("util").privateSymbols.entry_point_module_private_symbol]) : [];
+			if (stalled.length) {
+				if (lib.require("internal/options").getOptionValue("--warnings")) for (const at of stalled) g.process._rawDebug(`Warning: Detected unsettled top-level await at ${at}\n`);
+				g.process.exitCode = 13;
+			} else if (unsettled) g.process.emit("warning", Object.assign(new Error("Detected unsettled top-level await"), { name: "Warning" }));
+			gone = true;
 			fields[0] = 1; // process._exiting
 			real._exiting = true;
 			const code = exitCode() ?? (unsettled ? 13 : 0);
-			real.emit("exit", code);
+			try {
+				real.emit("exit", code);
+			} catch (e) {
+				uncaught(e);
+			}
 			leave?.(Number(exitCode() ?? code));
 		}
 	});
@@ -224,9 +253,9 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 
 	const others = new Set(o.more);
 	let more: Record<string, string> | undefined;
-	const source = (id: string): string | undefined => o.sources[id] ?? (others.has(id) ? (more ??= o.loadMore())[id] : undefined);
+	const source = (id: string): string | undefined => o.sources[id] ?? (id === TYPES ? o.loadTypes() || undefined : undefined) ?? (others.has(id) ? (more ??= o.loadMore())[id] : undefined);
 	let scope = "";
-	const lib = createLib({ loop, scope: () => scope, source, exists: (id) => id in o.sources || others.has(id), process: real, importModule: (specifier, parentURL) => esm.dynamicImport(specifier, parentURL),
+	const lib = createLib({ loop, scope: () => scope, source, exists: (id) => id in o.sources || id === TYPES || others.has(id), process: real, importModule: (specifier, parentURL) => esm.dynamicImport(specifier, parentURL),
 		bindings: { ...loop.bindings, process_methods: processMethods, errors: { triggerUncaughtException: uncaught } },
 		native: hasNative ? {
 			names: o.native,
@@ -242,16 +271,32 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 	});
 	// What C++ keeps of process.exitCode and process._exiting.
 	const fields = real[lib.internalBinding("util").privateSymbols.exit_info_private_symbol] = new Int32Array(3);
+	/** Compiled while there was no program yet. */
+	const ahead = new Map<string, Function>();
 	const nodeLib: NodeLib = {
 		source: (id) => source(id)!,
 		require: (id) => lib.require(id),
 		internalBinding: lib.internalBinding,
 		primordials: lib.primordials,
-		compile: (code, params, filename) => compileFunction(params, code, filename),
+		compile(code, params, filename) {
+			const fn = ahead.get(filename);
+			ahead.delete(filename);
+			return fn ?? compileFunction(params, code, filename);
+		},
+		ahead: (code, params, filename) => void ahead.set(filename, compileFunction(params, code, filename)),
 	};
 	if (hasNative) {
+		nodeLib.stackTraces = () => installStackTrace(lib.require("internal/errors"));
 		hideBrowser();
-		for (const name of ["process", "global", "Buffer"]) Object.defineProperty(g, name, { value: undefined, writable: true, enumerable: name === "global", configurable: true });
+		// (With --frozen-intrinsics it is set when nothing can be added.)
+		let entry: unknown;
+		Object.defineProperty(g, lib.internalBinding("util").privateSymbols.entry_point_module_private_symbol, { get: () => entry, set: (m) => (entry = m), enumerable: false, configurable: true });
+		Object.defineProperty(g, "global", { value: g, writable: true, enumerable: true, configurable: true });
+		// As lib/internal/bootstrap/node.js has them.
+		for (const name of ["process", "Buffer"]) {
+			let value: unknown;
+			Object.defineProperty(g, name, { get() { return value; }, set(v) { value = v; }, enumerable: false, configurable: true });
+		}
 	}
 	g.Buffer = lib.require("buffer").Buffer;
 	Object.assign(g, (({ setTimeout, setInterval, setImmediate, clearTimeout, clearInterval, clearImmediate }) => ({ setTimeout, setInterval, setImmediate, clearTimeout, clearInterval, clearImmediate }))(lib.require("timers")));
@@ -415,7 +460,32 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 				return this.all.has(name) ? 0 : -1;
 			}
 		}
+		const { comma, parenR } = acorn.tokTypes;
 		const Parser = acorn.Parser.extend((Base: any) => class extends Base {
+			// V8 has a message of its own for a call that does not end: the lists that the parser is in, by what closes them.
+			lists: unknown[] = [];
+			within(closes: unknown, parse: () => unknown) {
+				this.lists.push(closes);
+				const node = parse();
+				this.lists.pop();
+				return node;
+			}
+			parseExprList(close: unknown, ...a: unknown[]) {
+				return this.within(close, () => super.parseExprList(close, ...a));
+			}
+			parseObj(...a: unknown[]) {
+				return this.within(undefined, () => super.parseObj(...a));
+			}
+			parseBindingList(...a: unknown[]) {
+				return this.within(undefined, () => super.parseBindingList(...a));
+			}
+			parseParenAndDistinguishExpression(...a: unknown[]) {
+				return this.within(undefined, () => super.parseParenAndDistinguishExpression(...a));
+			}
+			expect(type: unknown) {
+				if (type === comma && this.type !== comma && this.lists.at(-1) === parenR) this.raise(this.start, "missing ) after argument list");
+				super.expect(type);
+			}
 			enterScope(flags: number) {
 				super.enterScope(flags);
 				const scope = this.currentScope();
@@ -426,13 +496,62 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		});
 		return (source: string, options: object) => Parser.parse(source, options);
 	};
+	const parseWith = (source: string, options: object) => (parse ??= createParse(lib.require("internal/deps/acorn/acorn/dist/acorn")))(source, options);
+	// What Node's own loaders, vm and REPL take of C++ (nodeloader.ts), where there is the rest of it.
+	const contexts = hasNative ? (() => {
+		const { privateSymbols } = lib.internalBinding("util"), symbols = lib.internalBinding("symbols");
+		const errors = lib.internalBinding("errors");
+		let mapped: ((name: string, line: number, column: number) => string | undefined) | undefined;
+		errors.setGetSourceMapErrorSource = (f: typeof mapped) => void (mapped = f);
+		const read = (file: string): string | undefined => {
+			try {
+				return g.process.getBuiltinModule("fs").readFileSync(file, "utf8");
+			} catch { /* it is gone, or was never there */ }
+		};
+		errors.getErrorSourcePositions = (e: unknown) => sourcePositions(e, (name) => sourceOf(name) ?? read(name)) ?? { __proto__: null, sourceLine: "", scriptResourceName: "", lineNumber: 1, startColumn: 0 };
+		const memo = <T>(_key: string, make: () => T): T => make();
+		const scripts = createScripts({ parse: parseWith, require: lib.require, privateSymbols, symbols, memo, warn: (text) => g.process.emit("warning", Object.assign(new Error(text), { name: "Warning" })), mapped: (...a) => (g.process.sourceMapsEnabled ? mapped?.(...a) : undefined) });
+		const wraps = createModuleWrap({ parse: parseWith, require: lib.require, privateSymbols, symbols, memo, scripts });
+		Object.assign(lib.internalBinding("contextify"), scripts.binding);
+		Object.assign(lib.internalBinding("module_wrap"), wraps.binding);
+		lib.internalBinding("types").isModuleNamespaceObject = isNamespace;
+		Object.assign(lib.internalBinding("builtins"), { builtinIds: [...Object.keys(o.sources), ...o.more, TYPES].filter((id) => !id.startsWith("internal/nodecompat/")).sort() });
+		// For process.binding("natives") alone.
+		Object.defineProperties(lib.internalBinding("builtins"), {
+			natives: { enumerable: true, get: () => Object.fromEntries((lib.internalBinding("builtins").builtinIds as string[]).map((id) => [id, source(id)])) },
+			configs: { enumerable: true, get: () => JSON.stringify(o.config) },
+		});
+		lib.internalBinding("modules").setLazyPathHelpers = (meta: any, url: string) => {
+			const filename = lib.require("internal/url").fileURLToPath(url);
+			meta.dirname = lib.require("path").dirname(filename);
+			meta.filename = filename;
+		};
+		return { scripts, wraps, id: symbols.vm_dynamic_import_default_internal as symbol };
+	})() : undefined;
 	const esm = createEsmEngine({
-		parse: (source, options) => (parse ??= createParse(lib.require("internal/deps/acorn/acorn/dist/acorn")))(source, options),
+		parse: parseWith,
 		platformBuiltin: require,
 	});
 	const importFrom = (file: string) => (specifier: unknown, options?: unknown) => esm.dynamicImport(specifier, `file://${encodeURI(file)}`, options);
-	const compile = (code: string, params: string[], filename: string): Function =>
-		compileFunction(["__kw_import"], `return function(${params.join(",")}){${esm.rewriteImports(code)}\n}`, `file://${encodeURI(filename)}`)(importFrom(filename));
+	/** The engine does not say where a syntax error is, unlike Node, which shows the line: acorn does. */
+	const located = (e: unknown, code: string, filename: string): unknown => {
+		if (!(e instanceof SyntaxError) || typeof e.stack !== "string") return e;
+		try {
+			parseWith(code, { ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true });
+		} catch (at: any) {
+			const line = code.split("\n", at.loc?.line ?? 0).at(-1);
+			if (at.loc && line!.length < 500) e.stack = `${filename}:${at.loc.line}\n${line}\n${" ".repeat(at.loc.column)}^\n\n${e.stack}`;
+		}
+		return e;
+	};
+	const compile = (code: string, params: string[], filename: string): Function => {
+		const text = esm.rewriteImports(code);
+		try {
+			return compileFunction(["__kw_import"], `return function(${params.join(",")}){${text}\n}`, sourceURL(filename))(importFrom(filename));
+		} catch (e) {
+			throw located(e, code, filename);
+		}
+	};
 
 	// import() in what a program compiles itself: CommonJS packages keep it from their transpiler with
 	// new Function("s", "return import(s)"). The engine's own would ask the browser for the file.
@@ -440,7 +559,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		const body = args.at(-1);
 		const text = typeof body === "string" ? esm.rewriteImports(body) : body;
 		if (text === body) return args;
-		g.__kw_import ??= importFrom(g.process.argv[1] ?? `${g.process.cwd()}/[eval]`);
+		g.__kw_import ??= contexts ? contexts.scripts.importer(contexts.id, g.process.argv[1] ?? `${g.process.cwd()}/`) : importFrom(g.process.argv[1] ?? `${g.process.cwd()}/[eval]`);
 		return [...args.slice(0, -1), text];
 	};
 	g.Function = EngineFunction.prototype.constructor = new Proxy(EngineFunction, {
@@ -473,12 +592,14 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 			receiveMessageOnPort: () => undefined,
 		};
 	};
-	const threads = createThreads({ lib, loop, post: o.port.post, env: () => real.env });
+	let origin = 0;
+	const threads = createThreads({ lib, loop, post: o.port.post, env: () => real.env, origin: () => origin });
 	const platform: Platform = {
 		...hasNative ? { nodeLib, bare: true } : { fsLib: nodeLib },
-		...hasNative ? { threads } : { noWorkers },
+		...hasNative ? { threads, env: envObject } : { noWorkers },
 		tls,
 		require, process: real, version: o.version, versions: o.versions, compile,
+		useInterrupts: watchInterrupts,
 		runScript: (code) => {
 			g.__kw_import = importFrom(`${g.process.cwd()}/[eval]`);
 			return (0, eval)(esm.rewriteImports(code));
@@ -492,33 +613,42 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 		useOptions(binding: any) {
 			// (There are no frames of V8's to keep an async context in.)
 			const values = binding.getCLIOptionsValues();
-			lib.internalBinding("options").getCLIOptionsValues = () => ({ ...values, "--async-context-frame": false });
+			lib.internalBinding("options").values = { ...values, "--async-context-frame": false };
 			if (hasNative && values["--expose-gc"]) Object.defineProperty(g, "gc", { value: gc, writable: true, enumerable: false, configurable: true });
+			lib.internalBinding("options").info = () => {
+				const info = binding.getCLIOptionsInfo(), help = lib.require(HELP);
+				for (const [name, option] of info.options) info.options.set(name, { ...option, helpText: help[name] });
+				return info;
+			};
 			lib.require("internal/options").refreshOptions();
 		},
 		importEsm: (url) => {
 			unsettled = true;
 			return esm.importEsm(url).finally(() => (unsettled = false));
 		},
+		checkEsm: esm.check,
 		requireEsm: (file) => esm.requireEsm(`file://${encodeURI(file)}`),
 	};
 	for (const id of PRELOAD) if (o.sources[id] !== undefined) lib.require(id);
-	const begin = (program: () => void): void => {
+	const begin = (program: () => void, from?: number): void => {
 		begun = true;
 		started = clock.now();
-		startClock();
+		origin = startClock(from);
+		loop.start();
 		loop.enter(program);
+		startLoop();
 	};
 	return {
 		platform, port,
-		begin,
-		threadExited: threads.exited,
+		begin, ahead: hasNative ? compileAhead(nodeLib) : [],
+		threadExited: threads.exited, threadGone: (thread) => lib.messaging?.gone(thread),
 		beginThread(start, run) {
 			leave = (code) => {
 				o.port.post({ t: "exit", code }, []);
 				return stop();
 			};
-			platform.env = (vars) => ({ ...start.env, ...vars });
+			platform.env = (vars) => envObject({ ...start.env, ...vars });
+			if (start.gc) Object.defineProperty(g, "gc", { value: gc, writable: true, enumerable: false, configurable: true });
 			begin(() => runThread({
 				lib, real, start, leave: leave!,
 				run({ init, hostPort }) {
@@ -529,7 +659,7 @@ export function createWebPlatform(o: WebPlatformOptions): WebPlatform {
 						ref() {},
 					}), init);
 				},
-			}));
+			}), start.origin);
 		},
 	};
 }

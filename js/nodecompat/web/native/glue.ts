@@ -183,6 +183,7 @@ export function createNative(d: NativeDeps): Native {
 
 	// -- Exceptions: C++ sees an empty handle and goes on or returns; JavaScript gets it when it is back there.
 	let thrown: { value: unknown } | undefined;
+	const outside: (typeof thrown)[] = [];
 	const attempt = (f: () => unknown): number => {
 		const before = thrown;
 		thrown = undefined;
@@ -240,14 +241,14 @@ export function createNative(d: NativeDeps): Native {
 		m[at + 2] = selfHandle;
 		m[at + 3] = targetHandle;
 		m[at + 4] = dataHandle;
-		m[at + 5] = 0;
+		m[at + 5] = push(undefined);
 		depth++;
 		try {
 			x.kw_call!(t.callback, info);
 		} finally {
 			depth--;
 		}
-		const result = m32()[at + 5]!, value = result ? val(result) : undefined;
+		const value = val(m32()[at + 5]!);
 		close(scope);
 		if (thrown) {
 			const e = thrown;
@@ -264,12 +265,14 @@ export function createNative(d: NativeDeps): Native {
 		for (let p: Template | undefined = t; p; p = p.parent) if (p.instance.props.length) fill(o, p.instance);
 	}
 	function fill(o: object, t: ObjectTemplate): void {
-		for (const p of t.props) {
+		// (Also after the program has taken the iterator from arrays.)
+		for (let i = 0; i < t.props.length; i++) {
+			const p = t.props[i]!;
 			if (p.length === 4) {
-				const [key, getter, attributes, setter] = p;
+				const { 0: key, 1: getter, 2: attributes, 3: setter } = p;
 				defineProperty(o, key, { get: getter && (functionOf(getter) as () => unknown), set: setter && (functionOf(setter) as () => void), enumerable: !(attributes & 2), configurable: !(attributes & 4) });
 			} else {
-				const [key, value, attributes] = p;
+				const { 0: key, 1: value, 2: attributes } = p;
 				defineProperty(o, key, { value: value instanceof Template ? functionOf(value) : value instanceof ObjectTemplate ? instanceFrom(value) : value, writable: !(attributes & 1), enumerable: !(attributes & 2), configurable: !(attributes & 4) });
 			}
 		}
@@ -361,6 +364,8 @@ export function createNative(d: NativeDeps): Native {
 		is: (h, kind) => +KINDS[kind]!(val(h)),
 		make: (kind) => push(MAKE[kind]!()),
 		number: push,
+		assign: (to, v) => void (locals[to >> 1] = val(v)),
+		assign_number: (to, v) => void (locals[to >> 1] = v),
 		bigint: (v: bigint, unsigned) => push(unsigned ? BigInt.asUintN(64, v) : v),
 		date: (t) => push(new Date(t)),
 		utf8: (p, n) => push(utf8(p, n)),
@@ -531,6 +536,7 @@ export function createNative(d: NativeDeps): Native {
 		},
 		global_weak: (g, parameter, callback) => {
 			const i = g >> 1, o = val(g);
+			if (typeof o !== "object" && typeof o !== "function") return; // (none, or gone already)
 			unweaken(i);
 			const w: Weak = { ref: new WeakRef(o), parameter, callback, index: i };
 			weak[i] = w;
@@ -556,6 +562,15 @@ export function createNative(d: NativeDeps): Native {
 		throw_value: (h) => void (thrown = { value: val(h) }),
 		caught: () => (thrown ? push(thrown.value) : 0),
 		clear_caught: () => void (thrown = undefined),
+		// What was thrown before a TryCatch is not the one's to catch: it is there again afterwards.
+		try_begin: () => {
+			outside.push(thrown);
+			thrown = undefined;
+		},
+		try_end: (rethrown) => {
+			const before = outside.pop();
+			if (!rethrown || !thrown) thrown = before;
+		},
 		uncaught: (h) => {
 			const e = val(h);
 			d.uncaught(e);
@@ -567,6 +582,7 @@ export function createNative(d: NativeDeps): Native {
 		regexp: (pattern, flags) => attempt(() => new RegExp(val(pattern), [..."gimyusdv"].filter((c, i) => c !== "v" && flags & [1, 2, 4, 8, 16, 32, 128][i]!).join("") + (flags & 256 ? "v" : ""))),
 		regexp_exec: (r, s) => attempt(() => val(r).exec(val(s))),
 		map_set: (map, k, v) => void val(map).set(val(k), val(v)),
+		set_add: (h, v) => void val(h).add(val(v)),
 		map_size: (map) => val(map).size,
 		map_array: (map) => push([...val(map)].flat()),
 		microtasks: () => {},
@@ -579,7 +595,12 @@ export function createNative(d: NativeDeps): Native {
 		hook_function: () => 0,
 		hook_new_id: () => (ids[kAsyncIdCounter] = ids[kAsyncIdCounter]! + 1),
 		hook_push: (id, trigger, resource) => asyncHooks.pushAsyncContext(id, trigger, resource ? val(resource) : undefined),
-		hook_pop: (id) => +asyncHooks.popAsyncContext(id),
+		hook_pop(id) {
+			// The trampoline (lib/internal/async_hooks.js) has taken its resource from the list itself.
+			const { execution_async_resources: resources, async_hook_fields: fields, constants } = hooks;
+			if (resources.length < fields[constants.kStackLength]) resources.length = fields[constants.kStackLength];
+			return +asyncHooks.popAsyncContext(id);
+		},
 		hook_frame: (set) => {
 			if (!set) return push(Frame.current());
 			Frame.set(val(set));
@@ -610,7 +631,7 @@ export function createNative(d: NativeDeps): Native {
 		},
 		node_value: () => push({ DOMException: globalThis.DOMException }),
 		perf_observed: (type) => +(d.internalBinding("performance").observerCounts[type] > 0),
-		perf_entry: (name, type, start, duration, details) => d.internalBinding("performance").notify(val(name), type, start, duration, val(details)),
+		perf_entry: (name, type, start, duration, details) => d.internalBinding("performance").notifyNative(val(name), type, start, duration, val(details)),
 		emit_warning: (p, n, type, code) => d.emitWarning(utf8(p, n), type ? cString(type) : undefined, code ? cString(code) : undefined),
 		aborted: (p, n) => d.aborted(utf8(p, n)),
 	};

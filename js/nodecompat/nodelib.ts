@@ -24,6 +24,8 @@ export interface NodeLib {
 	internalBinding(name: string): unknown;
 	primordials: unknown;
 	compile(code: string, params: string[], filename: string): Function;
+	/** After lib/ has set Error.prepareStackTrace: where the engine's calls are not those that Node's would tell of. */
+	stackTraces?(): void;
 	/** Compile it now for the first compile() of the same. */
 	ahead?(code: string, params: string[], filename: string): void;
 }

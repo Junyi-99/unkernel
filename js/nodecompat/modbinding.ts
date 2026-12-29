@@ -86,7 +86,7 @@ export function createModulesBinding(d: ModulesBindingDeps) {
 			const at = files.findIndex((f) => look.stat(f) === 0);
 			if (at >= 0) return main ? at : at + 7;
 			if (base === undefined) throw new codes.ERR_INVALID_ARG_TYPE!("base", ["string", "URL"], base);
-			throw Object.assign(new Error(`Cannot find package '${main ? path.resolve(pkgPath, main) : pkgPath}' imported from ${url.fileURLToPath(base)}`), { code: "ERR_MODULE_NOT_FOUND" });
+			throw Object.assign(new Error(`Cannot find package '${path.resolve(pkgPath, main || "index.js")}' imported from ${url.fileURLToPath(base)}`), { code: "ERR_MODULE_NOT_FOUND" });
 		},
 		/** 1: it starts as WebAssembly does. */
 		getFormatOfExtensionlessFile: (p: string): number => (String(look.head(p)) === "0,97,115,109" ? 1 : 0),

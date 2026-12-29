@@ -7,12 +7,13 @@
 // a proxy's target) is answered with "unknown", which only util.inspect
 // shows. No Node or DOM APIs: lib.ts loads this where there are none.
 
-import { proxyDetails } from "./engine.ts";
+import { promiseDetails } from "./modulewrap.ts";
+import { callSites, proxyDetails } from "./engine.ts";
 import { wasmWebApi } from "./globals.ts";
 import { bytesOf as plainBytes, icuBinding, invalidData } from "./icu.ts";
 import { uvBinding } from "../svc.ts";
 import { privateSymbol } from "./private.ts";
-import { serdesBinding } from "./serdes.ts";
+import { ipcSerdes, serdesBinding } from "./serdes.ts";
 import { zlibBinding } from "./zlib.ts";
 
 const tag = (v: unknown): string => Object.prototype.toString.call(v).slice(8, -1);
@@ -53,7 +54,7 @@ function types(): Record<string, (v: unknown) => boolean> {
 		isWeakMap: (v) => isObj(v) && tag(v) === "WeakMap",
 		isWeakSet: (v) => isObj(v) && tag(v) === "WeakSet",
 		isPromise: (v) => v instanceof Promise || (isObj(v) && tag(v) === "Promise"),
-		isNativeError: (v) => v instanceof Error || (isObj(v) && tag(v) === "Error"),
+		isNativeError: (Error as any).isError ?? ((v) => v instanceof Error || (isObj(v) && tag(v) === "Error")),
 		isDataView: brand(getter(DataView.prototype, "byteLength")),
 		isNumberObject: boxed("Number", Number.prototype),
 		isStringObject: boxed("String", String.prototype),
@@ -277,6 +278,7 @@ function buffer() {
 			return n;
 		},
 		fill: (buf: Uint8Array, value: unknown, offset: number, end: number, encoding?: string) => {
+			if (offset < 0 || end < 0) throw Object.assign(new RangeError(`The value of "${offset < 0 ? "start" : "end"}" is out of range.`), { code: "ERR_OUT_OF_RANGE" });
 			if (offset > end || end > buf.length) return -2;
 			let data: Uint8Array;
 			if (typeof value === "string") data = bytesOf[normalize(encoding)]!(value);
@@ -400,8 +402,8 @@ function util(isTypes: Record<string, (v: unknown) => boolean>, requireLib: (id:
 		privateSymbols: privates,
 		shouldAbortOnUncaughtToggle: [0],
 		getOwnNonIndexProperties: (o: object, filter: number) => {
-			const keys = (Reflect.ownKeys(o) as (string | symbol)[]).filter((k) => typeof k === "symbol" || !isIndex(k));
-			return filter === 2 ? keys.filter((k) => Object.prototype.propertyIsEnumerable.call(o, k)) : keys;
+			const keys = (Reflect.ownKeys(o) as (string | symbol)[]).filter((k) => (typeof k === "symbol" ? !(filter & 16) : !isIndex(k)));
+			return filter & 2 ? keys.filter((k) => Object.prototype.propertyIsEnumerable.call(o, k)) : keys;
 		},
 		getConstructorName: (o: object) => {
 			for (let p: any = o; p; p = Object.getPrototypeOf(p)) {
@@ -410,7 +412,7 @@ function util(isTypes: Record<string, (v: unknown) => boolean>, requireLib: (id:
 			}
 			return tag(o);
 		},
-		getPromiseDetails: () => [0, undefined],
+		getPromiseDetails: (p: object) => promiseDetails(p) ?? [0, undefined],
 		getProxyDetails: (v: object, both = true) => (both ? proxyDetails(v) : proxyDetails(v)?.[0]),
 		getExternalValue: () => 0,
 		// util.inspect's look inside a collection or an iterator, without consuming it where it cannot be copied.
@@ -419,9 +421,13 @@ function util(isTypes: Record<string, (v: unknown) => boolean>, requireLib: (id:
 			if (isTypes.isSet!(o)) return isIterator === undefined ? [...o] : [[...o], false];
 			return isIterator === undefined ? [] : [[], false];
 		},
-		getCallSites: () => [],
-		getCallerLocation: () => undefined,
-		isInsideNodeModules: () => false,
+		// (Without the function of lib that asks.)
+		getCallSites: (n: number) => callSites(n + 1).slice(1),
+		getCallerLocation() {
+			const s = callSites(2)[1];
+			return s && [s.lineNumber, s.columnNumber, s.scriptName];
+		},
+		isInsideNodeModules: (n = 10) => /[\\/]node_modules[\\/]/.test(callSites(n).find((s) => !s.scriptName.startsWith("node:"))?.scriptName ?? ""),
 		defineLazyProperties: (target: object, id: string, keys: string[], enumerable = true) => {
 			for (const key of keys) {
 				let value: unknown, done = false;
@@ -438,7 +444,7 @@ function util(isTypes: Record<string, (v: unknown) => boolean>, requireLib: (id:
 		constructSharedArrayBuffer: (n: number) => new SharedArrayBuffer(n),
 		guessHandleType: () => "UNKNOWN",
 		toUSVString: (s: string) => (s as any).toWellFormed(),
-		sleep: () => {},
+		sleep: (ms: number) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
 		arrayBufferViewHasBuffer: () => true,
 		parseEnv: () => ({}),
 		styleText: undefined,
@@ -500,8 +506,55 @@ function processMethods() {
 /** The clock of a worker that may have waited for its program; Node's global is in the place of the engine's later. */
 const { performance: clock, URL } = globalThis;
 let zero = 0;
-/** The program starts now. */
-export const startClock = (): void => void (zero = clock.now());
+/** The times that lib/ has of the start, once there is one. */
+let started: ((loop: boolean) => void) | undefined;
+/** The program starts now. `origin`: a thread's, whose time counts from the start of the process; returned for those it starts. */
+export function startClock(origin?: number): number {
+	zero = origin === undefined ? clock.now() : origin - clock.timeOrigin;
+	started?.(false);
+	return clock.timeOrigin + zero;
+}
+/** The program ran to its end: its event loop begins. */
+export const startLoop = (): void => started?.(true);
+
+/** With those of getaddrinfo(), which are libuv's own. */
+function uvErrors() {
+	const uv = uvBinding() as any, map: Map<number, [string, string]> = uv.getErrorMap();
+	for (const [n, name, text] of [
+		[-3000, "ADDRFAMILY", "address family not supported"], [-3001, "AGAIN", "temporary failure"], [-3002, "BADFLAGS", "bad ai_flags value"], [-3003, "FAIL", "permanent failure"], [-3004, "FAMILY", "ai_family not supported"],
+		[-3005, "CANCELED", "request canceled"], [-3006, "MEMORY", "out of memory"], [-3007, "NODATA", "no address"], [-3008, "NONAME", "unknown node or service"], [-3009, "OVERFLOW", "argument buffer overflow"],
+		[-3010, "SERVICE", "service not available for socket type"], [-3011, "SOCKTYPE", "socket type not supported"], [-3013, "BADHINTS", "invalid value for hints"], [-3014, "PROTOCOL", "resolved protocol is unknown"],
+	] as const) {
+		map.set(n, [`EAI_${name}`, text]);
+		uv[`UV_EAI_${name}`] = n;
+	}
+	return uv;
+}
+
+/** An address as inet_ntop() writes it, for names in certificates; undefined: it is none. */
+function canonicalizeIP(ip: string): string | undefined {
+	if (/^\d+(\.\d+){3}$/.test(ip)) return ip.split(".").every((n) => Number(n) < 256) ? ip.split(".").map(Number).join(".") : undefined;
+	try {
+		const text = new URL(`http://[${ip}]`).hostname.slice(1, -1), v4 = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(text);
+		if (!v4) return text;
+		const n = (parseInt(v4[1]!, 16) << 16 | parseInt(v4[2]!, 16)) >>> 0;
+		return `::ffff:${[n >>> 24, n >>> 16 & 255, n >>> 8 & 255, n & 255].join(".")}`;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The 16 bytes of an IPv6 address; undefined: it is none. */
+function convertIpv6StringToBuffer(ip: string): Uint8Array | undefined {
+	let text: string;
+	try {
+		text = new URL(`http://[${ip}]`).hostname.slice(1, -1);
+	} catch {
+		return undefined;
+	}
+	const [head, tail] = text.split("::").map((half) => (half ? half.split(":") : [])), groups = [...head!, ...tail ? Array(8 - head!.length - tail.length).fill("0") : [], ...tail ?? []];
+	return new Uint8Array(groups.flatMap((g) => [parseInt(g, 16) >> 8, parseInt(g, 16) & 255]));
+}
 
 /** The entries that lib/internal/perf makes itself; what V8 tells of garbage collections is not to be had. */
 function perf(constants: Record<string, number>) {
@@ -509,9 +562,13 @@ function perf(constants: Record<string, number>) {
 	const observerCounts = new Uint32Array(types.length + 2), milestones = new Float64Array(16).fill(-1);
 	let observed: ((...entry: unknown[]) => void) | undefined;
 	const mark = (name: string, ns: number) => (milestones[constants[`NODE_PERFORMANCE_MILESTONE_${name}`]!] = ns);
-	mark("TIME_ORIGIN", 0);
-	mark("TIME_ORIGIN_TIMESTAMP", clock.timeOrigin * 1e3);
-	["NODE_START", "V8_START", "ENVIRONMENT", "BOOTSTRAP_COMPLETE", "LOOP_START"].forEach((name, i) => mark(name, (i + 1) * 1e5));
+	(started = (loop) => {
+		if (loop) return void mark("LOOP_START", clock.now() * 1e6);
+		mark("TIME_ORIGIN", zero * 1e6);
+		mark("TIME_ORIGIN_TIMESTAMP", (clock.timeOrigin + zero) * 1e3);
+		const now = clock.now() * 1e6;
+		["NODE_START", "V8_START", "ENVIRONMENT", "BOOTSTRAP_COMPLETE"].forEach((name, i) => mark(name, now + (i + 1) * 1e5));
+	})(false);
 	return {
 		now: () => clock.now() - zero,
 		observerCounts, milestones, markBootstrapComplete() {}, updateGarbageCollectionTracking() {},
@@ -520,6 +577,8 @@ function perf(constants: Record<string, number>) {
 			const type = types.indexOf(String(entry[1]).toUpperCase());
 			if (type >= 0 && observerCounts[constants[`NODE_PERFORMANCE_ENTRY_TYPE_${types[type]}`]!]) observed?.(...entry);
 		},
+		/** An entry of node.wasm's (native/glue.ts), whose clock starts with the worker. */
+		notifyNative: (name: string, type: number, start: number, duration: number, details: unknown) => observed?.(name, types[type]!.toLowerCase(), start - zero, duration, details),
 	};
 }
 
@@ -586,6 +645,7 @@ export function createBindings(requireLib: (id: string) => any, data: Record<str
 		string_decoder: stringDecoder(),
 		zlib: zlibBinding(),
 		serdes: serdesBinding(isTypes, (b) => requireLib("buffer").Buffer.from(b.buffer, b.byteOffset, b.length)),
+		ipc_serdes: ipcSerdes(isTypes, (b) => requireLib("buffer").Buffer.from(b.buffer, b.byteOffset, b.length)),
 		v8: heap(),
 		// url.format(new URL(...), options).
 		url: {
@@ -602,7 +662,7 @@ export function createBindings(requireLib: (id: string) => any, data: Record<str
 		credentials: { safeGetenv: () => undefined },
 		config: { hasIntl: !!native, hasSmallICU: false, hasInspector: false, hasTracing: false, noBrowserGlobals: false, bits: 64, hasOpenSSL: !!native, openSSLIsBoringSSL: false, isDebugBuild: false, hasNodeOptions: true, fipsMode: false },
 		errors: {
-			setPrepareStackTraceCallback: () => {}, setGetSourceMapErrorMapCallback: () => {}, setSourceMapsEnabled: () => {}, setMaybeCacheGeneratedSourceMap: () => {},
+			setPrepareStackTraceCallback: () => {}, setGetSourceMapErrorSource: () => {}, setSourceMapsEnabled: () => {}, setMaybeCacheGeneratedSourceMap: () => {},
 			setEnhanceStackForFatalException: () => {}, setNoSideEffects: () => {}, getErrorSourcePositions: () => undefined, noSideEffectsToString: String,
 			triggerUncaughtException: (e: unknown) => { throw e; }, exitCodes: { kNoFailure: 0, kGenericUserError: 1 }, kNoOverride: 0,
 		},
@@ -618,10 +678,11 @@ export function createBindings(requireLib: (id: string) => any, data: Record<str
 			kMaxYoungGenerationSizeMb: 0, kMaxOldGenerationSizeMb: 1, kCodeRangeSizeMb: 2, kStackSizeMb: 3, kTotalResourceLimitCount: 4,
 		},
 		// Every error of the platform's libuv, as the guest names them (errname, getErrorMap).
-		uv: uvBinding(),
+		uv: uvErrors(),
+		cares_wrap: { canonicalizeIP, convertIpv6StringToBuffer },
 		mksnapshot: { setSerializeCallback: () => {}, setDeserializeCallback: () => {}, setDeserializeMainFunction: () => {}, isBuildingSnapshotBuffer: [0] },
-		options: { getCLIOptionsValues: () => ({}), // before there is a program (platform.ts)
-			 getCLIOptionsInfo: () => new Map(), table: () => requireLib("internal/nodecompat/options"), getOptionsAsFlags: () => [], getEmbedderOptions: () => ({}), getEnvOptionsInputType: () => new Map(), getNamespaceOptionsInputType: () => new Map(), envSettings: {}, types: {}, noGlobalSearchPaths: false, shouldNotRegisterESMLoader: false },
+		options: { getCLIOptionsValues: () => known.options.values ?? {}, // (platform.ts, once there is a program)
+			 getCLIOptionsInfo: () => known.options.info(), info: () => ({ options: new Map(), aliases: new Map() }), table: () => requireLib("internal/nodecompat/options"), getOptionsAsFlags: () => [], getEmbedderOptions: () => ({}), getEnvOptionsInputType: () => new Map(), getNamespaceOptionsInputType: () => new Map(), envSettings: {}, types: {}, noGlobalSearchPaths: false, shouldNotRegisterESMLoader: false },
 		trace_events: { trace: () => {}, isTraceCategoryEnabled: () => false, getCategoryEnabledBuffer: () => new Uint8Array(1), setTraceCategoryStateUpdateHandler: () => {}, getEnabledCategories: () => undefined, createTracing: () => undefined },
 		encoding_binding: { toASCII: (s: string) => domainToASCII(s), toUnicode: (s: string) => (native && s.includes("xn--") ? (native("url") as any).domainToUnicode(s) : s), decodeLatin1: (b: ArrayBufferView) => decode.latin1!(u8(b)), hasConverter: () => false, encodeIntoResults, encodeInto, encodeUtf8String: (s: string) => utf8Encoder.encode(s), decodeUTF8 },
 	};

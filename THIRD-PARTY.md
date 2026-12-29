@@ -138,3 +138,15 @@ among them [wland](https://github.com/pithings/wland) (MPL-2.0 AND MIT;
 source in that repository and its npm package),
 [wterm](https://wterm.dev/) (Apache-2.0), React (MIT) and the Geist fonts
 (SIL Open Font License 1.1).
+
+For `?nodecompat=1` it also has the JavaScript of
+[Node.js](https://github.com/nodejs/node) (`lib/`, MIT, with acorn, minimatch
+and undici, MIT and BlueOak-1.0.0, and [amaro](https://github.com/nodejs/amaro),
+MIT, which has [SWC](https://github.com/swc-project/swc) in it, Apache-2.0), and, where it was built
+([js/nodecompat/web/native](js/nodecompat/web/native)), `node.wasm`: Node's C++
+with what Node vendors of llhttp, nghttp2, ncrypto, nbytes, merve
+and Ada (MIT),
+simdutf (MIT or Apache-2.0), OpenSSL and Brotli's and Zstandard's C libraries
+(Apache-2.0; MIT; BSD-3-Clause), zlib (Zlib) and HdrHistogram_c (CC0-1.0 or
+BSD-2-Clause). Node's [LICENSE](https://github.com/nodejs/node/blob/main/LICENSE)
+has their texts.

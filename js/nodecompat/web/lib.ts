@@ -15,6 +15,8 @@ import type { Native, NativeDeps } from "./native/glue.ts";
 
 /** Not one of lib's: the table of options, from C++ (bundle-lib.ts). */
 export const OPTIONS = "internal/nodecompat/options";
+/** What --help says of each. */
+export const HELP = "internal/nodecompat/help";
 /** And, as JSON, the constants in its bindings by the binding's name. */
 export const CONSTANTS = "internal/nodecompat/constants";
 
@@ -241,6 +243,10 @@ export function createLib(d: LibDeps): Lib {
 				},
 			};
 		}
+		// (runtime.ts does what the start of a program takes.)
+		if (id === "internal/process/pre_execution" && d.native) return Object.fromEntries(["prepareMainThreadExecution", "prepareTestRunnerMainExecution", "prepareWorkerThreadExecution", "markBootstrapComplete", "initializeModuleLoaders", "loadPreloadModules"].map((name) => [name, () => {
+			require("internal/console/global")[require("internal/console/constructor").kBindStreamsLazy](globalThis.process); // for what it prints
+		}]));
 		if (id === "internal/modules/esm/loader") return { getOrInitializeCascadedLoader: () => ({ import: d.importModule }) };
 		if (!d.native && Object.hasOwn(PLATFORM_MODULES, id)) {
 			m = { exports: PLATFORM_MODULES[id]!() };
@@ -248,7 +254,7 @@ export function createLib(d: LibDeps): Lib {
 			return m.exports;
 		}
 		let code = d.source(id);
-		if (code === undefined) throw Object.assign(new Error(`No such built-in module: ${id}`), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
+		if (code === undefined) throw new TypeError(`Missing internal module '${id}'`);
 		m = { exports: {} };
 		cache.set(id, m);
 		const given: Record<string, unknown> = { exports: m.exports, require, module: m, process: d.process, internalBinding, primordials };
@@ -262,7 +268,7 @@ export function createLib(d: LibDeps): Lib {
 		// A module that declares one of these itself gets no parameter of the name.
 		const params = Object.keys(given).filter((n) => !new RegExp(`^(?:const|let)\\s*(?:\\{[^}]*\\b${n}\\b[^}]*\\}|${n}\\b)\\s*=`, "m").test(code));
 		try {
-			compile(code, params, `node:${id}`)(...params.map((n) => given[n]));
+			Reflect.apply(compile(code, params, `node:${id}`), undefined, params.map((n) => given[n]));
 		} catch (e) {
 			cache.delete(id);
 			throw e;

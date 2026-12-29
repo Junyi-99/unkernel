@@ -43,11 +43,37 @@ export function gc(options?: { execution?: string } | boolean): Promise<void> | 
 	return typeof options === "object" && options?.execution === "async" ? Promise.resolve() : undefined;
 }
 
+/** The global names that are JavaScript's own. */
+export const INTRINSICS = `Object Function Array Number parseFloat parseInt Infinity NaN undefined Boolean String Symbol Date Promise RegExp Error AggregateError EvalError RangeError ReferenceError
+SyntaxError TypeError URIError JSON Math Intl ArrayBuffer Atomics Uint8Array Int8Array Uint16Array Int16Array Uint32Array Int32Array Float16Array Float32Array Float64Array Uint8ClampedArray BigUint64Array
+BigInt64Array DataView Map BigInt Set WeakMap WeakSet WeakRef Iterator Proxy Reflect FinalizationRegistry decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape eval isFinite isNaN
+SharedArrayBuffer SuppressedError DisposableStack AsyncDisposableStack WebAssembly globalThis`.split(/\s+/);
+
 /** The names of a browser's worker that Node has not: what tells packages that they run in a page. */
 export function hideBrowser(): void {
 	const g = globalThis as any;
 	const nodes = new Set(["navigator", "console", "performance", "crypto", "fetch", "queueMicrotask", "structuredClone", "atob", "btoa", "setTimeout", "setInterval", "clearTimeout", "clearInterval"]);
-	for (const [name, d] of Object.entries(Object.getOwnPropertyDescriptors(g))) if (d.enumerable && d.configurable && !nodes.has(name)) delete g[name];
+	const language = new Set(INTRINSICS);
+	for (const [name, d] of Object.entries(Object.getOwnPropertyDescriptors(g))) if (d.configurable && !nodes.has(name) && !language.has(name)) delete g[name];
 	for (let p = Object.getPrototypeOf(g); p && p !== Object.prototype; p = Object.getPrototypeOf(p))
 		for (const [name, d] of Object.entries(Object.getOwnPropertyDescriptors(p))) if (d.enumerable && d.configurable) Object.defineProperty(p, name, { enumerable: false });
+}
+
+export interface CallSite { functionName: string; scriptId: string; scriptName: string; lineNumber: number; columnNumber: number; column: number }
+/** The calls that led here, innermost first and without those of this bundle. */
+export function callSites(limit: number): CallSite[] {
+	const { prepareStackTrace, stackTraceLimit } = Error as any;
+	let sites: any[] = [];
+	(Error as any).prepareStackTrace = (_: unknown, s: any[]) => (sites = s, "");
+	(Error as any).stackTraceLimit = limit + 20;
+	try {
+		void new Error().stack;
+	} finally {
+		(Error as any).prepareStackTrace = prepareStackTrace;
+		(Error as any).stackTraceLimit = stackTraceLimit;
+	}
+	return sites.map((s) => {
+		const name = String(s.getScriptNameOrSourceURL() ?? ""), columnNumber = s.getColumnNumber() ?? 0;
+		return { __proto__: null, functionName: s.getFunctionName() ?? "", scriptId: String(s.getScriptHash?.() ?? "0"), scriptName: name, lineNumber: s.getLineNumber() ?? 0, columnNumber, column: columnNumber } as any;
+	}).filter((s) => s.scriptName && !/^(https?|blob):/.test(s.scriptName)).slice(0, limit);
 }

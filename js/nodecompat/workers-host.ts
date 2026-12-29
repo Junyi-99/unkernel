@@ -24,7 +24,8 @@
 // worker.
 //
 // A worker can end at any moment (worker.terminate()), without a word: the
-// files and channels it leaves open are closed here, as Node's C++ does.
+// files and channels it leaves open are closed here, as Node's C++ does. Node's
+// ports tell of it; a browser's do not, there the page does (over()).
 
 import type { WorkerHandle } from "./host.ts";
 import { Args, OP } from "./protocol.ts";
@@ -41,6 +42,8 @@ interface PortLike {
 
 interface Child {
 	wid: number;
+	/** Its threadId. */
+	thread: number;
 	port: PortLike;
 	sab: SharedArrayBuffer;
 	/** Answers too big for the blocking buffer, waiting for their "fetch". */
@@ -60,7 +63,7 @@ const OPENS = new Set<number>([OP.OPEN, FSOP.PAIR, FSOP.DUPFD]);
 const u32 = (p: Uint8Array, at = 0): number => new DataView(p.buffer, p.byteOffset, p.length).getUint32(at, true);
 
 /** `limited`: a thread with a limit of memory of its own is there, until what it returns is called. */
-export function serveWorkers(inner: WorkerHandle, limited?: () => () => void): WorkerHandle {
+export function serveWorkers(inner: WorkerHandle, limited?: () => () => void): WorkerHandle & { over(thread: number): void } {
 	let deliver: ((m: any) => void) | undefined;
 	let nextWid = 1;
 	const children = new Map<number, Child>();
@@ -72,9 +75,9 @@ export function serveWorkers(inner: WorkerHandle, limited?: () => () => void): W
 	const passing = new Map<number, any[]>();
 	let closed = false;
 
-	function open({ port, sab, limits }: { port: PortLike; sab: SharedArrayBuffer; limits?: unknown }): void {
+	function open({ thread, port, sab, limits }: { thread: number; port: PortLike; sab: SharedArrayBuffer; limits?: unknown }): void {
 		if (!(port instanceof MessagePort && sab instanceof SharedArrayBuffer)) throw new TypeError("not a thread's");
-		const child: Child = { wid: nextWid++, port, sab, stash: new Map(), fds: new Set(), channels: new Set(), ended: false, release: limits === true ? limited?.() : undefined };
+		const child: Child = { wid: nextWid++, thread, port, sab, stash: new Map(), fds: new Set(), channels: new Set(), ended: false, release: limits === true ? limited?.() : undefined };
 		children.set(child.wid, child);
 		port.unref?.();
 		// The program can have made up what comes here.
@@ -260,6 +263,9 @@ export function serveWorkers(inner: WorkerHandle, limited?: () => () => void): W
 		onExit: (cb) => inner.onExit(cb),
 		onError: (cb) => inner.onError(cb),
 		inspect: inner.inspect,
+		over(thread) {
+			for (const c of children.values()) if (c.thread === thread) end(c);
+		},
 		terminate() {
 			closed = true;
 			for (const c of children.values()) c.port.close();

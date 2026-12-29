@@ -151,7 +151,7 @@ export function createWorkerBinding(e: WorkersEnv, native: any): any {
 				workerData: { __nodecompat: boot },
 			}, [hostCh.port1, dataCh.port1, unused.port1, m.publicPort]);
 			// The host serves this worker's requests on the other end.
-			e.port.post({ t: "wk-open", port: hostCh.port2, sab, limits: limits[native.kMaxOldGenerationSizeMb]! > 0 }, [hostCh.port2]);
+			e.port.post({ t: "wk-open", thread: threadId, port: hostCh.port2, sab, limits: limits[native.kMaxOldGenerationSizeMb]! > 0 }, [hostCh.port2]);
 		};
 		return handle;
 	};

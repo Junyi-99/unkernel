@@ -11,6 +11,7 @@
 // runThread(): what lib/internal/main/worker_thread.js does in the new one,
 // up to the program's script, which is the runtime's.
 
+import { AsyncWrap } from "./asyncwrap.ts";
 import { OPTIONS, type Lib } from "./lib.ts";
 import type { Loop } from "./loop.ts";
 import type { WorkerBoot } from "../workers.ts";
@@ -23,7 +24,7 @@ export interface StopThread { t: "wk-stop"; id: number }
 /** From the page: the thread is over. `error`: it did not start. */
 export interface ThreadExit { t: "wk-exit"; id: number; code: number; error?: string }
 /** The first message of a thread, where a program's has its InitMessage. */
-export interface ThreadStart { t: "thread"; port: MessagePort; ring: SharedArrayBuffer; env: Record<string, string>; name: string; threadId: number }
+export interface ThreadStart { t: "thread"; port: MessagePort; ring: SharedArrayBuffer; env: Record<string, string>; name: string; threadId: number; gc: boolean; origin: number }
 
 export interface ThreadsDeps {
 	lib: Lib;
@@ -31,6 +32,8 @@ export interface ThreadsDeps {
 	post(m: unknown, transfer: Transferable[]): void;
 	/** The program's environment. */
 	env(): Record<string, string>;
+	/** When the process started (startClock()). */
+	origin(): number;
 }
 
 export function createThreads(d: ThreadsDeps) {
@@ -41,10 +44,15 @@ export function createThreads(d: ThreadsDeps) {
 	/** As disarm.ts's: what lib/internal/worker.js calls the handle. */
 	function startThread(env: Record<string, string> | undefined, limits: Float64Array, _track: boolean, name: string): any {
 		const id = ++last, { port1, port2 } = new HostChannel(), ring = lib.messaging!.newRing();
-		let state: "new" | "running" | "over" = "new", refed = true;
+		let state: "new" | "running" | "over" = "new", refed = true, threadId = -1;
 		const messagePort = lib.messaging!.fromHost(port1, ring, 0);
 		const handle: any = {
-			threadId: -1, threadName: name, messagePort,
+			get threadId() { return threadId; },
+			set threadId(n: number) {
+				threadId = n;
+				lib.messaging!.hold(ring, 1, n);
+			},
+			threadName: name, messagePort,
 			// Those of V8's heap in a browser, which cannot be set.
 			getResourceLimits: () => limits.map((mb, i) => (mb > 0 ? mb : [48, 4096, 0, 4][i]!)),
 			startThread() {
@@ -56,15 +64,16 @@ export function createThreads(d: ThreadsDeps) {
 						// What it posted before may still be on its way here.
 						loop.later(() => {
 							running.delete(id);
-							handle.onexit?.(code, error && "ERR_WORKER_INIT_FAILED", error);
 							messagePort.close();
 							if (refed) loop.hold(-1);
+							wrap.call(() => handle.onexit?.(code, error && "ERR_WORKER_INIT_FAILED", error));
+							wrap.destroy();
 						}, true, 4);
 					},
 				});
 				// (SHARE_ENV: a copy, for there are no objects that two threads see.)
 				const vars = env ?? { ...d.env() };
-				const start: ThreadStart = { t: "thread", port: port2, ring, env: vars, name, threadId: handle.threadId };
+				const start: ThreadStart = { t: "thread", port: port2, ring, env: vars, name, threadId: handle.threadId, gc: "gc" in globalThis, origin: d.origin() };
 				d.post({ t: "wk-new", id, start } satisfies NewThread, [port2]);
 			},
 			stopThread() {
@@ -83,13 +92,15 @@ export function createThreads(d: ThreadsDeps) {
 			// What only V8's own tools give.
 			takeHeapSnapshot() {}, getHeapStatistics() {}, cpuUsage() {}, startCpuProfile() {}, stopCpuProfile() {}, startHeapProfile() {}, stopHeapProfile() {},
 		};
+		const wrap = new AsyncWrap(lib.require, handle, "WORKER");
+		handle.getAsyncId = () => wrap.id;
 		return handle;
 	}
 
 	/** Those that Node does not know, or not for a thread alone. */
-	const refused = (args: string[]): string[] | undefined => {
+	const refused = (args: string[], alone: boolean): string[] | undefined => {
 		const { options, aliases, processOnly } = lib.require(OPTIONS) as { options: [string, { type: number }][]; aliases: [string, unknown][]; processOnly: string[] };
-		const known = new Set([...options, ...aliases].map(([name]) => name.split(/[ =]/, 1)[0]!)), valued = new Set(options.filter(([, { type }]) => type > 2).map(([name]) => name)), own = new Set(processOnly);
+		const known = new Set([...options, ...aliases].map(([name]) => name.split(/[ =]/, 1)[0]!)), valued = new Set(options.filter(([, { type }]) => type > 2).map(([name]) => name)), own = new Set(alone ? processOnly : []);
 		const bad = args.filter((a, i) => {
 			const name = a.split("=", 1)[0]!.replace(/^--no-/, "--");
 			return /^-./.test(a) && (own.has(name) || !known.has(name) || (valued.has(name) && !a.includes("=") && i + 1 === args.length));
@@ -99,7 +110,7 @@ export function createThreads(d: ThreadsDeps) {
 	return {
 		startThread,
 		invalidOptions: (execArgv: string[] | undefined, nodeOptions: string | undefined) => ({
-			invalidExecArgv: execArgv && refused(execArgv.map(String)), invalidNodeOptions: nodeOptions ? refused(nodeOptions.split(/\s+/)) : undefined,
+			invalidExecArgv: execArgv && refused(execArgv.map(String), true), invalidNodeOptions: nodeOptions ? refused(nodeOptions.split(/\s+/), false) : undefined,
 		}),
 		/** The channel to the page for the guest's files and processes: the browser's own ports. */
 		channel: () => new HostChannel(),
@@ -171,6 +182,7 @@ export function runThread({ lib, real, start, leave, run }: ThreadDeps): void {
 			const threads = lib.require("worker_threads");
 			threads.parentPort = m.publicPort;
 			threads.workerData = m.workerData;
+			lib.require("internal/worker/io").sharedCwdCounter = m.cwdCounter;
 			if (!m.hasStdin) real.stdin.push(null);
 			port.postMessage({ type: messageTypes.UP_AND_RUNNING });
 			run(m.workerData.__nodecompat);

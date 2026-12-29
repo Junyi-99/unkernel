@@ -119,6 +119,8 @@ KW_IMPORT(global_weak) void global_weak(H g, void* parameter, const void* callba
 KW_IMPORT(global_strong) void* global_strong(H g);
 KW_IMPORT(global_is_weak) bool global_is_weak(H g);
 KW_IMPORT(local) H local(H v);
+KW_IMPORT(assign) void assign(H to, H v);  // the value a function returns, which outlives the scope it is set in
+KW_IMPORT(assign_number) void assign_number(H to, double v);
 KW_IMPORT(scope_open) uint32_t scope_open();
 KW_IMPORT(scope_close) void scope_close(uint32_t top);
 KW_IMPORT(slot_new) H slot_new();
@@ -126,6 +128,8 @@ KW_IMPORT(slot_set) void slot_set(H slot, H v);
 KW_IMPORT(throw_value) void throw_value(H v);
 KW_IMPORT(caught) H caught();
 KW_IMPORT(clear_caught) void clear_caught();
+KW_IMPORT(try_begin) void try_begin();
+KW_IMPORT(try_end) void try_end(bool rethrown);
 KW_IMPORT(uncaught) void uncaught(H v);
 KW_IMPORT(make_error) H make_error(int kind, H message);
 KW_IMPORT(resolver_settle) void resolver_settle(H r, H v, bool ok);
@@ -134,6 +138,7 @@ KW_IMPORT(json) H json(H v);
 KW_IMPORT(regexp) H regexp(H pattern, int flags);
 KW_IMPORT(regexp_exec) H regexp_exec(H r, H s);
 KW_IMPORT(map_set) void map_set(H map, H k, H v);
+KW_IMPORT(set_add) void set_add(H set, H v);
 KW_IMPORT(map_size) int map_size(H map);
 KW_IMPORT(map_array) H map_array(H map);
 KW_IMPORT(microtasks) void microtasks();
@@ -512,7 +517,7 @@ class Array : public Object {
 	}
 };
 class Map : public Object { public: KW_CAST(Map) static Local<Map> New(Isolate*) { return Local<Map>::Of(kw::make(kw::mMap)); } MaybeLocal<Map> Set(Local<Context>, Local<v8::Value> k, Local<v8::Value> v) { kw::map_set(Id(this), k.id(), v.id()); return Local<Map>::Of(Id(this)); } size_t Size() const { return kw::map_size(Id(this)); } Local<Array> AsArray() const { return Local<Array>::Of(kw::map_array(Id(this))); } };
-class Set : public Object { public: KW_CAST(Set) static Local<Set> New(Isolate*) { return Local<Set>::Of(kw::make(kw::mSet)); } MaybeLocal<Set> Add(Local<Context>, Local<v8::Value> v); };
+class Set : public Object { public: KW_CAST(Set) static Local<Set> New(Isolate*) { return Local<Set>::Of(kw::make(kw::mSet)); } MaybeLocal<Set> Add(Local<Context>, Local<v8::Value> v) { kw::set_add(Id(this), v.id()); return Local<Set>::Of(Id(this)); } };
 class Date : public Object { public: static MaybeLocal<v8::Value> New(Local<Context>, double t) { return MaybeLocal<v8::Value>::Of(kw::date(t)); } }; class Proxy : public Object {};
 class RegExp : public Object {
  public:
@@ -594,21 +599,22 @@ KW_TYPED(Int8Array, 1) KW_TYPED(Int16Array, 2) KW_TYPED(Uint16Array, 2) KW_TYPED
 
 template <class T> class ReturnValue {
  public:
+	/** The handle that `slot` has is the function's own. */
 	explicit ReturnValue(H* slot) : r_(slot) {}
-	template <class S> void Set(const Local<S> v) { *r_ = v.IsEmpty() ? kw::make(kw::mUndefined) : v.id(); }
-	template <class S> void Set(const PersistentBase<S>& v) { *r_ = kw::local(v.id()); }
-	template <class S> void SetNonEmpty(const Local<S> v) { *r_ = v.id(); }
-	void Set(bool v) { *r_ = kw::make(v ? kw::mTrue : kw::mFalse); }
-	void Set(double v) { *r_ = kw::number(v); }
-	void Set(int32_t v) { *r_ = kw::number(v); }
-	void Set(uint32_t v) { *r_ = kw::number(v); }
-	void Set(int64_t v) { *r_ = kw::number(static_cast<double>(v)); }
-	void Set(uint64_t v) { *r_ = kw::number(static_cast<double>(v)); }
-	void Set(long v) { *r_ = kw::number(static_cast<double>(v)); }
-	void Set(unsigned long v) { *r_ = kw::number(static_cast<double>(v)); }
-	void SetNull() { *r_ = kw::make(kw::mNull); }
-	void SetUndefined() { *r_ = kw::make(kw::mUndefined); }
-	void SetEmptyString() { *r_ = kw::make(kw::mEmptyString); }
+	template <class S> void Set(const Local<S> v) { kw::assign(*r_, v.IsEmpty() ? kw::make(kw::mUndefined) : v.id()); }
+	template <class S> void Set(const PersistentBase<S>& v) { kw::assign(*r_, kw::local(v.id())); }
+	template <class S> void SetNonEmpty(const Local<S> v) { kw::assign(*r_, v.id()); }
+	void Set(bool v) { kw::assign(*r_, kw::make(v ? kw::mTrue : kw::mFalse)); }
+	void Set(double v) { kw::assign_number(*r_, v); }
+	void Set(int32_t v) { kw::assign_number(*r_, v); }
+	void Set(uint32_t v) { kw::assign_number(*r_, v); }
+	void Set(int64_t v) { kw::assign_number(*r_, static_cast<double>(v)); }
+	void Set(uint64_t v) { kw::assign_number(*r_, static_cast<double>(v)); }
+	void Set(long v) { kw::assign_number(*r_, static_cast<double>(v)); }
+	void Set(unsigned long v) { kw::assign_number(*r_, static_cast<double>(v)); }
+	void SetNull() { kw::assign(*r_, kw::make(kw::mNull)); }
+	void SetUndefined() { kw::assign(*r_, kw::make(kw::mUndefined)); }
+	void SetEmptyString() { kw::assign(*r_, kw::make(kw::mEmptyString)); }
 	void SetFalse() { Set(false); }
 	Isolate* GetIsolate() const;
  private:
@@ -696,8 +702,9 @@ class StackTrace : public Data { public: enum StackTraceOptions { kDetailed }; i
 class Message : public Data {};
 class TryCatch {
  public:
-	explicit TryCatch(Isolate*) {}
-	~TryCatch() { if (!rethrown_) kw::clear_caught(); }
+	explicit TryCatch(Isolate*) { kw::try_begin(); }
+	~TryCatch() { kw::try_end(rethrown_); }
+	TryCatch(const TryCatch&) = delete;
 	bool HasCaught() const { return kw::caught() != 0; }
 	bool CanContinue() const { return true; }
 	bool HasTerminated() const { return false; }

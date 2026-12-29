@@ -93,15 +93,17 @@ export function createEsm(host: EsmHost) {
 		if (t === "module") return "module";
 		if (t === "commonjs" || ext === "") return "commonjs";
 		// No "type": CommonJS unless it only compiles as a module.
-		const src = (source ?? (() => host.readSource(file)))();
-		if (ESM_HINT.test(src) && host.checkCjs) {
-			try {
-				host.checkCjs(src, file);
-			} catch (e) {
-				if (isEsmSyntaxError(e)) return "module";
-			}
+		return isModule((source ?? (() => host.readSource(file)))(), file) ? "module" : "commonjs";
+	}
+	/** Whether a source only compiles as a module. */
+	function isModule(src: string, file: string): boolean {
+		if (!ESM_HINT.test(src) || !host.checkCjs) return false;
+		try {
+			host.checkCjs(src, file);
+		} catch (e) {
+			return isEsmSyntaxError(e);
 		}
-		return "commonjs";
+		return false;
 	}
 
 	// -- CommonJS names -------------------------------------------------------
@@ -153,7 +155,12 @@ export function createEsm(host: EsmHost) {
 		}
 		return out;
 	}
-		const strKey = (s: string) => s.slice(1, -1);
+	/** What a string literal says. */
+	const strKey = (s: string): string => {
+		if (!s.includes("\\")) return s.slice(1, -1);
+		return s.slice(1, -1).replace(/\\(?:u\{([0-9a-f]+)\}|u([0-9a-f]{4})|x([0-9a-f]{2})|([^]))/gi, (_, a, b, c, other: string) =>
+			(other ? ({ n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0" } as Record<string, string>)[other] ?? other : String.fromCodePoint(parseInt(a ?? b ?? c, 16))));
+	};
 
 	function cjsNames(file: string, depth = 0, seen = new Set<string>()): string[] {
 		if (seen.has(file) || depth > 8) return [];
@@ -192,7 +199,7 @@ export function createEsm(host: EsmHost) {
 			if (decl) reexport(strKey(decl[1]!));
 		}
 		names.delete("default");
-		return [...names].filter((n) => n !== "module.exports");
+		return [...names].filter((n) => n !== "module.exports" && !/[\ud800-\udfff]/u.test(n));
 	}
 	/** The keys of an object literal that starts at s[0] (`{`), as far as it is simple. */
 	function objectKeys(s: string, reexport: (spec: string) => void): string[] {
@@ -278,6 +285,9 @@ export function createEsm(host: EsmHost) {
 		}
 	}
 
+	/** The source of a program that is no file, by its URL. */
+	const given = new Map<string, string>();
+
 	const hooks: Hooks = {
 		resolve(specifier, context, next) {
 			const bn = builtinName(specifier);
@@ -302,7 +312,10 @@ export function createEsm(host: EsmHost) {
 				return next(specifier, context); // data:, https: ...
 			} else {
 				// A path (from the guest's require) or a specifier: both resolve against the importer.
-				found = resolver.resolve(specifier, path.dirname(fromFile), fromFile, mode);
+				// A relative one is a URL, in an import: it may have what a URL encodes.
+				const encoded = mode === "import" && specifier.includes("%") && /^\.{0,2}\//.test(specifier);
+				if (encoded && /%2f|%5c/i.test(specifier)) throw err("ERR_INVALID_MODULE_SPECIFIER", `Invalid module "${specifier}" must not include encoded "/" or "\\" characters imported from ${fromFile}`);
+				found = resolver.resolve(encoded ? decodeURIComponent(specifier) : specifier, path.dirname(fromFile), fromFile, mode);
 			}
 			return { url: fileUrl(found), format: undefined, shortCircuit: true };
 		},
@@ -313,6 +326,8 @@ export function createEsm(host: EsmHost) {
 				return { format: "module", source: builtinWrapper(name), shortCircuit: true };
 			}
 			if (!url.startsWith("file:")) return next(url, context);
+			const text = given.get(url);
+			if (text !== undefined) return { format: "module", source: text, shortCircuit: true };
 			host.loaded?.(url);
 			const file = filePath(url);
 			let src: string | undefined;
@@ -327,5 +342,9 @@ export function createEsm(host: EsmHost) {
 			return { format: "module", source: read(), shortCircuit: true };
 		},
 	};
-	return { hooks, formatOf, cjsNames, cjsWrapper, builtinWrapper };
+	return {
+		hooks, formatOf, isModule, cjsNames, cjsWrapper, builtinWrapper,
+		/** Have the module of this URL be this text, for a program given with --eval or on stdin. */
+		give: (url: string, text: string): void => void given.set(url, text),
+	};
 }

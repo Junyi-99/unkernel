@@ -193,7 +193,7 @@ CallbackScope::~CallbackScope() {
 }
 MaybeLocal<Value> InternalMakeCallback(Environment* env, Local<Object> resource, Local<Object> recv, Local<Function> callback, int argc, Local<Value>* argv, async_context c, Local<Value> frame) {
 	auto fields = env->async_hooks()->fields();
-	bool trampoline = fields[AsyncHooks::kBefore] + fields[AsyncHooks::kAfter] + fields[AsyncHooks::kUsesExecutionAsyncResource] > 0;
+	bool trampoline = fields[AsyncHooks::kBefore] + fields[AsyncHooks::kAfter] + fields[AsyncHooks::kUsesExecutionAsyncResource] > 0 && env->async_hooks_callback_trampoline()->IsFunction();
 	InternalCallbackScope scope(env, resource, c, trampoline ? InternalCallbackScope::kSkipAsyncHooks : InternalCallbackScope::kNoFlags, frame);
 	MaybeLocal<Value> ret;
 	if (trampoline) {

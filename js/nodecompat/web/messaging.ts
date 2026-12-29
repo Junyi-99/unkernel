@@ -9,14 +9,17 @@
 // sent to another: then a MessageChannel of the browser joins them, whose
 // messages (Wire) the browser clones. Those reach a thread only between its
 // turns, but a program may wait for a worker with Atomics.wait() and then
-// read the answer from the port: each message that is only bytes is also in
-// a ring of shared memory, which receiveMessageOnPort() looks into.
+// read the answer from the port: each message that is only bytes, buffers it
+// transfers included, is also in a ring of shared memory, which
+// receiveMessageOnPort() looks into. A big one is behind the ring instead,
+// if there is none already.
 
+import { AsyncWrap } from "./asyncwrap.ts";
 import type { Loop } from "./loop.ts";
 import { serdesBinding } from "./serdes.ts";
 
 type HostPort = globalThis.MessagePort;
-const { MessageChannel: HostChannel, MessagePort: HostPortClass, BroadcastChannel: HostBroadcast } = globalThis;
+const { MessageChannel: HostChannel, MessagePort: HostPortClass, BroadcastChannel: HostBroadcast, structuredClone: hostClone } = globalThis;
 
 /** An object in a message that is more than its properties. */
 type Special =
@@ -34,8 +37,15 @@ interface WireMessage extends Omit<Message, "specials"> { specials: WireSpecial[
 interface WirePort { port?: HostPort; ring?: SharedArrayBuffer; side: 0 | 1; next: number; sent: number; queue: (WireMessage | null)[] }
 interface Posted { n: number; m: WireMessage | null }
 
-/** One end's messages to the other: `[written, read]`, counted in bytes and never wrapping, and the bytes. */
-const RING = 1 << 18, HEAD = 16;
+/**
+ * One end's messages to the other: `[written, read, waited]`, the first two counted in bytes and never wrapping, and
+ * the bytes. `waited`: the other end has asked for messages by receiveMessageOnPort(). Behind the two is room for one
+ * message that is too big for them; the fourth number of the first tells that it is taken. The fifth: the thread that
+ * has this end.
+ */
+const RING = 1 << 18, HEAD = 32, RINGS = 2 * (HEAD + RING);
+/** How big that one may be: more where somebody may be waiting for it, as it is copied and the memory stays. */
+const BIG = 1 << 20, BIGGEST = 1 << 26;
 
 class PortData {
 	queue: (Message | null)[] = [];
@@ -70,6 +80,10 @@ export interface Messaging {
 	/** A port of a channel whose other end is `port`, in another thread. */
 	fromHost(port: HostPort, ring: SharedArrayBuffer, side: 0 | 1): any;
 	newRing(): SharedArrayBuffer;
+	/** That end is a thread's from now on. */
+	hold(ring: SharedArrayBuffer, side: 0 | 1, thread: number): void;
+	/** A thread is over: the ports whose other end it had are closed, which a browser does not tell. */
+	gone(thread: number): void;
 }
 
 export function createMessaging(d: MessagingDeps): Messaging {
@@ -84,22 +98,53 @@ export function createMessaging(d: MessagingDeps): Messaging {
 	// -- Objects of C++, for another thread: what makes the same.
 	const keys = () => d.require("internal/crypto/keys");
 	const KEY_CLASSES: Record<string, string> = { secret: "SecretKeyObject", public: "PublicKeyObject", private: "PrivateKeyObject" };
-	const NATIVE: Record<string, { out(o: any): unknown; in(data: any): object }> = {
+	const keySlots = (o: object): [type: unknown, extractable: boolean, algorithm: object, usages: number, handle: object, secondary?: object, seed?: Uint8Array] => d.internalBinding("crypto").getCryptoKeySlots(o);
+	/** `copy`: for the same thread, where it is another object of JavaScript with the same of C++ in it. */
+	const NATIVE: Record<string, { out(o: any): unknown; in(data: any): object; copy?(o: any): object }> = {
+		KeyObject: {
+			out: (o) => ({ kind: keys().getKeyObjectType(o), handle: NATIVE.KeyObjectHandle!.out(keys().getKeyObjectHandle(o)) }),
+			in: ({ kind, handle }) => new (keys()[KEY_CLASSES[kind]!])(NATIVE.KeyObjectHandle!.in(handle)),
+			copy: (o) => new (keys()[KEY_CLASSES[keys().getKeyObjectType(o)]!])(keys().getKeyObjectHandle(o)),
+		},
+		CryptoKey: {
+			out(o) {
+				const [, extractable, algorithm, usages, handle, secondary, seed] = keySlots(o), { out } = NATIVE.KeyObjectHandle!;
+				return [out(handle), algorithm, usages, extractable, secondary && out(secondary), seed];
+			},
+			in([handle, algorithm, usages, extractable, secondary, seed]) {
+				const make = NATIVE.KeyObjectHandle!.in;
+				return new (keys().InternalCryptoKey)(make(handle), algorithm, usages, extractable, secondary && make(secondary), seed);
+			},
+			copy(o) {
+				const [, extractable, algorithm, usages, handle, secondary, seed] = keySlots(o);
+				return new (keys().InternalCryptoKey)(handle, hostClone(algorithm), usages, extractable, secondary, seed);
+			},
+		},
+		Blob: {
+			out(o) {
+				const parts: ArrayBuffer[] = [], reader = o.getReader();
+				for (let more = true; more; )
+					reader.pull((status: number, buffer?: ArrayBuffer) => {
+						if (buffer) parts.push(buffer);
+						if (status !== 1) more = false;
+					});
+				return parts;
+			},
+			in: (parts: ArrayBuffer[]) => d.internalBinding("blob").createBlob(parts, parts.reduce((n, p) => n + p.byteLength, 0)),
+		},
+		SocketAddress: {
+			out: (o) => o.detail({ address: undefined, port: undefined, family: undefined, flowlabel: undefined }),
+			in: ({ address, port, family, flowlabel }) => new (d.internalBinding("block_list").SocketAddress)(address, port, family, flowlabel),
+		},
 		KeyObjectHandle: {
 			out(o) {
-				const c = d.internalBinding("crypto");
-				try {
-					return { type: c.kKeyObjectPrivate, data: o.export(c.kKeyFormatDER, c.kKeyEncodingPKCS8, undefined, undefined) };
-				} catch {}
-				try {
-					return { type: c.kKeyObjectPublic, data: o.export(c.kKeyFormatDER, c.kKeyEncodingSPKI) };
-				} catch {}
-				return { type: c.kKeyObjectSecret, data: o.export() };
+				const c = d.internalBinding("crypto"), type = o.getKeyType();
+				return { type, data: type === c.kKeyTypePrivate ? o.export(c.kKeyFormatDER, c.kKeyEncodingPKCS8, undefined, undefined) : type === c.kKeyTypePublic ? o.export(c.kKeyFormatDER, c.kKeyEncodingSPKI) : o.export() };
 			},
 			in({ type, data }) {
 				const c = d.internalBinding("crypto"), handle = new c.KeyObjectHandle();
-				if (type === c.kKeyObjectSecret) handle.init(type, data);
-				else handle.init(type, data, c.kKeyFormatDER, type === c.kKeyObjectPublic ? c.kKeyEncodingSPKI : c.kKeyEncodingPKCS8, null);
+				if (type === c.kKeyTypeSecret) handle.init(type, data);
+				else handle.init(type, data, c.kKeyFormatDER, type === c.kKeyTypePublic ? c.kKeyEncodingSPKI : c.kKeyEncodingPKCS8, null, null);
 				return handle;
 			},
 		},
@@ -122,9 +167,10 @@ export function createMessaging(d: MessagingDeps): Messaging {
 	};
 	const typeOf = (o: any): string | undefined => {
 		const type = d.nativeType(o);
-		return type === undefined ? undefined : typeof o.type === "string" && o.type in KEY_CLASSES && !(type in NATIVE) ? "KeyObject" : type;
+		if (type === undefined || (type in NATIVE && !/^(KeyObject|CryptoKey)$/.test(type))) return type;
+		const { isKeyObject, isCryptoKey } = d.internalBinding("crypto"); // (their classes are lib's, and any's that extends them)
+		return isKeyObject(o) ? "KeyObject" : isCryptoKey(o) ? "CryptoKey" : type;
 	};
-	const CLONEABLE = new Set([...Object.keys(NATIVE), "KeyObject", "SocketAddress", "Blob"]);
 
 	// -- Messages
 	function serialize(value: unknown, transfer: unknown[], source?: object): Message {
@@ -132,7 +178,7 @@ export function createMessaging(d: MessagingDeps): Messaging {
 		/** By place in `specials`; the first `listed` are transferred. */
 		const objects: object[] = [];
 		const s = new Serializer();
-		const modeOf = (o: any): number => (o instanceof Port ? (alive(o) ? kTransferable : 0) : o instanceof HostPortClass ? kTransferable : typeOf(o) !== undefined ? (CLONEABLE.has(typeOf(o)!) ? kCloneable : 0) : o[kMode]);
+		const modeOf = (o: any): number => (o instanceof Port ? (alive(o) ? kTransferable : 0) : o instanceof HostPortClass ? kTransferable : typeOf(o) !== undefined ? (typeOf(o)! in NATIVE ? kCloneable : 0) : o[kMode]);
 		const special = (o: any) => o instanceof Port || o instanceof HostPortClass || o[kMode] !== undefined || typeOf(o) !== undefined;
 		s._getDataCloneError = cloneError;
 		s._isHostObject = special;
@@ -199,7 +245,7 @@ export function createMessaging(d: MessagingDeps): Messaging {
 			switch (x.is) {
 				case "port": return newPort(x.data);
 				case "js": return createObject(x.info);
-				case "native": return x.type === "KeyObject" ? new (keys()[KEY_CLASSES[(x.object as any).type]!])((x.object as any)[d.require("internal/crypto/util").kHandle]) : x.object;
+				case "native": return NATIVE[x.type]!.copy?.(x.object) ?? x.object;
 				case "host-port": return x.port;
 			}
 		});
@@ -217,17 +263,21 @@ export function createMessaging(d: MessagingDeps): Messaging {
 	}
 
 	// -- For another thread
-	const newRing = () => new SharedArrayBuffer(2 * (HEAD + RING));
-	function toWire(m: Message | null, transfer: Transferable[]): WireMessage | null {
+	const newRing = () => new SharedArrayBuffer(RINGS, { maxByteLength: RINGS + BIGGEST });
+	/** The ports here whose other end is in another thread. */
+	const remotes = new Set<PortData>();
+	const hold = (ring: SharedArrayBuffer, side: 0 | 1, thread: number) => void Atomics.store(ringOf({ ring }, side).head, 4, thread);
+	/** `to`: the thread that gets it. */
+	function toWire(m: Message | null, transfer: Transferable[], to: number): WireMessage | null {
 		if (!m) return null;
 		transfer.push(...m.buffers);
 		return { ...m, specials: m.specials.map((x): WireSpecial => {
 			switch (x.is) {
-				case "port": return { is: "port", port: portToWire(x.data, transfer) };
+				case "port": return { is: "port", port: portToWire(x.data, transfer, to) };
 				case "host-port":
 					transfer.push(x.port);
 					return x;
-				case "native": return x.type === "KeyObject" ? { is: "native", type: x.type, data: { kind: (x.object as any).type, handle: NATIVE.KeyObjectHandle!.out((x.object as any)[d.require("internal/crypto/util").kHandle]) } } : { is: "native", type: x.type, data: NATIVE[x.type]!.out(x.object) };
+				case "native": return { is: "native", type: x.type, data: NATIVE[x.type]!.out(x.object) };
 			}
 			return x;
 		}) };
@@ -236,39 +286,46 @@ export function createMessaging(d: MessagingDeps): Messaging {
 		return m && { ...m, specials: m.specials.map((x): Special => {
 			if (x.is === "port") return { is: "port", data: portFromWire(x.port) };
 			if (x.is !== "native") return x;
-			const { data } = x as any;
-			return { is: "native", type: x.type, object: x.type === "KeyObject" ? new (keys()[KEY_CLASSES[data.kind]!])(NATIVE.KeyObjectHandle!.in(data.handle)) : NATIVE[x.type]!.in(data) };
+			return { is: "native", type: x.type, object: NATIVE[x.type]!.in(x.data) };
 		}) };
 	}
 	function join(p: PortData, port: HostPort, ring: SharedArrayBuffer, side: 0 | 1, next = 0, sent = 0): void {
 		p.remote = { port, ring, side, next, sent };
+		remotes.add(p);
+		hold(ring, side, d.internalBinding("worker").threadId ?? 0);
 		port.onmessage = (e) => {
 			const { n, m } = e.data as Posted;
 			const r = p.remote;
 			if (!r || r.port !== port || n < r.next) return; // it was in the ring
 			r.next = n + 1;
-			readRing(r, n);
+			readRing(r, n, false);
 			receive(p, fromWire(m));
 		};
 		// Its thread is gone, without a word where it was stopped.
 		port.addEventListener("close", () => {
 			if (p.remote?.port !== port) return;
-			look(p);
-			p.remote = undefined;
-			receive(p, null);
+			lost(p);
 		});
 	}
-	function portToWire(p: PortData, transfer: Transferable[]): WirePort {
+	function lost(p: PortData): void {
+		look(p);
+		p.remote = undefined;
+		remotes.delete(p);
+		receive(p, null);
+	}
+	function portToWire(p: PortData, transfer: Transferable[], to: number): WirePort {
 		if (p.sibling) {
 			const { port1, port2 } = new HostChannel(), ring = newRing(), other = p.sibling;
 			p.sibling = other.sibling = undefined;
 			join(other, port1, ring, 0);
 			join(p, port2, ring, 1);
 		}
-		const r = p.remote, queue = p.queue.map((m) => toWire(m, transfer));
+		const r = p.remote, queue = p.queue.map((m) => toWire(m, transfer, to));
 		p.remote = undefined;
+		remotes.delete(p);
 		if (!r) return { side: 0, next: 0, sent: 0, queue };
 		r.port.onmessage = null;
+		hold(r.ring, r.side, to);
 		transfer.push(r.port);
 		return { port: r.port, ring: r.ring, side: r.side, next: r.next, sent: r.sent, queue };
 	}
@@ -279,11 +336,11 @@ export function createMessaging(d: MessagingDeps): Messaging {
 		return p;
 	}
 	function sendRemote(r: NonNullable<PortData["remote"]>, m: Message | null): void {
-		const transfer: Transferable[] = [], w = toWire(m, transfer), n = r.sent++;
-		if (!w || !(transfer.length || w.shared.length || w.modules.length || w.specials.length)) writeRing(r, n, w?.bytes);
+		const transfer: Transferable[] = [], w = toWire(m, transfer, ringOf(r, 1 - r.side).head[4]!), n = r.sent++;
+		if (!w || !(w.shared.length || w.modules.length || w.specials.length || w.buffers.some((b) => b.resizable))) writeRing(r, n, w);
 		r.port.postMessage({ n, m: w } satisfies Posted, transfer);
 	}
-	const ringOf = (r: { ring: SharedArrayBuffer }, side: number) => ({ head: new Int32Array(r.ring, side * (HEAD + RING), 2), bytes: new Uint8Array(r.ring, side * (HEAD + RING) + HEAD, RING) });
+	const ringOf = (r: { ring: SharedArrayBuffer }, side: number) => ({ head: new Int32Array(r.ring, side * (HEAD + RING), 5), bytes: new Uint8Array(r.ring, side * (HEAD + RING) + HEAD, RING) });
 	const copy = (ring: Uint8Array, at: number, data: Uint8Array, out: boolean) => {
 		at = (at >>> 0) % RING;
 		const first = Math.min(data.length, RING - at);
@@ -295,17 +352,37 @@ export function createMessaging(d: MessagingDeps): Messaging {
 			ring.set(data.subarray(first), 0);
 		}
 	};
-	/** A record: the message's number, its size and its bytes; no size (-1): the other end closed. */
-	function writeRing(r: { ring: SharedArrayBuffer; side: 0 | 1 }, n: number, data: Uint8Array | undefined): void {
+	const taken = (r: { ring: SharedArrayBuffer }) => new Int32Array(r.ring, 12, 1);
+	/**
+	 * A record: the message's number, its size and its bytes; no size (-1): the other end closed; -2: they are behind
+	 * the rings, and their size is here. The bytes: how many buffers there are, the size of each, that of the rest, all of them.
+	 */
+	function writeRing(r: { ring: SharedArrayBuffer; side: 0 | 1 }, n: number, m: WireMessage | null): void {
 		const { head, bytes } = ringOf(r, r.side);
-		const written = head[0]!, size = 8 + (data?.length ?? 0);
-		if (size > RING - ((written - Atomics.load(head, 1)) >>> 0)) return;
-		copy(bytes, written, new Uint8Array(Int32Array.of(n, data ? data.length : -1).buffer), false);
-		if (data) copy(bytes, written + 8, data, false);
-		Atomics.store(head, 0, (written + size) | 0);
+		const parts = m ? [...m.buffers.map((b) => new Uint8Array(b)), m.bytes] : [];
+		if (m) parts.unshift(new Uint8Array(Uint32Array.of(m.buffers.length, ...parts.map((p) => p.length)).buffer));
+		const length = parts.reduce((sum, p) => sum + p.length, 0), written = head[0]!;
+		const room = RING - ((written - Atomics.load(head, 1)) >>> 0), behind = 8 + length > room;
+		if (behind) {
+			if (room < 12 || length > (Atomics.load(head, 2) ? BIGGEST : BIG) || !r.ring.growable || Atomics.compareExchange(taken(r), 0, 0, 1)) return;
+			try {
+				if (r.ring.byteLength < RINGS + length) r.ring.grow(RINGS + length);
+			} catch { // no memory: it comes the other way
+				return void Atomics.store(taken(r), 0, 0);
+			}
+		}
+		const to = behind ? new Uint8Array(r.ring, RINGS, length) : undefined;
+		copy(bytes, written, new Uint8Array(Int32Array.of(n, behind ? -2 : m ? length : -1, length).buffer, 0, behind ? 12 : 8), false);
+		let at = 0;
+		for (const p of parts) {
+			if (to) to.set(p, at);
+			else copy(bytes, written + 8 + at, p, false);
+			at += p.length;
+		}
+		Atomics.store(head, 0, (written + (behind ? 12 : 8 + length)) | 0);
 	}
-	/** The bytes of message `n`, if they are there; those before it are done with. */
-	function readRing(r: { ring: SharedArrayBuffer; side: 0 | 1 }, n: number): Uint8Array | null | undefined {
+	/** The bytes of message `n`, if they are there; those before it are done with, and so is this one if not `wanted`. */
+	function readRing(r: { ring: SharedArrayBuffer; side: 0 | 1 }, n: number, wanted: boolean): Uint8Array | null | undefined {
 		const { head, bytes } = ringOf(r, 1 - r.side);
 		for (;;) {
 			const read = head[1]!;
@@ -314,9 +391,15 @@ export function createMessaging(d: MessagingDeps): Messaging {
 			copy(bytes, read, record, true);
 			const [number, size] = new Int32Array(record.buffer) as unknown as [number, number];
 			if (number > n) return undefined;
-			const data = number === n && size >= 0 ? new Uint8Array(size) : null;
-			if (data) copy(bytes, read + 8, data, true);
-			Atomics.store(head, 1, (read + 8 + Math.max(size, 0)) | 0);
+			let data: Uint8Array | null = null;
+			if (size === -2) {
+				if (number === n && wanted) {
+					copy(bytes, read + 8, record, true);
+					data = new Uint8Array(r.ring, RINGS, new Uint32Array(record.buffer)[0]).slice();
+				}
+				Atomics.store(taken(r), 0, 0);
+			} else if (number === n && wanted && size >= 0) copy(bytes, read + 8, (data = new Uint8Array(size)), true);
+			Atomics.store(head, 1, (read + (size === -2 ? 12 : 8 + Math.max(size, 0))) | 0);
 			if (number === n) return data;
 		}
 	}
@@ -324,7 +407,13 @@ export function createMessaging(d: MessagingDeps): Messaging {
 	function look(p: PortData): void {
 		const r = p.remote;
 		if (!r) return;
-		for (let data; (data = readRing(r, r.next)) !== undefined; r.next++) p.queue.push(data && { bytes: data, buffers: [], shared: [], modules: [], specials: [] });
+		for (let data; (data = readRing(r, r.next, true)) !== undefined; r.next++) p.queue.push(data && fromRing(data));
+	}
+	function fromRing(data: Uint8Array): Message {
+		const [count] = new Uint32Array(data.buffer, 0, 1) as unknown as [number], sizes = new Uint32Array(data.buffer, 4, count + 1);
+		let at = 8 + 4 * count;
+		const parts = Array.from(sizes, (size) => data.slice(at, (at += size))), bytes = parts.pop()!;
+		return { bytes, buffers: parts.map((b) => b.buffer as ArrayBuffer), shared: [], modules: [], specials: [] };
 	}
 
 	// -- Ports
@@ -350,6 +439,7 @@ export function createMessaging(d: MessagingDeps): Messaging {
 			p.remote.port.onmessage = null;
 			p.remote.port.close();
 			p.remote = undefined;
+			remotes.delete(p);
 		}
 	}
 	const groups = new Map<string, Group>();
@@ -357,13 +447,15 @@ export function createMessaging(d: MessagingDeps): Messaging {
 		if (from.group) {
 			if (m.specials.length || m.buffers.length) {
 				if (from.group.ports.size > 2) return void emitWarning("Transferables cannot be used with multiple destinations.");
-			} else from.group.host.postMessage(toWire(m, []));
+			} else from.group.host.postMessage(toWire(m, [], 0));
 			for (const p of from.group.ports) if (p !== from) receive(p, m);
 			return from.group.ports.size > 1;
 		}
 		if (from.sibling) {
 			if (m.specials.some((x) => x.is === "port" && x.data === from.sibling)) {
 				emitWarning("The target port was posted to itself, and the communication channel was lost");
+				from.sibling = undefined;
+				receive(from, null);
 				return true;
 			}
 			receive(from.sibling, m);
@@ -380,12 +472,12 @@ export function createMessaging(d: MessagingDeps): Messaging {
 		data: PortData | undefined;
 		state: "open" | "closing" | "closed" = "open";
 		receiving = false;
-		refed = true;
+		refed = false;
+		wrap: AsyncWrap | undefined;
 		woken = false;
 		port: any;
 		constructor(port: any) {
 			this.port = port;
-			d.loop.hold(1);
 		}
 		ref(on: boolean): void {
 			if (this.state === "closed" || on === this.refed) return;
@@ -403,7 +495,10 @@ export function createMessaging(d: MessagingDeps): Messaging {
 		/** The next message; undefined: none. */
 		take(force: boolean): Message | undefined {
 			const p = this.data!;
-			if (force && !p.queue.length) look(p);
+			if (force && !p.queue.length) {
+				if (p.remote) Atomics.store(ringOf(p.remote, 1 - p.remote.side).head, 2, 1);
+				look(p);
+			}
 			if (!p.queue.length || (!(this.receiving || force) && p.queue[0])) return undefined;
 			const m = p.queue.shift()!;
 			if (m) return m;
@@ -412,7 +507,8 @@ export function createMessaging(d: MessagingDeps): Messaging {
 		}
 		/** One message for a turn, so that the promises of its listeners go before the next. */
 		deliver(all: boolean): void {
-			while (this.data && this.state === "open") {
+			if (this.state !== "open") return;
+			while (this.data) {
 				const m = this.take(all);
 				if (!m) return;
 				let got: ReturnType<typeof deserialize> | undefined, error: unknown;
@@ -422,9 +518,12 @@ export function createMessaging(d: MessagingDeps): Messaging {
 					error = e;
 				}
 				if (this.data?.queue.length) this.wake();
-				if (got) d.perContext.emitMessage.call(this.port, got.value, got.ports, "message");
-				else d.perContext.emitMessage.call(this.port, error, undefined, "messageerror");
-				if (!all) return;
+				this.wrap!.call(() => {
+					if (got) d.perContext.emitMessage.call(this.port, got.value, got.ports, "message");
+					else d.perContext.emitMessage.call(this.port, error, undefined, "messageerror");
+				});
+				// A port that its listener closed gives the messages that were there before all the same.
+				if (!all && this.state === "open") return;
 			}
 		}
 		close(): void {
@@ -439,7 +538,8 @@ export function createMessaging(d: MessagingDeps): Messaging {
 					p.owner = undefined;
 					disentangle(p);
 				}
-				this.port[symbols.handle_onclose]?.();
+				this.wrap!.call(() => this.port[symbols.handle_onclose]?.());
+				this.wrap!.destroy();
 			}, this.refed);
 		}
 	}
@@ -488,16 +588,17 @@ export function createMessaging(d: MessagingDeps): Messaging {
 		}
 		hasRef(): boolean | undefined {
 			const s = stateOf(this);
-			return s && s.state !== "closed" ? s.refed : undefined;
+			if (!s) throw new TypeError("Illegal invocation");
+			return s.state !== "closed" ? s.refed : undefined;
 		}
+		getAsyncId(): number { return stateOf(this)?.wrap!.id ?? -1; }
 		ref(): void { stateOf(this)?.ref(true); }
 		unref(): void { stateOf(this)?.ref(false); }
 	}
-	const Port: any = class MessagePort extends HandleWrap {
-		constructor() {
-			super();
-			throw plain("ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called");
-		}
+	const Port: any = function MessagePort() {
+		throw plain("ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called");
+	};
+	class PortMethods extends HandleWrap {
 		postMessage(...args: [unknown?, unknown?]): boolean | undefined {
 			if (!args.length) throw plain("ERR_MISSING_ARGS", "Not enough arguments to MessagePort.postMessage");
 			const transfer = transferList(args[1]), s = stateOf(this);
@@ -511,11 +612,16 @@ export function createMessaging(d: MessagingDeps): Messaging {
 			s.receiving = true;
 			if (s.data.queue.length) s.wake();
 		}
-	};
+	}
+	Object.setPrototypeOf(Port, HandleWrap);
+	Object.defineProperty(Port, "name", { value: "MessagePort" }); // whatever a bundler made of it
+	Object.defineProperty(Port, "prototype", { value: PortMethods.prototype, writable: false });
+	Object.defineProperty(Port.prototype, "constructor", { value: Port, writable: true, configurable: true });
 	function newPort(data = new PortData()): any {
 		const port = Object.create(Port.prototype), s = new State(port);
 		states.set(port, s);
 		s.data = data;
+		s.wrap = new AsyncWrap(d.require, port, "MESSAGEPORT");
 		port[symbols.oninit]?.();
 		data.owner = s;
 		if (data.queue.length) s.wake();
@@ -541,6 +647,11 @@ export function createMessaging(d: MessagingDeps): Messaging {
 			const p = new PortData();
 			join(p, port, ring, side);
 			return newPort(p);
+		},
+		hold,
+		gone(thread) {
+			// What it posted before may still be on its way here.
+			for (const p of remotes) if (ringOf(p.remote!, 1 - p.remote!.side).head[4] === thread) d.loop.later(() => p.remote && remotes.has(p) && lost(p), false, 4);
 		},
 		binding: {
 			MessagePort: Port,

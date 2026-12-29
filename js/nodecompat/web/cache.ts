@@ -14,15 +14,21 @@
 import { filePath } from "../esm.ts";
 import type { ModuleFiles } from "../modfiles.ts";
 
-export interface Import { specifier: string; type?: string; names: [local: string, imported: string][] }
+export interface Import { specifier: string; type?: string; names: [local: string, imported: string, at: number][]; request: number }
+export interface Request { specifier: string; attributes: [string, string][]; source: boolean }
 /** A module's source rewritten: what esm.ts needs to make a module of it. */
 export interface Rewritten {
 	imports: Import[];
-	indirect: [string, [specifier: string, imported: string]][];
-	stars: string[];
+	indirect: [string, [specifier: string, imported: string, request: number, at: number]][];
+	stars: [specifier: string, request: number][];
+	/** What it asks for, each once. */
+	requests: Request[];
 	async: boolean;
-	/** The factory function's body. */
+	/** The names of its own exports. */
+	exports: string[];
+	/** The factory function's body, and how much of it is before the source. */
 	body: string;
+	lead: number;
 }
 
 const { URL } = globalThis; // the program gets another (globals.ts)
@@ -76,7 +82,7 @@ export function createCache(files: ModuleFiles, version: string, have: (url: str
 		const graph = new Set([url]);
 		for (const u of graph) {
 			const m = entries.get(u)![1];
-			for (const s of [...m.imports.map((i) => i.specifier), ...m.indirect.map(([, [s]]) => s), ...m.stars]) {
+			for (const s of [...m.imports.map((i) => i.specifier), ...m.indirect.map(([, [s]]) => s), ...m.stars.map(([s]) => s)]) {
 				if (!/^\.{0,2}\//.test(s)) continue;
 				const to = new URL(s, u).href;
 				if (entries.has(to) && !checked.has(to) && !have(to)) graph.add(to);
